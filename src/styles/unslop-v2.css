@@ -721,20 +721,52 @@
 [data-ui="v2"] .send-btn {
   width: 36px;
   height: 36px;
-  border-radius: var(--radius);
-  background: var(--ui-primary);
-  color: var(--ui-primary-ink);
+  border: 0;
+  border-radius: var(--radius) 0 0 var(--radius);
+  background: var(--ui-text);
+  color: var(--ui-surface);
   box-shadow: none;
 }
 
-[data-ui="v2"] .send-btn:hover:not(.disabled) {
-  background: var(--ui-primary-hover);
+[data-ui="v2"] .send-btn:hover:not(.disabled):not(:disabled) {
+  background: color-mix(in srgb, var(--ui-text) 88%, var(--ui-bg));
   box-shadow: none;
 }
 
-[data-ui="v2"] .send-btn.disabled {
+[data-ui="v2"] .send-btn.disabled,
+[data-ui="v2"] .send-btn:disabled {
   background: var(--ui-surface-active);
+  color: var(--ui-text-muted);
+  cursor: not-allowed;
+}
+
+/* 发送键旁边的下拉不是第二个主操作：它是发送键的附属动作，
+   用中性面 + 一条发丝线与主键分开，避免两个高饱和块并排。 */
+[data-ui="v2"] .send-more-btn {
+  width: 30px;
+  height: 36px;
+  border: 1px solid var(--ui-line);
+  border-left: 0;
+  border-radius: 0 var(--radius) var(--radius) 0;
+  background: var(--ui-surface);
+  color: var(--ui-text-secondary);
+  box-shadow: none;
+}
+
+[data-ui="v2"] .send-more-btn:is(:hover, :focus-visible) {
+  background: var(--ui-surface-active);
+  color: var(--ui-text);
+}
+
+[data-ui="v2"] .send-more-btn.is-open {
+  background: var(--ui-surface-active);
+  color: var(--ui-text);
+}
+
+[data-ui="v2"] .send-more-btn.is-disabled {
+  background: var(--ui-surface);
   color: var(--ui-text-dim);
+  cursor: not-allowed;
 }
 
 [data-ui="v2"] .composer-effort {
@@ -1834,13 +1866,13 @@
 [data-ui="v2"] .send-btn {
   height: 36px !important;
   min-width: 36px;
-  border-radius: var(--radius) !important;
+  border-radius: var(--radius) 0 0 var(--radius) !important;
   font-size: var(--fs-md) !important;
 }
 
 [data-ui="v2"] .send-more-btn {
-  height: 32px !important;
-  border-radius: var(--radius) !important;
+  height: 36px !important;
+  border-radius: 0 var(--radius) var(--radius) 0 !important;
   font-size: var(--fs-2xs) !important;
 }
 

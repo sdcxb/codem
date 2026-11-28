@@ -2699,6 +2699,14 @@ font-size: var(--fs-sm);
 @media (max-width: 1440px) {
   :root { --reading-column: 780px; }
 }
+/*
+ * 宽屏不要继续用 820 的固定阅读列：4K/超宽下正文只占中间一条，
+ * 两侧会留下大块死白。1600 起按视口放宽，但给正文一个上限，
+ * 避免真正变成一行 150 字。
+ */
+@media (min-width: 1600px) {
+  :root { --reading-column: min(56vw, 1520px); }
+}
 @media (max-width: 900px) {
   :root { --reading-column: 100%; --reading-gutter: 24px; }
 }
