@@ -23,8 +23,8 @@ describe("v2 accent 预算", () => {
     for (const pattern of forbidden) expect(clean, pattern.source).not.toMatch(pattern);
   });
 
-  it("主操作/当前选择仍保留品牌色（主操作可走填充令牌）", () => {
-    expect(clean).toMatch(/\.send-btn\s*\{[^}]*var\(--ui-(?:primary|accent)\)/);
+  it("主操作/当前选择仍有实心强调（发送走墨色主操作，保存走 primary/accent）", () => {
+    expect(clean).toMatch(/\.send-btn\s*\{[^}]*var\(--ui-(?:primary|text)\)/);
     expect(clean).toMatch(/\.settings-panel[^{}]*\.save-btn[^{}]*\{[^}]*var\(--ui-(?:primary|accent)\)/);
   });
 });

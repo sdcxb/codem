@@ -1,6 +1,6 @@
 # 09 · 当前状态、未完成项与风险（2026-11-04 快照）
 
-> 基线：`master` @ 代码提交见 `git log -1`（v1.18.21 已发布）｜ **1.18.21**（2026-11-28 发布，GitHub `Latest`；上一稳定版 1.18.20）
+> 基线：`master` @ 代码提交见 `git log -1`（v1.18.22 已发布）｜ **1.18.22**（2026-11-29 发布，GitHub `Latest`；上一稳定版 1.18.21）
 >
 > 1.18.0 包含：长任务目标模式（阶段契约 + 证据验收 + 重启/压缩恢复）+ Flutter 原生 Android 客户端预览 +
 > Tailscale Serve 零配对码 + 远程新建项目/会话 + 交互式命令 stdin 修复；Funnel/公网仍保留配对码。
@@ -14,40 +14,41 @@
 
 | 项 | 值 | 核对方式 |
 |---|---|---|
-| 版本 | **1.18.21**（2026-11-28 发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
-| 发布 | GitHub `Codem v1.18.21` = **Latest**（2026-11-28） | `gh release list --limit 1` |
-| 更新清单 | `latest.json` = 1.18.21（发布时上传并远端校验） | 根目录文件 |
-| HEAD | 以 `git log -1` 为准（v1.18.21 已发布） | `git rev-parse --short HEAD` |
-| 分支 | `master`；v1.18.21 已提交并推送 | `git status -sb` |
-| 本地 tag | 最新为 **v1.18.21** | `git tag --sort=-creatordate \| Select-Object -First 5` |
+| 版本 | **1.18.22**（2026-11-29 发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
+| 发布 | GitHub `Codem v1.18.22` = **Latest**（2026-11-29） | `gh release list --limit 1` |
+| 更新清单 | `latest.json` = 1.18.22（发布时上传并远端校验） | 根目录文件 |
+| HEAD | 以 `git log -1` 为准（v1.18.22 已发布） | `git rev-parse --short HEAD` |
+| 分支 | `master`；v1.18.22 已提交并推送 | `git status -sb` |
+| 本地 tag | 最新为 **v1.18.22** | `git tag --sort=-creatordate \| Select-Object -First 5` |
 
 > **不要用本地 tag 判断发布状态**：以 `gh release list` 与 `latest.json` 为准。
 
 ---
 
-## 2. 工作区状态（v1.18.21 已提交）
+## 2. 工作区状态（v1.18.22 已提交）
 
 ```text
 ## master...origin/master
-# v1.18.21 已提交并推送；仅 .codem/ 运行时文件未跟踪
+# v1.18.22 已提交并推送；仅 .codem/ 运行时文件与本地评审材料未跟踪
 ```
 
 - v1.18.14 的 Context OS / 分层记忆 / 团队记忆 / 文档与 Goal / 多设备同步改动已提交并推送；v1.18.21 在其上重做默认亮色：中性纸面 + 填充/文字双琥珀 + 主对话气泡层次。
+- v1.18.22 在 1.18.21 上修复宽屏正文列与发送区配色：1600px 以上正文铺满聊天区，只保留 gutter；发送键与快捷短语下拉改为墨色/中性面的主次关系。
 - `art/`、`prototype/`、`docs/ref-analysis/` 等未跟踪内容不属于本次发布，未提交。
 - `docs/` 总计约 309 MB，根级 173 份 `.md` + 本套文档；混有大量历史稿与游戏美术。
 
 ---
 
-## 3. 验证基线（2026-11-04 实测）
+## 3. 验证基线（2026-11-29 实测）
 
 | 检查 | 结果 |
 |---|---|
 | `npx tsc --noEmit` | **0 错误** |
-| `npx vitest run` | **1016 文件 / 10500 用例（10482 通过、18 跳过、0 失败；2026-11-25 实测）** |
+| `npx vitest run` | **1016 文件 / 10500 用例（10482 通过、18 跳过、0 失败；2026-11-29 实测）** |
 | `cargo test` | 261 passed / 6 ignored / 0 failed（Tauri）；codem-db 全绿 |
 | `cargo check` | exit 0（**0 error**） |
 | `flutter analyze` / `flutter test` | 0 issue / **10 passed** |
-| `npm run audit:docs` | 通过（version=1.18.21） |
+| `npm run audit:docs` | 通过（version=1.18.22） |
 | 已知失败 | **0** |
 
 ### 3.1 本轮没有已知失败

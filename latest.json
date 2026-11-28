@@ -1,15 +1,15 @@
 {
-  "version": "1.18.21",
-  "notes": "默认亮色中性化 + 琥珀填充/文字拆分 + 主对话气泡层次",
-  "pub_date": "2026-11-28T07:58:06Z",
+  "version": "1.18.22",
+  "notes": "宽屏聊天铺满 + 发送键主次配色修复",
+  "pub_date": "2026-11-28T17:09:01Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2J3M05Bb3krVnY4c2hJOVNwUFNHeDFZNkd2Q0hQSyt2WjJjcFZSWkE3MjdBb0NxM0ZpQTUyWkpOUXFiV1p5K1FUeFJTNDdJN1NYRkVEZ3lBTkRadmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODUyNjI3CWZpbGU6Q29kZW1fMS4xOC4yMV94NjQtc2V0dXAuZXhlCmFpTGJSTllLb2swYzAwV1FwM2xhQUErdlNEMkJxT1J6eW9SVkZ6Q0xDSHFER09CYkplbjBxZ25IUUkyZGtKYTBIYmZzNElpVzZEZ2RBL3B0MzYxUUJBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.21/Codem_1.18.21_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ZzN2NQeERQTHVHcHNJb2wvUHl2U3dTSlpoN3RsSXZkdE1xU29abGtQOVpPMkJiSExvUmp3M0ZIVm1lZUk3QktzQUtoZkJGREtmTkJvb2k1bVNkcXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODg1NzM4CWZpbGU6Q29kZW1fMS4xOC4yMl94NjQtc2V0dXAuZXhlCjlLRzJZNExpZ1FWSVY3MlRWcUwzK1JIMkpMckZ4cEYzWmtIUjl5aFR2Sk5OOFNPZmNGbXc1cHZoL09KUkF4ZmRwTlJFYm9ISEw5eC91V3A5VVA4L0RRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.22/Codem_1.18.22_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2J3M05Bb3krVnY4c2hJOVNwUFNHeDFZNkd2Q0hQSyt2WjJjcFZSWkE3MjdBb0NxM0ZpQTUyWkpOUXFiV1p5K1FUeFJTNDdJN1NYRkVEZ3lBTkRadmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODUyNjI3CWZpbGU6Q29kZW1fMS4xOC4yMV94NjQtc2V0dXAuZXhlCmFpTGJSTllLb2swYzAwV1FwM2xhQUErdlNEMkJxT1J6eW9SVkZ6Q0xDSHFER09CYkplbjBxZ25IUUkyZGtKYTBIYmZzNElpVzZEZ2RBL3B0MzYxUUJBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.21/Codem_1.18.21_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ZzN2NQeERQTHVHcHNJb2wvUHl2U3dTSlpoN3RsSXZkdE1xU29abGtQOVpPMkJiSExvUmp3M0ZIVm1lZUk3QktzQUtoZkJGREtmTkJvb2k1bVNkcXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODg1NzM4CWZpbGU6Q29kZW1fMS4xOC4yMl94NjQtc2V0dXAuZXhlCjlLRzJZNExpZ1FWSVY3MlRWcUwzK1JIMkpMckZ4cEYzWmtIUjl5aFR2Sk5OOFNPZmNGbXc1cHZoL09KUkF4ZmRwTlJFYm9ISEw5eC91V3A5VVA4L0RRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.22/Codem_1.18.22_x64-setup.exe"
     }
   }
 }
