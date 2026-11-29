@@ -13,7 +13,7 @@
 
 ## 世界
 
-工程工作台、终端、图纸、机房。不是紫色 SaaS 仪表盘，也不是游戏大厅。
+工程工作台、终端、图纸、机房。不是紫色 SaaS 模板，也不是游戏大厅；紫罗兰只作为品牌/当前/主操作语义色，不做大面积背景。
 
 ## 两个高信息时刻
 
@@ -60,34 +60,34 @@
 - 禁止彩色渐变/glow；surface 深度用中性 step + hairline。
 - 数据可视化、用户内容、PPT 主题、代码高亮不受此限制。
 
-## 颜色（亮色）
+## 颜色（亮色 v3）
 
 ```css
---ui-bg: #f4f4f2;
---ui-sidebar: #efefed;
---ui-surface: #ffffff;
---ui-surface-raised: #f8f8f6;
---ui-surface-active: #e9e9e7;
---ui-line: rgba(20, 20, 20, .11);
---ui-line-strong: rgba(20, 20, 20, .20);
---ui-text: #1b1b1a;
---ui-text-secondary: #5b5d58;
---ui-text-muted: #63655f;
---ui-text-dim: #8f8f89;
---ui-accent: #b7791f;          /* 琥珀标记：当前项/focus/淡底 */
---ui-accent-hover: #c08a2e;
---ui-accent-ink: #1b1b1a;
---ui-accent-text: #6d5423;     /* 文字/图标/链接 */
---ui-accent-text-hover: #5d4720;
---ui-primary: #b7791f;         /* 主操作填充：发送/保存/确认 */
---ui-primary-hover: #c08a2e;
---ui-primary-ink: #1b1b1a;
+--ui-bg: #f3f3f5;
+--ui-sidebar: #f1f1f4;
+--ui-surface: #fafafa;
+--ui-surface-raised: #ffffff;
+--ui-surface-active: #e6e5f3;
+--ui-line: rgba(24, 24, 32, .09);
+--ui-line-strong: rgba(24, 24, 32, .16);
+--ui-text: #18181f;
+--ui-text-secondary: #5b5b66;
+--ui-text-muted: #62626e;
+--ui-text-dim: #9a9aa4;
+--ui-accent: #6049d8;          /* 品牌/当前/主操作；不是大面积卡片底色 */
+--ui-accent-hover: #705cf0;
+--ui-accent-ink: #ffffff;
+--ui-accent-text: #4f3fc4;     /* 文字/图标/链接 */
+--ui-accent-text-hover: #3f31b8;
+--ui-primary: #6049d8;
+--ui-primary-hover: #705cf0;
+--ui-primary-ink: #ffffff;
 --ui-success: #246345;
 --ui-danger: #963732;
 --ui-info: #3a5b7c;
 ```
 
-执行时用对比度测试校准；正文 ≥ 4.5:1。默认亮色使用中性纸面，不继承 Dream 的暖纸；暖纸只属于 Dream 皮肤。`--ui-primary` 与 `--ui-accent` 的填充值相同，但语义不同：前者只给真正的主操作，后者只做当前项/标记。
+执行时用对比度测试校准；正文 ≥ 4.5:1。亮色采用冷中性工作台 + 紫罗兰语义焦点：紫色只负担品牌、当前会话、模型 chip、发送键和 focus；不做紫色卡片、渐变或 glow。`--ui-primary` 与 `--ui-accent` 的填充值相同，但语义不同：前者只给真正的主操作，后者只做当前项/标记。
 
 ## 字体
 
@@ -103,6 +103,13 @@
 - 字号：meta 11–12、正文 13–14、页标题 24–28、对话标题 22–24。
 - 不用 uppercase 宽字距标签；代码/缩写除外。
 - 数字用 `font-variant-numeric: tabular-nums`。
+
+## 整页缩放 / 高分辨率
+
+- 设计基准 1400×875；低于 1400 继续按比例缩小，避免小窗口里的 14px 字显得更大。
+- 1680 以上开始放大，2K/4K 上限 1.5：否则 15px 正文和 28px 控件会被巨大画布吞掉，页面显得空。
+- 缩放由 `getUiZoomScale()` 单点计算，Tauri WebView 的 `setZoom()` 执行；不再用“把正文铺满 3000px”代替比例。
+- 缩放只影响视觉尺寸，不改窗口、路由、会话或工具行为。
 
 ## 图标
 

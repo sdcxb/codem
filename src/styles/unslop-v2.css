@@ -85,7 +85,7 @@
 /* 标题栏：44px、浅纸面、发丝线；给品牌和菜单一点呼吸。 */
 [data-ui="v2"] .titlebar {
   height: 44px;
-  background: var(--ui-surface-raised);
+  background: var(--ui-surface);
   border-bottom: 1px solid var(--ui-line);
   backdrop-filter: none;
   box-shadow: none;
@@ -150,6 +150,14 @@
   box-shadow: none;
 }
 
+/* 侧栏 236：把更多横向空间留给正文，同时保持导航可读。 */
+@media (min-width: 1000px) {
+  [data-ui="v2"] .sidebar {
+    width: 236px !important;
+    min-width: 236px !important;
+  }
+}
+
 [data-ui="v2"] .sidebar-nav-item {
   height: 32px;
   border-radius: var(--radius);
@@ -166,7 +174,7 @@
   color: var(--ui-text);
 }
 
-/* 当前项 = 中性面 + 左侧 2px accent（方向稿：accent 只作为"当前"的标记，不做大块填充） */
+/* 当前项 = 淡紫整行 + 2px accent。选中面负责定位，2px 只做方向。 */
 [data-ui="v2"] .sidebar-nav-item.active::before,
 [data-ui="v2"] .sidebar-session.active::before {
   content: "";
@@ -240,7 +248,7 @@
 }
 
 [data-ui="v2"] .sidebar-session {
-  height: 30px;
+  height: 32px;
   border-radius: var(--radius);
   color: var(--ui-text-secondary);
 }
@@ -252,11 +260,11 @@
 
 [data-ui="v2"] .sidebar-session.active {
   background: var(--ui-surface-active);
-  color: var(--ui-text);
+  color: var(--ui-accent-text);
 }
 
 [data-ui="v2"] .sidebar-session.active .sidebar-session-title {
-  font-weight: 500;
+  font-weight: 600;
 }
 
 [data-ui="v2"] .sidebar-session-edit-input {
@@ -356,7 +364,7 @@
 /* ========== 3. 右栏与面板侧栏 ========== */
 
 [data-ui="v2"] .right-sidebar {
-  background: var(--ui-surface-raised);
+  background: var(--ui-surface);
   border-left: 1px solid var(--ui-line);
   backdrop-filter: none;
 }
@@ -487,12 +495,23 @@
 }
 
 [data-ui="v2"] .model-badge {
-  background: transparent;
-  color: var(--ui-text-secondary);
-  border-radius: var(--radius);
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  background: var(--ui-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  color: var(--ui-accent-text);
+  border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-weight: 500;
   padding: 0 var(--space-2);
+  line-height: 1;
+}
+
+[data-ui="v2"] .model-selector:is(:hover, :focus-visible) .model-badge {
+  background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ui-accent) 28%, transparent);
 }
 
 [data-ui="v2"] .status-dot {
@@ -560,15 +579,14 @@
 [data-ui="v2"] .message-content {
   color: var(--ui-text);
   font-size: var(--fs-md);
-  line-height: 1.68;
+  line-height: 1.62;
 }
 
-/* v2.5：聊天正文需要自己的标题层，不然只剩工具卡 + 小字。
-   只改消息内容里的标题，不动设置/任务页的 section title。 */
+/* v3：agent 回合需要自己的标题层，不能让所有内容都落在同一 14px 灰度上。 */
 [data-ui="v2"] .message-content :is(h1, h2, h3) {
-  margin: 1.1em 0 0.45em;
+  margin: 1.05em 0 0.4em;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
   color: var(--ui-text);
 }
 
@@ -577,7 +595,11 @@
 [data-ui="v2"] .message-content h3 { font-size: var(--fs-lg); }
 
 [data-ui="v2"] .message-content p {
-  margin: 0.55em 0;
+  margin: 0.5em 0;
+}
+
+[data-ui="v2"] .message.assistant .message-content {
+  padding-bottom: var(--space-2);
 }
 
 [data-ui="v2"] .user .message-content {
@@ -607,12 +629,14 @@
   border: 1px solid var(--ui-line);
   border-left: 1px solid var(--ui-line);
   border-radius: var(--radius-md);
-  background: var(--ui-surface);
+  background: var(--ui-surface-raised);
+  box-shadow: none;
 }
 
 [data-ui="v2"] .tool-card-head {
-  background: var(--ui-surface-raised);
+  background: var(--ui-surface);
   font-weight: 500;
+  min-height: 34px;
 }
 
 [data-ui="v2"] .tool-card-head:not(:last-child)::after,
@@ -690,7 +714,7 @@
 [data-ui="v2"] .input-area.input-card-container {
   border-radius: var(--radius-lg);
   border: 1px solid var(--ui-line);
-  background: var(--ui-surface);
+  background: var(--ui-surface-raised);
   padding: var(--space-1) var(--space-3) var(--space-2);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--ui-text) 4%, transparent);
 }
@@ -723,20 +747,20 @@
   height: 36px;
   border: 0;
   border-radius: var(--radius) 0 0 var(--radius);
-  background: var(--ui-text);
-  color: var(--ui-surface);
+  background: var(--ui-accent);
+  color: var(--ui-accent-ink);
   box-shadow: none;
 }
 
 [data-ui="v2"] .send-btn:hover:not(.disabled):not(:disabled) {
-  background: color-mix(in srgb, var(--ui-text) 88%, var(--ui-bg));
+  background: var(--ui-accent-hover);
   box-shadow: none;
 }
 
 [data-ui="v2"] .send-btn.disabled,
 [data-ui="v2"] .send-btn:disabled {
-  background: var(--ui-surface-active);
-  color: var(--ui-text-muted);
+  background: color-mix(in srgb, var(--ui-accent) 20%, var(--ui-surface-raised));
+  color: color-mix(in srgb, var(--ui-accent-text) 68%, transparent);
   cursor: not-allowed;
 }
 
@@ -748,7 +772,7 @@
   border: 1px solid var(--ui-line);
   border-left: 0;
   border-radius: 0 var(--radius) var(--radius) 0;
-  background: var(--ui-surface);
+  background: var(--ui-surface-raised);
   color: var(--ui-text-secondary);
   box-shadow: none;
 }
@@ -880,7 +904,13 @@
   font-size: var(--fs-2xs);
 }
 
+[data-ui="v2"] .messages-container {
+  gap: var(--space-2);
+}
+
 [data-ui="v2"] .qa-turn-footer {
+  padding: 0 0 var(--space-3) var(--space-5);
+  margin-bottom: var(--space-3);
   border-bottom-color: var(--ui-line-weak);
 }
 
@@ -3556,7 +3586,7 @@
 
 /* 主对话用户气泡：暗色保留原 surface-raised；亮色改用白色内容面 + 一条发丝边框。 */
 [data-ui="v2"][data-theme="light"] .user .message-content {
-  background: var(--ui-surface);
+  background: var(--ui-surface-raised);
   border: 1px solid var(--ui-line);
 }
 

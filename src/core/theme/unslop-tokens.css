@@ -85,33 +85,34 @@
   --ui-backdrop-strong: rgba(0, 0, 0, 0.72);
 }
 
-/* ========== 亮色 ========== */
-/* 中性纸面：默认亮色不继承 Dream 的暖纸。填充 accent 与文字 accent 拆开：
-   主按钮用亮琥珀 + 深墨字，链接/标签/选中态文字用深琥珀。 */
+/* ========== 亮色 v3 ========== */
+/* 冷中性工作台 + 紫罗兰语义焦点。设计稿的层次来自：
+   外壳 → 内容面 → 白卡片 → 淡紫选中/模型 chip → 语义状态。
+   紫色只承担品牌、当前项与主操作；不作为大面积卡片背景。 */
 :root[data-ui="v2"][data-theme="light"] {
-  --ui-bg: #f4f4f2;
-  --ui-sidebar: #efefed;
-  --ui-surface: #ffffff;
-  --ui-surface-raised: #f8f8f6;
-  --ui-surface-active: #e9e9e7;
+  --ui-bg: #f3f3f5;
+  --ui-sidebar: #f1f1f4;
+  --ui-surface: #fafafa;
+  --ui-surface-raised: #ffffff;
+  --ui-surface-active: #e6e5f3;
 
-  --ui-line: rgba(20, 20, 20, 0.11);
-  --ui-line-strong: rgba(20, 20, 20, 0.20);
+  --ui-line: rgba(24, 24, 32, 0.09);
+  --ui-line-strong: rgba(24, 24, 32, 0.16);
 
-  --ui-text: #1b1b1a;
-  --ui-text-secondary: #5b5d58;
-  --ui-text-muted: #63655f;
-  --ui-text-dim: #8f8f89;
+  --ui-text: #18181f;
+  --ui-text-secondary: #5b5b66;
+  --ui-text-muted: #62626e;
+  --ui-text-dim: #9a9aa4;
 
-  --ui-accent: #b7791f;
-  --ui-accent-hover: #c08a2e;
-  --ui-accent-ink: #1b1b1a;
-  --ui-accent-text: #6d5423;
-  --ui-accent-text-hover: #5d4720;
-  --ui-primary: #b7791f;
-  --ui-primary-hover: #c08a2e;
-  --ui-primary-ink: #1b1b1a;
-  --text-on-accent: #fffdf9;
+  --ui-accent: #6049d8;
+  --ui-accent-hover: #705cf0;
+  --ui-accent-ink: #ffffff;
+  --ui-accent-text: #4f3fc4;
+  --ui-accent-text-hover: #3f31b8;
+  --ui-primary: #6049d8;
+  --ui-primary-hover: #705cf0;
+  --ui-primary-ink: #ffffff;
+  --text-on-accent: #ffffff;
 
   --ui-success: #246345;
   --ui-danger: #963732;
@@ -119,7 +120,7 @@
   --ui-info: #3a5b7c;
 
   /* 亮色档状态色压深 ⇒ 实心块上用白字 */
-  --ui-on-status: #fffdf9;
+  --ui-on-status: #ffffff;
 
   --ui-backdrop: rgba(0, 0, 0, 0.5);
   --ui-backdrop-strong: rgba(0, 0, 0, 0.72);

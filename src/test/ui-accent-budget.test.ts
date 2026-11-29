@@ -6,9 +6,9 @@ const css = fs.readFileSync("src/styles/unslop-v2.css", "utf8");
 const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
 
 describe("v2 accent 预算", () => {
-  it("accent 声明总数不超过 15（当前只剩主操作/选择/进度）", () => {
+  it("accent 声明总数不超过 19（品牌/当前/主操作/进度）", () => {
     const count = (clean.match(/var\(--ui-accent\)/g) ?? []).length;
-    expect(count, `accent 仍有 ${count} 处，新增装饰性用色请改中性令牌`).toBeLessThanOrEqual(15);
+    expect(count, `accent 仍有 ${count} 处，新增装饰性用色请改中性令牌`).toBeLessThanOrEqual(19);
   });
 
   it("装饰性选择器不再直接消费 accent", () => {
@@ -23,8 +23,8 @@ describe("v2 accent 预算", () => {
     for (const pattern of forbidden) expect(clean, pattern.source).not.toMatch(pattern);
   });
 
-  it("主操作/当前选择仍有实心强调（发送走墨色主操作，保存走 primary/accent）", () => {
-    expect(clean).toMatch(/\.send-btn\s*\{[^}]*var\(--ui-(?:primary|text)\)/);
+  it("主操作/当前选择仍有实心强调（发送走 accent，保存走 primary/accent）", () => {
+    expect(clean).toMatch(/\.send-btn\s*\{[^}]*var\(--ui-(?:primary|accent|text)\)/);
     expect(clean).toMatch(/\.settings-panel[^{}]*\.save-btn[^{}]*\{[^}]*var\(--ui-(?:primary|accent)\)/);
   });
 });

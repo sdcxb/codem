@@ -1,6 +1,7 @@
 import { useDismissableLayer } from "./hooks/useDismissableLayer";
 import { closeTopmostModal } from "./core/ui/modal-close-target";
 import { installAutoAriaLabels } from "./core/ui/aria-label-form";
+import { getUiZoomScale } from "./core/theme/ui-scale";
 import { useEffect, useState, useRef, useCallback, lazy, Suspense } from "react";
 import { createPortal } from "./components/ui/portal";
 
@@ -668,19 +669,19 @@ function App() {
 
   /**
    * 整页缩放：mock 以 1400×875 为设计基准。
-   * 屏幕窄于 1400 时按比例缩小 WebView（而不是改字体），
-   * 否则同样 14px 的文字在 1280 窗口里会显得整体放大约 9%。
+   * 窄于 1400 时按比例缩小 WebView；1680 以上允许放大到 1.5，
+   * 否则 2K/4K 上 15px 正文和 28px 控件会被巨大画布吞掉，页面显得空。
    */
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
         const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-        const width = window.screen?.availWidth || window.innerWidth;
-        const scale = Math.min(1, width / 1400);
+        const width = window.innerWidth || window.outerWidth || 0;
+        const scale = getUiZoomScale(width);
         if (!cancelled) {
           await getCurrentWebview().setZoom(scale);
-          // setZoom 会改变 CSS 视口宽度；等一帧后再通知响应式侧栏取 240/260。
+          // setZoom 会改变 CSS 视口宽度；等一帧后再通知响应式侧栏重新取值。
           requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
           setTimeout(() => window.dispatchEvent(new Event("resize")), 120);
         }
