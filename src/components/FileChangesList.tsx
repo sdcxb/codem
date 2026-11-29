@@ -31,9 +31,11 @@ import type { ChangedFileView, TurnChangesView } from "../../packages/protocol/s
 interface FileChangesListProps {
   sessionId: string;
   workspace: string;
+  /** 桌面右栏：diff 在栏内预览，而不是弹全屏浮层 */
+  inlineDiff?: boolean;
 }
 
-export function FileChangesList({ sessionId, workspace }: FileChangesListProps) {
+export function FileChangesList({ sessionId, workspace, inlineDiff = false }: FileChangesListProps) {
   const [records, setRecords] = useState<TurnFileChangeRecord[]>([]);
   /** 读失败 ≠ 没有记录（第 269 波）：两者必须显示不同文案 */
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -184,8 +186,8 @@ export function FileChangesList({ sessionId, workspace }: FileChangesListProps) 
         onRevert={(change) => void handleRevert(change)}
       />
       {diffFile ? (
-        <div className="diff-viewer-overlay" onClick={() => setDiffFile(null)}>
-          <div className="diff-viewer-modal" onClick={(e) => e.stopPropagation()}>
+        inlineDiff ? (
+          <div className="right-sidebar-diff-preview">
             <DiffViewer
               filePath={diffFile.path}
               before={diffFile.before}
@@ -193,7 +195,18 @@ export function FileChangesList({ sessionId, workspace }: FileChangesListProps) 
               onClose={() => setDiffFile(null)}
             />
           </div>
-        </div>
+        ) : (
+          <div className="diff-viewer-overlay" onClick={() => setDiffFile(null)}>
+            <div className="diff-viewer-modal" onClick={(e) => e.stopPropagation()}>
+              <DiffViewer
+                filePath={diffFile.path}
+                before={diffFile.before}
+                after={diffFile.after}
+                onClose={() => setDiffFile(null)}
+              />
+            </div>
+          </div>
+        )
       ) : null}
     </>
   );

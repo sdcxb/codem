@@ -6683,19 +6683,6 @@
     "font-size": "var(--fs-xs)",
     "font-weight": "var(--weight-semibold)"
   },
-  "inspector-context": {
-    "align-items": "center",
-    "border-top": "1px solid var(--border-secondary)",
-    "color": "var(--text-muted)",
-    "display": "flex",
-    "font-size": "var(--fs-2xs)",
-    "justify-content": "space-between",
-    "padding": "var(--space-3) var(--space-4)"
-  },
-  "inspector-context-value": {
-    "color": "var(--text-secondary)",
-    "font-variant-numeric": "tabular-nums"
-  },
   "inspector-file-path": {
     "direction": "rtl",
     "overflow": "hidden",
@@ -6734,15 +6721,6 @@
     "font-size": "var(--fs-xs)",
     "overflow-wrap": "anywhere",
     "padding": "var(--space-2) var(--space-3)"
-  },
-  "inspector-foot": {
-    "border-top": "1px solid var(--border-secondary)",
-    "color": "var(--text-muted)",
-    "font-size": "var(--fs-2xs)",
-    "overflow": "hidden",
-    "padding": "var(--space-3) var(--space-4)",
-    "text-overflow": "ellipsis",
-    "white-space": "nowrap"
   },
   "inspector-history-title": {
     "color": "var(--text-secondary)",

@@ -249,6 +249,9 @@ export function ChangesList(props: ChangesListProps): React.ReactElement {
 
       {emptyKind !== "ready" ? <EmptyState {...props} /> : null}
 
+      {/* 没有文件变更时，本会话最近跑过的检查仍然有意义：不让右栏只剩一句空话。 */}
+      {!latest && props.capabilities.checks ? <ChecksBlock checks={props.checks ?? []} /> : null}
+
       {latest ? (
         <section className="inspector-latest" aria-label="最近一轮改动">
           <div className="inspector-latest-head">

@@ -4592,29 +4592,6 @@ min-height: 0;
 }
 .inspector-agent-status { color: var(--text-muted); font-size: var(--fs-2xs); }
 
-.inspector-context {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-3) var(--space-4);
-  border-top: 1px solid var(--border-secondary);
-  color: var(--text-muted);
-  font-size: var(--fs-2xs);
-}
-.inspector-context-value {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.inspector-foot {
-  padding: var(--space-3) var(--space-4);
-  border-top: 1px solid var(--border-secondary);
-  color: var(--text-muted);
-  font-size: var(--fs-2xs);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .diff-viewer-overlay {
   position: fixed;
   top: 0;

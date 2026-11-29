@@ -55,7 +55,7 @@ export function RightSidebar(props: RightSidebarProps = {}) {
   const lang = useLang();
   const zh = lang === "zh";
   const [internalCollapsed, setInternalCollapsed] = useState(false);
-  const [activeTab, setActiveTab] = useState<"changes" | "files" | "subagents" | "browser">("files");
+  const [activeTab, setActiveTab] = useState<"changes" | "files" | "subagents" | "browser">("changes");
   /* 第 6 轮：逐字段选择（原来任何一次无关 set() 都会重渲染整个右栏） */
   const { currentProject, currentSession, sessions, projects } = useProjectStore(
     useShallow((s) => ({
@@ -71,6 +71,18 @@ export function RightSidebar(props: RightSidebarProps = {}) {
   );
   const editingFile = props.editingFile ?? null;
   const setEditingFile = props.onEditingFileChange ?? (() => {});
+
+  /* 右栏“本轮”概览只读当前会话/项目；没有会话时也保留上下文与空态，不整栏变白。 */
+  const sessionId = props.sessionId || currentSession?.id || loadedSessionId || "";
+  const session = sessions.find((s) => s.id === sessionId);
+  const sessionProject = projects.find((p) => p.id === session?.projectId);
+  const workspace = props.workspace || currentProject?.path || sessionProject?.path || "";
+  const contextPercent = contextWater.level.authoritative
+    ? Math.min(100, Math.round(contextWater.level.percent))
+    : null;
+  const contextText = contextPercent === null ? "—" : `${contextPercent}%`;
+  const sessionTitle = session?.title || currentSession?.title || (zh ? "未选择会话" : "No session");
+  const workspaceName = workspace.split(/[/\\]/).filter(Boolean).pop() || (zh ? "未选择项目" : "No project");
 
   // Support both external controlled mode (from TitleBar) and internal mode
   const collapsed = props.collapsed ?? internalCollapsed;
@@ -179,32 +191,45 @@ const effectiveWidth = sidebarWidth;
 
       {/* Tab content */}
       <div className="right-sidebar-content">
-        {activeTab === "changes" && (() => {
-          const sessionId = props.sessionId || currentSession?.id || loadedSessionId || "";
-          const session = sessions.find((s) => s.id === sessionId);
-          const sessionProject = projects.find((p) => p.id === session?.projectId);
-          const workspace = props.workspace || currentProject?.path || sessionProject?.path || "";
-          return sessionId && workspace ? (
-            <>
-              <FileChangesList sessionId={sessionId} workspace={workspace} />
-              <div className="inspector-context">
-                <span>{zh ? "上下文" : "Context"}</span>
-                <span className="inspector-context-value">
-                  {contextWater.level.authoritative
-                    ? `${Math.round(contextWater.level.percent)}%`
-                    : "—"}
+        {activeTab === "changes" && (
+          <>
+            <div className="rail-overview">
+              <div className="rail-overview-head">
+                <span className="rail-overview-kicker">{zh ? "当前会话" : "SESSION"}</span>
+                <span className="rail-overview-live">
+                  <span className="rail-overview-dot" aria-hidden="true" />
+                  {zh ? "最近一轮" : "LATEST"}
                 </span>
               </div>
-              <div className="inspector-foot">
-                {workspace.split(/[/\\]/).filter(Boolean).pop() || workspace}
+              <div className="rail-overview-title" title={sessionTitle}>{sessionTitle}</div>
+              <div className="rail-overview-context">
+                <span>{zh ? "上下文" : "Context"}</span>
+                <span className={contextPercent !== null && contextPercent >= 70 ? "rail-overview-value is-warning" : "rail-overview-value"}>
+                  {contextText}
+                </span>
               </div>
-            </>
-          ) : (
-            <div className="empty-hint is-fill">
-              {zh ? "选择会话和项目后查看改动" : "Select a session and project to view changes"}
+              <div className="rail-overview-track" aria-hidden="true">
+                <span style={{ width: `${contextPercent ?? 0}%` }} />
+              </div>
+              <div className="rail-overview-meta">
+                <span>{workspaceName}</span>
+                <span>{contextWater.level.messageCount} {zh ? "条消息" : "messages"}</span>
+              </div>
             </div>
-          );
-        })()}
+            {sessionId && workspace ? (
+              <FileChangesList sessionId={sessionId} workspace={workspace} inlineDiff />
+            ) : (
+              <div className="rail-empty-summary empty-hint">
+                <div className="rail-fallback-title">
+                  {zh ? "打开一个项目会话" : "Open a project session"}
+                </div>
+                <div className="rail-fallback-detail">
+                  {zh ? "文件变更、检查结果和 diff 预览会出现在这里。" : "File changes, checks and diff preview will appear here."}
+                </div>
+              </div>
+            )}
+          </>
+        )}
         {activeTab === "files" && (
           currentProject ? (
             editingFile ? (
