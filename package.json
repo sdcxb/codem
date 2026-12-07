@@ -2,6 +2,7 @@
   "name": "codem",
   "private": true,
   "version": "1.18.23",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",

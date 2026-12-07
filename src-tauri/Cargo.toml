@@ -3,6 +3,7 @@ name = "codem"
 version = "1.18.23"
 description = "Codem - AI Coding Assistant"
 authors = ["Codem"]
+license = "MIT"
 edition = "2021"
 
 [lints.rust]

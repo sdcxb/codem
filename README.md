@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/Rust-host-B7410E?style=flat-square" alt="Rust" />
   <img src="https://img.shields.io/badge/React-UI-61DAFB?style=flat-square" alt="React" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
@@ -235,4 +236,6 @@ Codem 最初是为 MiMoCode 做的一个 Windows GUI，方便非程序员使用�
 
 ## License
 
-Codem 目前尚未声明开源许可证；在补充 `LICENSE` 前，默认保留所有权利。使用、分发或商用前请先联系作者确认授权。
+Codem 以 [MIT License](LICENSE) 发布。
+
+允许商用、修改、分发和私有衍生；再分发时请保留版权声明与许可声明。MIT 不提供担保；已经按 MIT 发布的版本不能被收回或改成更严格的许可。
