@@ -1,0 +1,28 @@
+﻿<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;width:1280px;height:640px;overflow:hidden}
+body{font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;background:#f3f3f5;color:#18181f}
+.wrap{width:1280px;height:640px;position:relative;overflow:hidden;background:radial-gradient(900px 500px at 88% 30%,#e6e1fb 0,transparent 70%),#f3f3f5}
+.left{position:absolute;left:64px;top:76px;width:555px}
+.logo{display:flex;align-items:center;gap:12px;font-size:18px;font-weight:700}
+.logo img{width:38px;height:38px;border-radius:10px}
+h1{font-size:50px;line-height:1.05;letter-spacing:-.045em;margin:34px 0 16px}
+p{font-size:18px;line-height:1.6;color:#4d4b5c;margin:0 0 22px;max-width:470px}
+.tags{display:flex;flex-wrap:wrap;gap:8px;font-family:"Cascadia Code",monospace;font-size:11px;color:#4f3fc4}
+.tags span{border:1px solid #d9d3f4;background:#f4f1ff;border-radius:999px;padding:4px 9px}
+.shot{position:absolute;right:-22px;top:86px;width:650px;border:1px solid #d9d6e4;border-radius:12px;box-shadow:0 24px 60px rgba(39,34,60,.2);transform:rotate(-1.5deg);overflow:hidden;background:#fff}
+.shot img{display:block;width:100%;height:auto}
+.fade{display:none}
+.foot{position:absolute;left:64px;bottom:42px;font-family:"Cascadia Code",monospace;font-size:11px;color:#7b7788}
+</style></head><body><div class="wrap">
+  <div class="left">
+    <div class="logo"><img src="../../../src-tauri/icons/128x128.png" alt="">Codem</div>
+    <h1>Agent workbench,<br>not a chat box.</h1>
+    <p>Windows 桌面 AI 编程工作台。对话、计划、工具调用、diff 与检查，在一个窗口里完成。</p>
+    <div class="tags"><span>Tauri v2</span><span>Rust host</span><span>React UI</span><span>local-first</span></div>
+  </div>
+  <div class="shot"><img src="../../../screenshots/readme-workbench.png" alt=""></div>
+  <div class="fade"></div>
+  <div class="foot">github.com/sdcxb/codem · Windows 10/11</div>
+</div></body></html>
+

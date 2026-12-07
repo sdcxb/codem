@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="shot.css"><title>Codem diff</title></head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <div class="brand"><img src="../../../src-tauri/icons/128x128.png" alt="">Codem</div>
+    <div class="win-tabs"><span class="win-tab active">Codem</span><span class="win-tab">本地处理</span></div>
+    <div class="win-right"><span>搜索</span><span>帮助</span><span>—</span><span>□</span><span>×</span></div>
+  </div>
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-head"><div><div class="side-title">codem</div><div class="side-sub">Windows 工作区 · main</div></div><div class="side-icon">+</div></div>
+      <div class="nav">
+        <div class="nav-item"><span class="ico">＋</span>新对话</div>
+        <div class="nav-item"><span class="ico">⌕</span>搜索</div>
+        <div class="nav-item"><span class="ico">◫</span>任务中心<span class="badge">12</span></div>
+        <div class="nav-item"><span class="ico">✦</span>技能<span class="badge">18</span></div>
+        <div class="nav-item"><span class="ico">⌁</span>MCP<span class="badge">4</span></div>
+        <div class="nav-item"><span class="ico">◉</span>记忆</div>
+      </div>
+      <div class="side-label">项目</div>
+      <div class="proj"><span class="folder">▸</span>codem</div>
+      <div class="proj"><span class="folder">▸</span>mimo-gui</div>
+      <div class="side-label">会话</div>
+      <div class="sess active"><span class="dot"></span>右栏工作台与内联 diff<span class="time">现在</span></div>
+      <div class="sess"><span class="dot"></span>上下文水位与压缩策略<span class="time">16:40</span></div>
+      <div class="sess"><span class="dot"></span>auth 测试失败排查<span class="time">15:12</span></div>
+      <div class="side-bottom"><div class="avatar">C</div><div><div style="font-size:11px;color:var(--ink)">Codem</div><div style="font-size:9px">本地账户</div></div><div style="margin-left:auto">⚙</div></div>
+    </aside>
+
+    <main class="center diff-center">
+      <div class="diff-head">
+        <span class="crumb">改动 / 本轮</span>
+        <span class="diff-title">src/components/RightSidebar.tsx</span>
+        <span class="diff-summary"><span class="plus">+128</span> <span class="minus">−24</span></span>
+        <div class="diff-toolbar"><div class="seg"><span class="on">内联</span><span>全屏</span></div><button class="btn">在编辑器中打开</button></div>
+      </div>
+      <div class="diff-body">
+        <div class="diff-code">
+          <div class="diff-row hunk"><span></span><span></span><span>@@ -31,18 +31,46 @@ export function RightSidebar({ session })</span></div>
+          <div class="diff-row"><span class="ln">31</span><span class="sign"> </span><span>  const { changes, checks, context } = useStableContextWaterLevel()</span></div>
+          <div class="diff-row"><span class="ln">32</span><span class="sign"> </span><span>  const [tab, setTab] = useState&lt;RailTab&gt;("changes")</span></div>
+          <div class="diff-row"><span class="ln">33</span><span class="sign"> </span><span></span></div>
+          <div class="diff-row del"><span class="ln">34</span><span class="sign">−</span><span>  return (</span></div>
+          <div class="diff-row del"><span class="ln">35</span><span class="sign">−</span><span>    &lt;div className="inspector"&gt;</span></div>
+          <div class="diff-row del"><span class="ln">36</span><span class="sign">−</span><span>      &lt;div className="inspector-empty"&gt;暂无改动&lt;/div&gt;</span></div>
+          <div class="diff-row del"><span class="ln">37</span><span class="sign">−</span><span>    &lt;/div&gt;</span></div>
+          <div class="diff-row add"><span class="ln">34</span><span class="sign">+</span><span>  return (</span></div>
+          <div class="diff-row add"><span class="ln">35</span><span class="sign">+</span><span>    &lt;aside className="rail"&gt;</span></div>
+          <div class="diff-row add"><span class="ln">36</span><span class="sign">+</span><span>      &lt;RailOverview session={session} context={context} /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">37</span><span class="sign">+</span><span>      {tab === "changes" &amp;&amp; (</span></div>
+          <div class="diff-row add"><span class="ln">38</span><span class="sign">+</span><span>        &lt;FileChangesList changes={changes} inlineDiff /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">39</span><span class="sign">+</span><span>      )}</span></div>
+          <div class="diff-row add"><span class="ln">40</span><span class="sign">+</span><span>      &lt;VerificationCheck checks={checks} /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">41</span><span class="sign">+</span><span>    &lt;/aside&gt;</span></div>
+          <div class="diff-row"><span class="ln">42</span><span class="sign"> </span><span>  )</span></div>
+          <div class="diff-row"><span class="ln">43</span><span class="sign"> </span><span>}</span></div>
+          <div class="diff-row"><span class="ln">44</span><span class="sign"> </span><span></span></div>
+          <div class="diff-row hunk"><span></span><span></span><span>@@ -61,8 +89,18 @@ function RailOverview({ session, context })</span></div>
+          <div class="diff-row"><span class="ln">61</span><span class="sign"> </span><span>  return (</span></div>
+          <div class="diff-row"><span class="ln">62</span><span class="sign"> </span><span>    &lt;div className="rail-overview"&gt;</span></div>
+          <div class="diff-row del"><span class="ln">63</span><span class="sign">−</span><span>      &lt;span&gt;当前会话&lt;/span&gt;</span></div>
+          <div class="diff-row add"><span class="ln">63</span><span class="sign">+</span><span>      &lt;div className="rail-overview-head"&gt;</span></div>
+          <div class="diff-row add"><span class="ln">64</span><span class="sign">+</span><span>        &lt;span&gt;{session.title}&lt;/span&gt;</span></div>
+          <div class="diff-row add"><span class="ln">65</span><span class="sign">+</span><span>        &lt;span className="pct"&gt;{context.percent}%&lt;/span&gt;</span></div>
+          <div class="diff-row add"><span class="ln">66</span><span class="sign">+</span><span>      &lt;/div&gt;</span></div>
+          <div class="diff-row"><span class="ln">67</span><span class="sign"> </span><span>      &lt;div className="rail-overview-track"&gt;</span></div>
+          <div class="diff-row"><span class="ln">68</span><span class="sign"> </span><span>        &lt;span style={{ width: `${context.percent}%` }} /&gt;</span></div>
+          <div class="diff-row"><span class="ln">69</span><span class="sign"> </span><span>      &lt;/div&gt;</span></div>
+          <div class="diff-row"><span class="ln">70</span><span class="sign"> </span><span>    &lt;/div&gt;</span></div>
+          <div class="diff-row"><span class="ln">71</span><span class="sign"> </span><span>  )</span></div>
+          <div class="diff-row"><span class="ln">72</span><span class="sign"> </span><span>}</span></div>
+          <div class="diff-row hunk"><span></span><span></span><span>@@ -104,7 +126,24 @@ function FileRow({ file, inlineDiff })</span></div>
+          <div class="diff-row"><span class="ln">104</span><span class="sign"> </span><span>  const meta = useFileMeta(file.path)</span></div>
+          <div class="diff-row del"><span class="ln">105</span><span class="sign">−</span><span>  return &lt;span&gt;{file.path}&lt;/span&gt;</span></div>
+          <div class="diff-row add"><span class="ln">105</span><span class="sign">+</span><span>  return (</span></div>
+          <div class="diff-row add"><span class="ln">106</span><span class="sign">+</span><span>    &lt;button</span></div>
+          <div class="diff-row add"><span class="ln">107</span><span class="sign">+</span><span>      className="file-row"</span></div>
+          <div class="diff-row add"><span class="ln">108</span><span class="sign">+</span><span>      onClick={() =&gt; setInlineDiff(file.path)}</span></div>
+          <div class="diff-row add"><span class="ln">109</span><span class="sign">+</span><span>    &gt;</span></div>
+          <div class="diff-row add"><span class="ln">110</span><span class="sign">+</span><span>      &lt;FileIcon kind={meta.kind} /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">111</span><span class="sign">+</span><span>      &lt;span className="file-path"&gt;{file.path}&lt;/span&gt;</span></div>
+          <div class="diff-row add"><span class="ln">112</span><span class="sign">+</span><span>      &lt;DiffStat added={file.added} removed={file.removed} /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">113</span><span class="sign">+</span><span>    &lt;/button&gt;</span></div>
+          <div class="diff-row add"><span class="ln">114</span><span class="sign">+</span><span>  )</span></div>
+          <div class="diff-row"><span class="ln">115</span><span class="sign"> </span><span>}</span></div>
+          <div class="diff-row hunk"><span></span><span></span><span>@@ -141,6 +180,12 @@ function VerificationCheck({ checks })</span></div>
+          <div class="diff-row"><span class="ln">141</span><span class="sign"> </span><span>  if (!checks.length) return &lt;Empty label="尚未运行检查" /&gt;</span></div>
+          <div class="diff-row add"><span class="ln">142</span><span class="sign">+</span><span>  const allPassed = checks.every(c =&gt; c.status === "pass")</span></div>
+          <div class="diff-row add"><span class="ln">143</span><span class="sign">+</span><span>  return (</span></div>
+          <div class="diff-row add"><span class="ln">144</span><span class="sign">+</span><span>    &lt;div className={allPassed ? "verify pass" : "verify warn"}&gt;</span></div>
+          <div class="diff-row add"><span class="ln">145</span><span class="sign">+</span><span>      {checks.map(c =&gt; &lt;CheckRow key={c.id} check={c} /&gt;)}</span></div>
+          <div class="diff-row add"><span class="ln">146</span><span class="sign">+</span><span>    &lt;/div&gt;</span></div>
+          <div class="diff-row add"><span class="ln">147</span><span class="sign">+</span><span>  )</span></div>
+          <div class="diff-row"><span class="ln">148</span><span class="sign"> </span><span>}</span></div>
+        </div>
+        <div class="diff-side">
+          <div class="side-section">本轮改动 · 3 files</div>
+          <div class="side-file">RightSidebar.tsx<span class="tag">+128 −24</span></div>
+          <div class="side-file">FileChangesList.tsx<span class="tag">+42 −8</span></div>
+          <div class="side-file">changes-list.tsx<span class="tag">+16 −10</span></div>
+          <div class="side-section" style="margin-top:14px">验证</div>
+          <div class="checkrow"><span class="dot pass"></span>build<span class="time">12.4s</span></div>
+          <div class="checkrow"><span class="dot pass"></span>vitest<span class="time">10486</span></div>
+          <div class="checkrow"><span class="dot pass"></span>tsc<span class="time">0 err</span></div>
+          <div class="side-note" style="margin-top:10px"><h4>为什么先做内联</h4><p>右栏的任务是“看这一轮”，不是打开完整编辑器。全屏 diff 仍然保留，但首屏不抢占聊天。</p></div>
+          <div class="detail-block"><h4>上下文</h4><p>18.4k prompt / 7.3k tool schemas<br>cache hit 6,784 · 47 resident tools</p></div>
+          <div class="detail-block"><h4>验证记录</h4><p>build 12.4s · vitest 24.6s<br>tsc 0 errors · 0 warnings<br>覆盖：右栏空态 / 文件行 / 检查行</p></div>
+        </div>
+      </div>
+    </main>
+    <aside class="rail">
+      <div class="rail-tabs"><div class="rail-tab">改动</div><div class="rail-tab active">文件</div><div class="rail-tab">检查</div><div style="margin-left:auto;font-family:'Cascadia Code',monospace;font-size:9px;color:var(--dim)">3 files</div></div>
+      <div class="rail-scroll">
+        <div class="rail-card"><div class="rail-title">文件树 <span class="pct">working tree</span></div>
+          <div class="sess" style="height:23px;font-size:9px"><span class="dot"></span>src/components<span style="margin-left:auto;color:var(--dim)">3</span></div>
+          <div class="sess" style="height:23px;font-size:9px;padding-left:18px"><span class="dot"></span>RightSidebar.tsx<span style="margin-left:auto;color:var(--amber)">M</span></div>
+          <div class="sess" style="height:23px;font-size:9px;padding-left:18px"><span class="dot"></span>FileChangesList.tsx<span style="margin-left:auto;color:var(--amber)">M</span></div>
+          <div class="sess" style="height:23px;font-size:9px;padding-left:18px"><span class="dot"></span>changes-list.tsx<span style="margin-left:auto;color:var(--amber)">M</span></div>
+        </div>
+        <div class="rail-card"><div class="rail-title">Diff 统计</div><div class="change"><div class="f">新增</div><div class="stat">+186</div><div class="bar"><i class="add-b" style="width:88%"></i></div></div><div class="change"><div class="f">删除</div><div class="stat">−42</div><div class="bar"><i class="del-b" style="width:22%"></i></div></div></div>
+        <div class="rail-card"><div class="rail-title">最近检查</div><div class="checkrow"><span class="dot pass"></span>npm run build<span class="time">pass</span></div><div class="checkrow"><span class="dot pass"></span>npx vitest run<span class="time">pass</span></div><div class="checkrow"><span class="dot pass"></span>tsc --noEmit<span class="time">pass</span></div></div>
+      </div>
+      <div class="rail-foot"><span>本地工作区 · git</span><span>⌘⇧D</span></div>
+    </aside>
+  </div>
+</div>
+</body></html>

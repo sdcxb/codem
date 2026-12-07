@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="shot.css"><title>Codem workbench</title></head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <div class="brand"><img src="../../../src-tauri/icons/128x128.png" alt="">Codem</div>
+    <div class="win-tabs"><span class="win-tab active">Codem</span><span class="win-tab">本地处理</span></div>
+    <div class="win-right"><span>搜索</span><span>帮助</span><span>—</span><span>□</span><span>×</span></div>
+  </div>
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-head">
+        <div><div class="side-title">codem</div><div class="side-sub">Windows 工作区 · main</div></div>
+        <div class="side-icon">+</div>
+      </div>
+      <div class="nav">
+        <div class="nav-item active"><span class="ico">＋</span>新对话</div>
+        <div class="nav-item"><span class="ico">⌕</span>搜索</div>
+        <div class="nav-item"><span class="ico">◫</span>任务中心<span class="badge">12</span></div>
+        <div class="nav-item"><span class="ico">✦</span>技能<span class="badge">18</span></div>
+        <div class="nav-item"><span class="ico">⌁</span>MCP<span class="badge">4</span></div>
+        <div class="nav-item"><span class="ico">◉</span>记忆</div>
+        <div class="nav-item"><span class="ico">▤</span>知识笔记本</div>
+      </div>
+      <div class="side-label">项目</div>
+      <div class="proj"><span class="folder">▸</span>codem</div>
+      <div class="proj"><span class="folder">▸</span>mimo-gui</div>
+      <div class="proj"><span class="folder">▸</span>codem-docs</div>
+      <div class="side-label">会话</div>
+      <div class="sess active"><span class="dot"></span>右栏工作台与内联 diff<span class="time">现在</span></div>
+      <div class="sess"><span class="dot"></span>上下文水位与压缩策略<span class="time">16:40</span></div>
+      <div class="sess"><span class="dot"></span>auth 测试失败排查<span class="time">15:12</span></div>
+      <div class="sess"><span class="dot"></span>发布 1.18.23<span class="time">昨天</span></div>
+      <div class="side-bottom"><div class="avatar">C</div><div><div style="font-size:11px;color:var(--ink)">Codem</div><div style="font-size:9px">本地账户</div></div><div style="margin-left:auto">⚙</div></div>
+    </aside>
+
+    <main class="center">
+      <div class="center-head">
+        <span class="crumb">codem / 会话</span>
+        <span class="center-title">右栏工作台与内联 diff</span>
+        <span class="chip">main</span>
+        <span class="chip model">deepseek-chat</span>
+        <div class="center-actions"><div class="icon-btn">⋯</div><div class="icon-btn">◫</div><div class="icon-btn">↗</div></div>
+      </div>
+      <div class="chat-scroll">
+        <div class="msg-user">把右栏做成真正的工作台：文件变更、检查、内联 diff 都要可见。别只放一个“暂无改动”。</div>
+        <div class="msg-ai">
+          <div class="ai-avatar">C</div>
+          <div class="ai-body">
+            <div class="ai-meta"><b>Codem</b><span>刚刚</span><span>·</span><span>1 分 48 秒</span><span class="chip" style="font-size:8px">4 步</span></div>
+            <div class="thinking">思考 18 秒 · 先读右栏组件，再把文件/检查/diff 接进同一个状态源。</div>
+            <div class="plan">
+              <div class="plan-step done"><span class="n">✓</span>读取右栏</div>
+              <div class="plan-step done"><span class="n">✓</span>设计状态</div>
+              <div class="plan-step done"><span class="n">✓</span>接入 diff</div>
+              <div class="plan-step"><span class="n">4</span>跑检查</div>
+            </div>
+            <p class="prose">右栏不是聊天附件，它应该回答“这一轮改了什么、验证了什么”。我会把 <code>FileChangesList</code>、检查结果和当前会话水位接到一个 panel 里；diff 先在栏内展开，保留全屏入口。</p>
+            <div class="tool">
+              <div class="tool-head"><span class="name">read</span><span>src/components/RightSidebar.tsx</span><span class="ok">✓ 1.2s</span></div>
+              <div class="tool-body"><span class="dim">1  import</span> { useEffect, useState } from "react"
+<span class="dim">2  import</span> { FileChangesList } from "./FileChangesList"
+<span class="dim">3  import</span> { VerificationCheck } from "./VerificationCheck"
+<span class="dim">…</span>
+<span class="dim">42</span>  const { changes, checks, context } = useStableContextWaterLevel()</div>
+            </div>
+            <div class="tool">
+              <div class="tool-head"><span class="name">edit</span><span>src/components/RightSidebar.tsx</span><span class="ok">✓ +186 −42</span></div>
+              <div class="tool-body"><span class="del">-  {changes.length === 0 && &lt;div className="empty"&gt;暂无改动&lt;/div&gt;}</span>
+<span class="add">+  &lt;RailOverview session={session} context={context} /&gt;</span>
+<span class="add">+  &lt;FileChangesList changes={changes} inlineDiff /&gt;</span>
+<span class="add">+  &lt;VerificationCheck checks={checks} /&gt;</span>
+<span class="dim">… 以及 3 个文件的状态与空态分支</span></div>
+            </div>
+            <div class="tool">
+              <div class="tool-head"><span class="name">bash</span><span>npm run build &amp;&amp; npx vitest run</span><span class="ok">✓ 24.6s</span></div>
+              <div class="tool-body"><span class="dim">vite v6.4.3 building for production...</span>
+<span class="add">✓ 7300 modules transformed.</span>
+<span class="add">✓ built in 12.41s</span>
+<span class="dim">Test Files  1017 passed (1017)</span>
+<span class="dim">     Tests  10486 passed | 18 skipped</span></div>
+            </div>
+            <div class="check"><div class="mark">✓</div><div><b>验证通过</b><p>build ✓ 12.4s · vitest ✓ 10486 passed · tsc ✓ 0 errors</p></div></div>
+            <div class="final"><b>完成。</b>右栏现在有三个真实层级：本轮概览、文件变更、检查；点文件直接在栏内看 diff，空态也有“为什么为空”的说明。首屏不再是一块灰色空白。</div>
+          </div>
+        </div>
+      </div>
+      <div class="composer">
+        <div class="hint">输入消息… <span style="color:var(--dim)">@ 提及文件 / 命令</span></div>
+        <div class="row"><span>＋</span><span>@</span><span>⌘</span><span class="tag">完全访问</span><span style="margin-left:8px">deepseek-chat</span><span style="margin-left:auto">⌘↵</span><div class="send">↑</div></div>
+      </div>
+    </main>
+
+    <aside class="rail">
+      <div class="rail-tabs"><div class="rail-tab active">改动</div><div class="rail-tab">文件</div><div class="rail-tab">检查</div><div style="margin-left:auto;font-family:'Cascadia Code',monospace;font-size:9px;color:var(--dim)">3 files</div></div>
+      <div class="rail-scroll">
+        <div class="rail-card">
+          <div class="rail-title">右栏工作台与内联 diff <span class="pct">42%</span></div>
+          <div class="rail-sub">workspace: codem · 10 条消息 · 2.4k / 5.8k</div>
+          <div class="track"><span style="width:42%"></span></div>
+        </div>
+        <div class="rail-card">
+          <div class="rail-title">本轮改动 <span class="pct">+186 −42</span></div>
+          <div class="change"><div class="f">RightSidebar.tsx</div><div class="stat">M +128 −24</div><div class="bar"><i class="add-b" style="width:58%"></i><i class="del-b" style="width:12%"></i></div></div>
+          <div class="change"><div class="f">FileChangesList.tsx</div><div class="stat">M +42 −8</div><div class="bar"><i class="add-b" style="width:31%"></i><i class="del-b" style="width:6%"></i></div></div>
+          <div class="change"><div class="f">changes-list.tsx</div><div class="stat">M +16 −10</div><div class="bar"><i class="add-b" style="width:18%"></i><i class="del-b" style="width:9%"></i></div></div>
+        </div>
+        <div class="rail-card">
+          <div class="rail-title">最近检查</div>
+          <div class="checkrow"><span class="dot pass"></span>npm run build<span class="time">12.4s</span></div>
+          <div class="checkrow"><span class="dot pass"></span>npx vitest run<span class="time">10486</span></div>
+          <div class="checkrow"><span class="dot pass"></span>tsc --noEmit<span class="time">0 err</span></div>
+          <div class="checkrow"><span class="dot warn"></span>ui-consistency<span class="time">warn 0</span></div>
+        </div>
+        <div class="rail-card" style="padding:8px">
+          <div class="rail-title" style="margin-bottom:6px">内联 diff <span class="pct">RightSidebar.tsx</span></div>
+          <div class="diff-preview">
+            <div class="diff-line"><span class="ln">38</span><span> case "changes":</span></div>
+            <div class="diff-line del"><span class="ln">39</span><span>-  return &lt;EmptyState /&gt;</span></div>
+            <div class="diff-line add"><span class="ln">39</span><span>+  return &lt;RailOverview</span></div>
+            <div class="diff-line add"><span class="ln">40</span><span>+    session={session}</span></div>
+            <div class="diff-line add"><span class="ln">41</span><span>+    context={context} /&gt;</span></div>
+            <div class="diff-line"><span class="ln">42</span><span>   &lt;FileChangesList</span></div>
+            <div class="diff-line add"><span class="ln">43</span><span>+    inlineDiff</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="rail-foot"><span>会话数据 · 本地 JSONL + SQLite</span><span>⌘⇧D</span></div>
+    </aside>
+  </div>
+</div>
+</body></html>

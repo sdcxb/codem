@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="shot.css"><title>Codem agents</title></head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <div class="brand"><img src="../../../src-tauri/icons/128x128.png" alt="">Codem</div>
+    <div class="win-tabs"><span class="win-tab active">Codem</span><span class="win-tab">本地处理</span></div>
+    <div class="win-right"><span>搜索</span><span>帮助</span><span>—</span><span>□</span><span>×</span></div>
+  </div>
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-head"><div><div class="side-title">codem</div><div class="side-sub">Windows 工作区 · main</div></div><div class="side-icon">+</div></div>
+      <div class="nav">
+        <div class="nav-item"><span class="ico">＋</span>新对话</div>
+        <div class="nav-item"><span class="ico">⌕</span>搜索</div>
+        <div class="nav-item active"><span class="ico">◫</span>任务中心<span class="badge">12</span></div>
+        <div class="nav-item"><span class="ico">✦</span>技能<span class="badge">18</span></div>
+        <div class="nav-item"><span class="ico">⌁</span>MCP<span class="badge">4</span></div>
+        <div class="nav-item"><span class="ico">◉</span>记忆</div>
+      </div>
+      <div class="side-label">项目</div>
+      <div class="proj"><span class="folder">▸</span>codem</div>
+      <div class="proj"><span class="folder">▸</span>mimo-gui</div>
+      <div class="side-label">团队</div>
+      <div class="sess active"><span class="dot"></span>Release crew<span class="time">4</span></div>
+      <div class="sess"><span class="dot"></span>Auth hardening<span class="time">3</span></div>
+      <div class="sess"><span class="dot"></span>Docs pass<span class="time">2</span></div>
+      <div class="side-bottom"><div class="avatar">C</div><div><div style="font-size:11px;color:var(--ink)">Codem</div><div style="font-size:9px">本地账户</div></div><div style="margin-left:auto">⚙</div></div>
+    </aside>
+
+    <main class="center agents-center">
+      <div class="agents-head">
+        <div><h2>任务中心</h2><p>项目工作台 · codem / Release crew</p></div>
+        <div class="agents-actions"><button class="btn">+ 新建团队</button><button class="btn primary">派发任务</button></div>
+      </div>
+      <div class="agents-body" style="grid-column:1/3">
+        <div class="board">
+          <div class="stats">
+            <div class="stat"><div class="k">进行中</div><div class="v">2 <small>agents</small></div></div>
+            <div class="stat"><div class="k">待处理</div><div class="v">3 <small>tasks</small></div></div>
+            <div class="stat"><div class="k">今日完成</div><div class="v">12 <small>tasks</small></div></div>
+            <div class="stat"><div class="k">今日 token</div><div class="v">1.2M <small>· 93% cache</small></div></div>
+          </div>
+          <div class="columns">
+            <div class="col">
+              <div class="col-head">进行中 <span class="count">2</span></div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">EX</div><div class="agent-name">Explorer</div><div class="agent-state">running</div></div>
+                <div class="agent-desc">只读探索 <code>src/core/llm</code>，定位上下文压缩入口；不写文件。</div>
+                <div class="agent-meta"><span class="pill">read-only</span><span class="pill">clean context</span><span style="margin-left:auto">18.4k / 40k</span></div>
+              </div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar" style="background:#f5dfe0;color:#a2433e">IM</div><div class="agent-name">Implementer</div><div class="agent-state">running</div></div>
+                <div class="agent-desc">改 <code>RightSidebar.tsx</code> 与 <code>FileChangesList.tsx</code>，接内联 diff。</div>
+                <div class="agent-meta"><span class="pill">5 files</span><span class="pill">worktree</span><span style="margin-left:auto">+186 −42</span></div>
+              </div>
+              <div class="agent-card" style="border-style:dashed;background:#faf9fc">
+                <div class="agent-top"><div class="agent-avatar">SV</div><div class="agent-name">Reviewer</div><div class="agent-state queue">queued</div></div>
+                <div class="agent-desc">在独立上下文里复核 diff 与测试，只回结论和证据。</div>
+                <div class="agent-meta"><span class="pill">independent</span><span class="pill">evidence</span><span style="margin-left:auto">waits</span></div>
+              </div>
+            </div>
+            <div class="col">
+              <div class="col-head">待处理 <span class="count">3</span></div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">RU</div><div class="agent-name">UI checker</div><div class="agent-state queue">queued</div></div>
+                <div class="agent-desc">检查右栏在 1440 / 2831 宽度下的密度、空态和溢出。</div>
+                <div class="agent-meta"><span class="pill">read-only</span><span class="pill">visual</span><span style="margin-left:auto">#142</span></div>
+              </div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">TS</div><div class="agent-name">Test runner</div><div class="agent-state queue">queued</div></div>
+                <div class="agent-desc">跑 build / vitest / tsc，失败时带最小复现回父会话。</div>
+                <div class="agent-meta"><span class="pill">shell</span><span class="pill">allowed</span><span style="margin-left:auto">#143</span></div>
+              </div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">DC</div><div class="agent-name">Docs writer</div><div class="agent-state queue">queued</div></div>
+                <div class="agent-desc">把本轮右栏改动写进 release notes 和 README 片段。</div>
+                <div class="agent-meta"><span class="pill">docs</span><span class="pill">delegated</span><span style="margin-left:auto">#144</span></div>
+              </div>
+            </div>
+            <div class="col">
+              <div class="col-head">已完成 <span class="count">12</span></div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">RC</div><div class="agent-name">Release crew</div><div class="agent-state done">done</div></div>
+                <div class="agent-desc">3 个成员并行：发版说明、资产校验、远端 manifest。</div>
+                <div class="agent-meta"><span class="pill">squad</span><span class="pill">3 agents</span><span style="margin-left:auto">1.18.23</span></div>
+              </div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">CG</div><div class="agent-name">CodeGraph indexer</div><div class="agent-state done">done</div></div>
+                <div class="agent-desc">索引 1,061 个源文件，生成符号图与引用边。</div>
+                <div class="agent-meta"><span class="pill">index</span><span class="pill">local</span><span style="margin-left:auto">2m 11s</span></div>
+              </div>
+              <div class="agent-card">
+                <div class="agent-top"><div class="agent-avatar">PP</div><div class="agent-name">Panel polish</div><div class="agent-state done">done</div></div>
+                <div class="agent-desc">统一右栏卡片、空态和检查行的视觉语法。</div>
+                <div class="agent-meta"><span class="pill">design</span><span class="pill">ui</span><span style="margin-left:auto">14 files</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="board-foot">
+            <div class="foot-stat"><b>并发预算</b><span>2 / 5 active</span></div>
+            <div class="foot-stat"><b>委派深度</b><span>≤ 2 levels</span></div>
+            <div class="foot-stat"><b>去重</b><span>same prompt · 10 min</span></div>
+            <div class="foot-stat"><b>产物</b><span>diff.patch + checks.json</span></div>
+          </div>
+        </div>
+        <aside class="agent-detail">
+          <div class="detail-block">
+            <h4>Release crew</h4>
+            <p>团队模板：Release / 3 个角色 / 共享目标。成员看不到彼此的完整轨迹，只回 summary 与 artifact。</p>
+            <div class="team-row"><span class="mini">EX</span>探索发布脚本<span style="margin-left:auto;color:var(--green)">done</span></div>
+            <div class="team-row"><span class="mini">IM</span>生成 release notes<span style="margin-left:auto;color:var(--green)">done</span></div>
+            <div class="team-row"><span class="mini">SV</span>校验 latest.json<span style="margin-left:auto;color:var(--amber)">running</span></div>
+          </div>
+          <div class="detail-block">
+            <h4>上下文账本</h4>
+            <p>父会话只留 settlement；每个 worker 独立计费。<br>并发上限 5 · 深度 ≤2 · 单轮预算 200k。</p>
+          </div>
+          <div class="detail-block">
+            <h4>最近活动</h4>
+            <div class="timeline">
+              <div class="tl"><span class="pt"></span><div><b>Explorer</b> 找到 compaction 入口<br><span style="color:var(--dim)">12:41:02</span></div></div>
+              <div class="tl"><span class="pt"></span><div><b>Implementer</b> 写入右栏 186 行<br><span style="color:var(--dim)">12:43:18</span></div></div>
+              <div class="tl"><span class="pt"></span><div><b>Reviewer</b> 复核 diff 与 checks<br><span style="color:var(--dim)">12:44:05</span></div></div>
+            </div>
+          </div>
+          <div class="detail-block">
+            <h4>产物</h4>
+            <div class="side-file">diff.patch<span class="tag">+186 −42</span></div>
+            <div class="side-file">checks.json<span class="tag">3 passed</span></div>
+          </div>
+        </aside>
+      </div>
+    </main>
+    <aside class="rail">
+      <div class="rail-tabs"><div class="rail-tab active">概览</div><div class="rail-tab">看板</div><div class="rail-tab">收件箱</div></div>
+      <div class="rail-scroll">
+        <div class="rail-card"><div class="rail-title">当前目标 <span class="pct">62%</span></div><div class="rail-sub">把右栏做成可审查的工作台</div><div class="track"><span style="width:62%"></span></div></div>
+        <div class="rail-card"><div class="rail-title">团队模板</div><div class="team-row"><span class="mini">RC</span>Release crew<span style="margin-left:auto;color:var(--muted)">3</span></div><div class="team-row"><span class="mini">AH</span>Auth hardening<span style="margin-left:auto;color:var(--muted)">3</span></div><div class="team-row"><span class="mini">DP</span>Docs pass<span style="margin-left:auto;color:var(--muted)">2</span></div></div>
+        <div class="rail-card"><div class="rail-title">资源</div><div class="checkrow"><span class="dot pass"></span>SQLite<span class="time">local</span></div><div class="checkrow"><span class="dot pass"></span>JSONL<span class="time">local</span></div><div class="checkrow"><span class="dot warn"></span>2 active<span class="time">max 5</span></div></div>
+        <div class="rail-card"><div class="rail-title">快捷入口</div><div class="side-file">打开项目工作台<span class="tag">⌘⇧P</span></div><div class="side-file">新建委派<span class="tag">⌘⇧D</span></div><div class="side-file">查看全部运行<span class="tag">⌘⇧A</span></div></div>
+      </div>
+      <div class="rail-foot"><span>任务中心 · 本地运行</span><span>v1.18.23</span></div>
+    </aside>
+  </div>
+</div>
+</body></html>
