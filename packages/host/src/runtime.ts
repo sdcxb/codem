@@ -157,7 +157,10 @@ export class HostRuntime {
     this.client = new ServeClient({
       bin: config.dbBin,
       dbPath: config.dbPath,
-      searchDbPath: join(config.dataHome, "search", "index.db"),
+      // 与桌面端同一规则；显式 main 时不传，保持旧版 CLI 参数形状。
+      ...(process.env.CODEM_FTS_ENGINE === "main"
+        ? {}
+        : { searchDbPath: join(config.dataHome, "search", "index.db") }),
     });
     this.transport = new NodeTransport(this.client, config.dbPath);
     this.llm = deps.llm !== undefined ? deps.llm : takeLlmConfigFromEnv(process.env);
@@ -235,6 +238,10 @@ export class HostRuntime {
         retryable: true,
       });
     }
+    // 搜索侧车回填：与桌面同一函数；后台跑，不阻塞 Host 就绪。
+    void import("../../../src/core/storage/bootstrap")
+      .then(({ repairSearchStoreOnce }) => repairSearchStoreOnce("host.search-backfill"))
+      .catch((e) => console.warn("[host] 搜索侧车回填启动失败:", e));
     /**
      * 只读文件变更服务：与桌面**同一份** `FileChangeTracker` 写入的
      * `turn_file_changes`，按 `created_at DESC` 分页读（不读 `patch` 列、不进 LRU）。

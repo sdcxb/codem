@@ -671,6 +671,20 @@ export async function repairSearchIndexOnce(
   // 已删 —— `kind` 收成 "rust" 后它恒不成立，且"引擎为 rust"这条 skipped 原因自相矛盾。
   const port = getStoragePort();
 
+  // 拆分布局由 `search.backfill` 负责；不要在这里再做一遍主库 fts.rebuild_all
+  // （那会把同一批会话扫两次，且可能把“部分失败”写成已修标记）。
+  try {
+    const data = port.data as unknown as {
+      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    const health = await data.command<{ mode?: string }>("search.health", {});
+    if (health?.mode === "search") {
+      return { kind: "skipped", reason: "拆分布局由 search.backfill 负责" };
+    }
+  } catch {
+    /* 老二进制没有 search.health：继续走单文件修复 */
+  }
+
   const MARKER = "codem-fts-bigram-rebuilt";
   try {
     const settings = await port.data.query<{ key: string; value: string }>("crud.list", {
@@ -745,21 +759,34 @@ export async function repairSearchStoreOnce(
   }
 
   let processed = 0;
+  let done = false;
+  const failures: string[] = [];
   try {
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 100; i++) {
       const res = await data.command<{
         processed?: number;
         done?: boolean;
         has_more?: boolean;
         failures?: string[];
         cursor?: string | null;
-      }>("search.backfill", { limit: 100 });
+      }>("search.backfill", { limit: 20 });
       processed += res?.processed ?? 0;
-      if ((res?.failures ?? []).length > 0) {
-        throw new Error(`搜索回填失败：${res.failures!.slice(0, 3).join("; ")}`);
+      if ((res?.failures ?? []).length > 0) failures.push(...res.failures!);
+      if (res?.done) {
+        done = true;
+        break;
       }
-      if (res?.done) break;
       if (!res?.has_more) break;
+    }
+    if (failures.length > 0) {
+      return {
+        kind: "failed",
+        error: new Error(`搜索回填有 ${failures.length} 个会话失败：${failures.slice(0, 3).join("; ")}`),
+      };
+    }
+    if (!done) {
+      console.log(`[Storage] 搜索侧车回填本批完成：${processed} 个会话，仍有剩余（下次启动继续）`);
+      return { kind: "skipped", reason: `回填本批完成 ${processed} 个会话，仍有剩余` };
     }
     console.log(`[Storage] 搜索侧车回填完成：${processed} 个会话（分批）`);
     return { kind: "backfilled", processed };

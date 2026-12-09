@@ -488,13 +488,15 @@ pub fn backfill(engine: &Engine, p: &Value) -> DbResult<Value> {
                 current_cursor = Some(sid.clone());
             }
             Err(e) => {
-                // 停在该会话（游标不前进）：下次调用会重试它，而不是静默跳过
+                // 单个坏会话不能卡死全量回填：记下、推进游标、继续。
+                // 失败随结果返回；游标已经越过它，下一次从后面继续。
                 failures.push(format!("{sid}: {e}"));
-                break;
+                let _ = search.state_set("backfill.cursor", sid);
+                current_cursor = Some(sid.clone());
             }
         }
     }
-    let done = !more_possible && failures.is_empty();
+    let done = !more_possible;
     if done {
         let _ = search.state_set("backfill.done_at", &crate::schema::now_ms().to_string());
     }

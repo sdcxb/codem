@@ -147,6 +147,29 @@ Returns matching messages with snippets showing the matched content.`,
  * - 引擎返回**真实正文**（索引里存的是切分后的文本，不能直接展示），
  *   这里在正文上按查询词生成片段（高亮用方括号，与旧格式一致）。
  */
+/**
+ * 搜索索引是否仍在回填。
+ *
+ * 拆库后侧车初始为空；如果这里把“索引还没建完”当成“没有结果”，
+ * 模型会确信历史里没有相关内容（假空）。只读 health，不改状态。
+ */
+async function searchIndexPending(): Promise<boolean> {
+  try {
+    const { hasStoragePort, getStoragePort } = await import("../../storage/port");
+    if (!hasStoragePort()) return false;
+    const data = getStoragePort().data as unknown as {
+      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    const health = await data.command<{ mode?: string; backfill_done_at?: number | null }>(
+      "search.health",
+      {},
+    );
+    return health?.mode === "search" && !health?.backfill_done_at;
+  } catch {
+    return false;
+  }
+}
+
 async function searchViaRust(
   query: string,
   limit: number,

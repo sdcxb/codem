@@ -180,6 +180,7 @@ index / FTS / event = best-effort / async
 - **meta/content 仍未物理拆分**。它们和消息/事件/设置强耦合，按 ADR 第 3 条要等 projector 目标迁移；本轮只拆派生搜索库。
 - **历史会话兼容**：主库 `messages`/`sessions` 原样保留，搜索侧车只从它们重建；JSONL 日志仍按 v1 快照 + v1 兼容 delta 读取。`CODEM_FTS_ENGINE=main` 立即回到主库 `session_fts`（冻结副本），不需要迁移/回滚数据库。
 - 旧日志中的纯 v1 快照无需迁移；含 delta 的日志可用 `migrateSessionLogToSnapshots()` 折叠成 v1 快照，但搜索拆库本身不依赖日志迁移。
+- **回滚边界**：`CODEM_FTS_ENGINE=main` 回到冻结主 FTS，消息数据完整；但拆分期间新增/删除的消息不会自动补进主 FTS，搜索会缺这一段。需要无损回滚时，应先跑一次 `fts.rebuild_all`（主库目标）再切换。
 
 Phase 3 的搜索库拆分设计评审结论仍是：独立 `search/index.db` + 第二个 `Engine`，不是 ATTACH（共享同一把写锁且 authorizer 禁止）。
 
