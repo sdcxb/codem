@@ -1584,6 +1584,7 @@ export interface SessionLogV2FileVerification extends LegacyV2MigrationVerificat
   skippedLines: number;
   tornTailLines: number;
   salvagedLines: number;
+  deltaLines: number;
 }
 
 /**
@@ -1595,14 +1596,25 @@ export async function verifySessionLogV2Migration(
   sessionId: string,
 ): Promise<SessionLogV2FileVerification> {
   const scan = await scanSessionLogRecords(sessionId);
+  const deltaLines = scan.entries.filter((entry) => entry.kind === "delta").length;
   const verification = verifyLegacySessionLogMigration(
     scan.records as Array<JsonlMessageRecord & { deleted?: boolean }>,
   );
+  if (deltaLines > 0) {
+    verification.mismatches.push({
+      messageId: "*",
+      field: "delta",
+      legacy: deltaLines,
+      v2: 0,
+    });
+    verification.ok = false;
+  }
   return {
     ...verification,
     sessionId,
     skippedLines: scan.skippedLines,
     tornTailLines: scan.tornTailLines,
     salvagedLines: scan.salvagedLines,
+    deltaLines,
   };
 }

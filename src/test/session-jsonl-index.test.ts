@@ -190,6 +190,17 @@ describe("追加日志（JSONL）", () => {
     expect(files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.includes('"status":"done"'))).toHaveLength(1);
   });
 
+  it("SLOG-2e: 混合 delta 日志不能被 v1 迁移验收误判为无损", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await flushSessionLogWrites(SESSION);
+
+    const verification = await verifySessionLogV2Migration(SESSION);
+    expect(verification.deltaLines).toBe(1);
+    expect(verification.ok, "v1→v2 迁移还没折叠 delta，不能报 ok").toBe(false);
+    expect((await readSessionMessages(SESSION)).messages[0].content).toBe("AB");
+  });
+
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {
     const path = "C:\\appdata\\sessions\\sess-jsonl.jsonl";
     files.set(
