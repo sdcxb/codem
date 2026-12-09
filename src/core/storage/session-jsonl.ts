@@ -1510,4 +1510,3 @@ export function verifyLegacySessionLogMigration(
 
   return { ok: mismatches.length === 0, compared: legacy.size, mismatches };
 }
-
