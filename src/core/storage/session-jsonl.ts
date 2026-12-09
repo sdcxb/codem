@@ -1404,3 +1404,110 @@ export function foldSessionLogV2Incremental(
 export function emptySessionLogV2Projection(): SessionLogV2Projection {
   return { messages: [], cursor: 0 };
 }
+
+/**
+ * 增量 projector 的最小内存实现。
+ *
+ * 生产 projector 以后把同一套 `feed()` 结果写进 content/search 读模型；
+ * 这里先固定“幂等 + cursor”语义，避免每个消费者各写一份折叠逻辑。
+ */
+export class SessionLogV2Projector {
+  private projection: SessionLogV2Projection = emptySessionLogV2Projection();
+
+  get cursor(): number {
+    return this.projection.cursor;
+  }
+
+  snapshot(): SessionLogV2Projection {
+    return {
+      messages: this.projection.messages.map(cloneLogRecord),
+      cursor: this.projection.cursor,
+    };
+  }
+
+  feed(records: readonly unknown[]): SessionLogV2Projection {
+    this.projection = foldSessionLogV2Incremental(records, this.projection);
+    return this.snapshot();
+  }
+
+  reset(): void {
+    this.projection = emptySessionLogV2Projection();
+  }
+}
+
+export interface LegacyV2MigrationMismatch {
+  messageId: string;
+  field: string;
+  legacy: unknown;
+  v2: unknown;
+}
+
+export interface LegacyV2MigrationVerification {
+  ok: boolean;
+  compared: number;
+  mismatches: LegacyV2MigrationMismatch[];
+}
+
+function comparableValue(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * 一次性迁移的离线验收：v1 最终状态 vs v2 折叠结果逐字段比较。
+ *
+ * 这是 runbook 第 3 步的纯函数核心；不写盘、不切读。
+ */
+export function verifyLegacySessionLogMigration(
+  records: readonly (JsonlMessageRecord & { deleted?: boolean })[],
+): LegacyV2MigrationVerification {
+  const legacy = new Map<string, JsonlMessageRecord & { deleted?: boolean }>();
+  for (const record of records) {
+    if (record && typeof record.id === "string") legacy.set(record.id, record);
+  }
+  const folded = foldSessionLogV2(compactLegacySessionLogToV2(records));
+  const v2ById = new Map(folded.messages.map((message) => [message.id, message]));
+  const mismatches: LegacyV2MigrationMismatch[] = [];
+  const fields = [
+    "content",
+    "reasoning",
+    "role",
+    "timestamp",
+    "model",
+    "status",
+    "toolCalls",
+    "generatedFiles",
+    "retrievedSources",
+    "attachments",
+    "metadata",
+    "hidden",
+    "trimmed",
+  ] as const;
+
+  for (const [id, record] of legacy) {
+    if (record.deleted) {
+      if (v2ById.has(id)) {
+        mismatches.push({ messageId: id, field: "deleted", legacy: true, v2: false });
+      }
+      continue;
+    }
+    const migrated = v2ById.get(id);
+    if (!migrated) {
+      mismatches.push({ messageId: id, field: "presence", legacy: true, v2: false });
+      continue;
+    }
+    for (const field of fields) {
+      const before = comparableValue((record as unknown as Record<string, unknown>)[field]);
+      const after = comparableValue((migrated as unknown as Record<string, unknown>)[field]);
+      if (before !== after) {
+        mismatches.push({ messageId: id, field, legacy: before, v2: after });
+      }
+    }
+  }
+
+  return { ok: mismatches.length === 0, compared: legacy.size, mismatches };
+}
+

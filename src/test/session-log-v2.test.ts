@@ -13,6 +13,8 @@ import {
   compactLegacySessionLogToV2,
   foldSessionLogV2,
   foldSessionLogV2Incremental,
+  SessionLogV2Projector,
+  verifyLegacySessionLogMigration,
   type JsonlMessageRecord,
   type SessionLogV2Record,
 } from "../core/storage/session-jsonl";
@@ -130,5 +132,37 @@ describe("session log v2 contract", () => {
     expect(second.messages[0].content).toBe("你好");
     expect(second.messages[0].status).toBe("done");
     expect(second.cursor).toBe(4);
+  });
+
+  it("V2-7: projector feed is incremental and reset returns to empty cursor", () => {
+    const projector = new SessionLogV2Projector();
+    projector.feed([
+      { v: 2, kind: "snapshot", seq: 1, message: { ...base } },
+      { v: 2, kind: "delta", seq: 2, sessionId: "s1", messageId: "m1", field: "content", text: "A" },
+    ]);
+    expect(projector.cursor).toBe(2);
+
+    projector.feed([
+      { v: 2, kind: "delta", seq: 2, sessionId: "s1", messageId: "m1", field: "content", text: "A" },
+      { v: 2, kind: "delta", seq: 3, sessionId: "s1", messageId: "m1", field: "content", text: "B" },
+    ]);
+    expect(projector.snapshot().messages[0].content).toBe("AB");
+    expect(projector.cursor).toBe(3);
+
+    projector.reset();
+    expect(projector.cursor).toBe(0);
+    expect(projector.snapshot().messages).toEqual([]);
+  });
+
+  it("V2-8: legacy-to-v2 verification compares final state and preserves tombstones", () => {
+    const result = verifyLegacySessionLogMigration([
+      base,
+      { ...base, content: "最终", status: "done", toolCalls: [{ id: "tc1", tool: "read" }] },
+      { ...base, id: "gone", content: "删掉", deleted: true },
+    ] as Array<JsonlMessageRecord & { deleted?: boolean }>);
+
+    expect(result.ok).toBe(true);
+    expect(result.compared).toBe(2);
+    expect(result.mismatches).toEqual([]);
   });
 });

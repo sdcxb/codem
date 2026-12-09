@@ -127,6 +127,8 @@ index / FTS / event = best-effort / async
 - `compactLegacySessionLogToV2()` — 把 v1 后写者胜日志压成 v2 snapshot/tombstone，保留 toolCalls/附件元数据/metadata
 - `foldSessionLogV2()` — 从 snapshot + delta + patch 折叠出最终消息与 cursor
 - `foldSessionLogV2Incremental()` — 只消费 `seq > cursor`，重放幂等
+- `SessionLogV2Projector` — 增量 feed / snapshot / reset 的最小 projector 内核
+- `verifyLegacySessionLogMigration()` — v1 最终状态 vs v2 折叠结果逐字段核对（离线迁移 gate）
 - `SessionLogV2Record` / `SESSION_LOG_V2_VERSION`
 - `src/test/session-log-v2.test.ts` — 迁移、delta、seq 排序、墓碑、无 snapshot 的 delta、增量重放
 
