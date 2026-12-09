@@ -720,6 +720,52 @@ export async function repairSearchIndexOnce(
 }
 
 /**
+ * 内容库一次性迁移（meta/content 拆分）。
+ *
+ * 必须在任何“读会话消息”之前执行：迁移标记写入前，`Engine::content_target()`
+ * 仍读主库；写入后才切换。失败时保持主库读路径，历史对话不会消失。
+ */
+export async function ensureContentMigratedOnce(
+  label = "storage.content-migrate",
+): Promise<
+  | { kind: "skipped"; reason: string }
+  | { kind: "migrated"; counts?: Record<string, number> }
+  | { kind: "failed"; error: unknown }
+> {
+  if (!hasStoragePort()) return { kind: "skipped", reason: "端口未注册" };
+  const port = getStoragePort();
+  const data = port.data as unknown as {
+    command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+  };
+  try {
+    const health = await data.command<{
+      mode?: string;
+      migrated_at?: number | null;
+    }>("content.health", {});
+    if (health?.mode !== "content") {
+      return { kind: "skipped", reason: "未启用内容拆分" };
+    }
+    if (health.migrated_at) {
+      return { kind: "skipped", reason: "内容库已迁移" };
+    }
+    const res = await data.command<{
+      migrated?: boolean;
+      counts?: Record<string, number>;
+      reason?: string;
+    }>("content.migrate", {});
+    return { kind: "migrated", counts: res?.counts };
+  } catch (e) {
+    // 不把主库读路径切走：content_target 没标记时仍读主库。
+    reportActionFailure(
+      label,
+      e,
+      "内容库迁移未完成；本次仍从主库读取历史对话，修复后下次启动会重试",
+    );
+    return { kind: "failed", error: e };
+  }
+}
+
+/**
  * 搜索侧车回填（拆库后的唯一一次性迁移）。
  *
  * - 只在 `search.health.mode === "search"` 时执行；单文件形态直接跳过。

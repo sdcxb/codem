@@ -42,6 +42,11 @@ export interface ServeClientOptions {
    * 不回填会表现成"搜索搜不到历史"。这也是宿主默认不传它的原因。
    */
   searchDbPath?: string;
+  /**
+   * 可选：内容库路径（`<dataRoot>/content/index.db`）。
+   * 传了才给 CLI 加 `--content-db`；不传保持单文件。
+   */
+  contentDbPath?: string;
   /** 单次调用超时（默认 30s：含 VACUUM/rebuild 这类慢命令的历史读数） */
   timeoutMs?: number;
   /** 额外环境变量（测试用） */
@@ -86,6 +91,7 @@ export class ServeClient {
         this.opts.dbPath,
         // 拆分形态是**显式**选择：不传 searchDbPath 时参数列表与拆分前逐字相同
         ...(this.opts.searchDbPath ? ["--search-db", this.opts.searchDbPath] : []),
+        ...(this.opts.contentDbPath ? ["--content-db", this.opts.contentDbPath] : []),
         "serve",
       ],
       {

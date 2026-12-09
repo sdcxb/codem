@@ -2137,6 +2137,9 @@ flushStreamBuffer(); // flush all on unmount
           // 给"已经迁移过"的库补上搜索索引重建（中文搜索修复）。
           // 独立于迁移标记：迁移幂等会跳过，这些用户否则永远拿不到修复。
           performance.mark('boot:fts-start');
+          // meta/content 拆分：先完成一次内容库迁移，再切读取路径。
+          // 失败时 content_target 仍读主库，历史不会消失。
+          await (await import("./core/storage/bootstrap")).ensureContentMigratedOnce();
           await (await import("./core/storage/bootstrap")).repairSearchIndexOnce();
           // 搜索侧车回填不阻塞 BootSplash：大历史用户可能几十分钟；后台续跑，
           // 搜索未完成时由 session_search 如实报“索引重建中”，而不是 No results。

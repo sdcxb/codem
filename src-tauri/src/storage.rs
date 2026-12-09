@@ -116,6 +116,37 @@ pub fn fts_engine_split_enabled() -> bool {
     }
 }
 
+/// 内容面拆分的**默认值**（当前 `true`：默认拆分）。
+///
+/// 真源在 crate 里（`codem_db::content::DEFAULT_CONTENT_SPLIT`），这里只做重导出。
+/// 只有 `content_state.migrated_at` 存在时读路径才切内容库；首次启动由
+/// `ensureContentMigratedOnce()` 复制主库历史并校验，失败/未迁移仍读主库。
+pub const DEFAULT_CONTENT_SPLIT: bool = codem_db::content::DEFAULT_CONTENT_SPLIT;
+
+/// 环境变量：`CODEM_CONTENT_ENGINE=main|content`。
+pub const CONTENT_ENGINE_ENV: &str = codem_db::content::CONTENT_ENGINE_ENV;
+
+/// 本次进程是否启用内容拆分（messages/tool_calls/attachments 独立文件）。
+///
+/// 未知取值按默认处理并打一行 stderr —— 拼错值不许变成"静默切了一半"。
+pub fn content_engine_split_enabled() -> bool {
+    match std::env::var(CONTENT_ENGINE_ENV) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => DEFAULT_CONTENT_SPLIT,
+            "main" | "single" | "0" | "false" => false,
+            "content" | "split" | "1" | "true" => true,
+            other => {
+                eprintln!(
+                    "[codem-db] 未知的 {CONTENT_ENGINE_ENV}={other}（可用：main/content），按默认（{}）处理",
+                    if DEFAULT_CONTENT_SPLIT { "content" } else { "main" }
+                );
+                DEFAULT_CONTENT_SPLIT
+            }
+        },
+        Err(_) => DEFAULT_CONTENT_SPLIT,
+    }
+}
+
 pub struct StorageState {
     /// 库文件路径（惰性打开时使用；诊断与迁移工具也要读它）
     path: PathBuf,
@@ -137,6 +168,15 @@ pub struct StorageState {
     search_recovered_from: Mutex<Option<String>>,
     /// 侧车打开失败时的原因（此时已回落到主库单文件形态；**必须能说出来**）
     search_open_error: Mutex<Option<String>>,
+    /// 内容库（`<dataRoot>/content/index.db`）若被单独重建，这里是它的备份路径。
+    ///
+    /// 与主库恢复分开记录：内容库是"正文换了个文件"，重建它意味着**内容行丢了**
+    /// （不可从日志重建整个内容库），所以必须比搜索侧车报得更醒目。
+    content_recovered_from: Mutex<Option<String>>,
+    /// 内容库打开失败时的原因（此时已回落主库单文件形态）
+    content_open_error: Mutex<Option<String>>,
+    /// 打开时自动迁移失败的说明（主库仍完整；内容表命令继续读写主库）
+    content_migrate_error: Mutex<Option<String>>,
     /**
      * 库路径**是不是标准位置**（`%APPDATA%\com.codem.app`），以及若不是则为什么。
      *
@@ -158,6 +198,9 @@ impl StorageState {
             recovered_from: Mutex::new(None),
             search_recovered_from: Mutex::new(None),
             search_open_error: Mutex::new(None),
+            content_recovered_from: Mutex::new(None),
+            content_open_error: Mutex::new(None),
+            content_migrate_error: Mutex::new(None),
             db_path_standard: true,
             db_path_reason: None,
         }
@@ -201,6 +244,11 @@ impl StorageState {
         self.data_root().join("search").join("index.db")
     }
 
+    /// 内容库的路径：`<dataRoot>/content/index.db`（与搜索侧车/文档库同一层布局）。
+    pub fn content_path(&self) -> PathBuf {
+        self.data_root().join("content").join("index.db")
+    }
+
     /// 惰性打开引擎（幂等；已打开则直接复用）
     ///
     /// 第 19 轮：改用 `Engine::open_with_recovery` —— 库文件损坏时**先备份坏文件再重建**，
@@ -225,9 +273,82 @@ impl StorageState {
             .lock()
             .map_err(|_| DbError::new(codem_db::ErrorCode::Unavailable, "存储状态锁已中毒"))?;
         if guard.is_none() {
-            let split = fts_engine_split_enabled();
-            let opened: Result<Engine, DbError> = if split {
-                let search_path = self.search_path();
+            let fts_split = fts_engine_split_enabled();
+            let content_split = content_engine_split_enabled();
+            let search_path = self.search_path();
+            let content_path = self.content_path();
+
+            /*
+             * 四条打开路径（内容库 / 搜索库各自可开可关）。
+             *
+             * 顺序永远是 **主库 → 内容库 → 搜索库**；任一侧车失败都只回落它自己：
+             * 内容库失败 ⇒ 内容表继续在主库（`content_open_error` 记录原因）；
+             * 搜索库失败 ⇒ FTS 继续在主库（`search_open_error` 记录原因）。
+             * 只有主库失败才是真正的"存储不可用"。
+             */
+            let open_plain = |state: &Self| -> Result<Engine, DbError> {
+                Engine::open_with_recovery(&state.path).map(|(engine, recovered)| {
+                    state.record_recovery(recovered, None);
+                    engine
+                })
+            };
+
+            let opened: Result<Engine, DbError> = if content_split {
+                // 先试"内容库 + 搜索库"（FTS 拆分时）
+                let combined: Result<(Engine, codem_db::engine::Recovery), DbError> = if fts_split {
+                    Engine::open_with_content_and_search_recovery(
+                        &self.path,
+                        &content_path,
+                        &search_path,
+                    )
+                } else {
+                    Engine::open_with_content_recovery(&self.path, &content_path)
+                };
+                match combined {
+                    Ok((engine, recovery)) => {
+                        self.record_recovery(recovery.main, recovery.search);
+                        self.record_content_recovery(recovery.content, recovery.content_open_error);
+                        Ok(engine)
+                    }
+                    Err(e) => {
+                        /*
+                         * 组合打开失败。要区分是哪一侧失败：
+                         * - `content_split && fts_split` 的组合错误文案带"搜索索引库"前缀；
+                         * - 无论哪侧，都退到"只剩内容库"再试一次（搜索是缓存、内容不是）。
+                         */
+                        eprintln!(
+                            "[codem-db] 拆分打开失败（将逐级回落）：{}",
+                            e.message
+                        );
+                        if fts_split {
+                            if let Ok(mut slot) = self.search_open_error.lock() {
+                                *slot = Some(e.message.clone());
+                            }
+                        }
+                        match Engine::open_with_content_recovery(&self.path, &content_path) {
+                            Ok((engine, recovery)) => {
+                                self.record_recovery(recovery.main, None);
+                                self.record_content_recovery(
+                                    recovery.content,
+                                    recovery.content_open_error,
+                                );
+                                Ok(engine)
+                            }
+                            Err(e2) => {
+                                // 内容库这一路也走不通 ⇒ 按引擎给出的原因回落主库单文件形态
+                                if let Ok(mut slot) = self.content_open_error.lock() {
+                                    *slot = Some(e2.message.clone());
+                                }
+                                eprintln!(
+                                    "[codem-db] 内容库打开失败，已回落主库单文件形态：{}",
+                                    e2.message
+                                );
+                                open_plain(self)
+                            }
+                        }
+                    }
+                }
+            } else if fts_split {
                 match Engine::open_with_search_recovery(&self.path, &search_path) {
                     Ok((engine, recovery)) => {
                         self.record_recovery(recovery.main, recovery.search);
@@ -248,19 +369,38 @@ impl StorageState {
                         if let Ok(mut slot) = self.search_open_error.lock() {
                             *slot = Some(e.message.clone());
                         }
-                        Engine::open_with_recovery(&self.path).map(|(engine, recovered)| {
-                            self.record_recovery(recovered, None);
-                            engine
-                        })
+                        open_plain(self)
                     }
                 }
             } else {
-                Engine::open_with_recovery(&self.path).map(|(engine, recovered)| {
-                    self.record_recovery(recovered, None);
-                    engine
-                })
+                open_plain(self)
             };
-            *guard = Some(opened?);
+            let engine = opened?;
+            /*
+             * 显式要求自动迁移时才迁移（默认**不**迁移：迁移有明确的对账语义，
+             * 由 App 调 `content.migrate` 或设 `CODEM_CONTENT_AUTO_MIGRATE=1`）。
+             * 迁移失败**不影响打开**（主库仍完整），原因由 health 报出。
+             */
+            let auto_migrate = std::env::var_os("CODEM_CONTENT_AUTO_MIGRATE")
+                .map(|v| {
+                    let s = v.to_string_lossy().trim().to_ascii_lowercase();
+                    s == "1" || s == "true" || s == "content"
+                })
+                .unwrap_or(false);
+            if auto_migrate {
+                if let Some(content) = engine.content_engine() {
+                    if let Err(e) = content.migrate_from_main(&engine) {
+                        eprintln!(
+                            "[codem-db] 内容库自动迁移失败（主库未被改动，内容表命令继续读写主库）：{}",
+                            e.message
+                        );
+                        if let Ok(mut slot) = self.content_migrate_error.lock() {
+                            *slot = Some(e.message);
+                        }
+                    }
+                }
+            }
+            *guard = Some(engine);
         }
         Ok(guard)
     }
@@ -279,6 +419,20 @@ impl StorageState {
         }
     }
 
+    /// 内容库的恢复/打开失败（与主库、搜索侧车**分开**记）。
+    fn record_content_recovery(&self, backup: Option<PathBuf>, open_error: Option<String>) {
+        if let Some(backup) = backup {
+            if let Ok(mut slot) = self.content_recovered_from.lock() {
+                *slot = Some(backup.to_string_lossy().to_string());
+            }
+        }
+        if let Some(err) = open_error {
+            if let Ok(mut slot) = self.content_open_error.lock() {
+                *slot = Some(err);
+            }
+        }
+    }
+
     /// 本次进程是否发生过损坏恢复（诊断/健康检查用）
     pub fn recovered_from(&self) -> Option<String> {
         self.recovered_from.lock().ok().and_then(|g| g.clone())
@@ -292,6 +446,21 @@ impl StorageState {
     /// 侧车打开失败的原因（已回落单文件形态时非空）
     pub fn search_open_error(&self) -> Option<String> {
         self.search_open_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 内容库是否被单独重建过（正文库，重建意味着内容行丢失）
+    pub fn content_recovered_from(&self) -> Option<String> {
+        self.content_recovered_from.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 内容库打开失败的原因（已回落单文件形态时非空）
+    pub fn content_open_error(&self) -> Option<String> {
+        self.content_open_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 打开时自动迁移失败的原因（只在显式启用自动迁移时非空）
+    pub fn content_migrate_error(&self) -> Option<String> {
+        self.content_migrate_error.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -907,6 +1076,23 @@ pub fn storage_health(state: State<'_, StorageState>) -> StorageReply {
                 map.insert("search_open_error".to_string(), Value::String(err));
             }
         }
+        /* 内容库的三个事实（与搜索侧车分开报）：被重建过 / 打开失败已回落 / 自动迁移失败。
+         *
+         * `content_engine`/`content_path` 由引擎 health 直接带上；这里补的是
+         * **state 层**才知道的"打开时发生过什么"，因为内容库是正文库 ——
+         * 它的失败/重建比搜索侧车严重，必须让渲染侧看见。 */
+        if let Value::Object(ref mut map) = v {
+            if let Some(backup) = state.content_recovered_from() {
+                map.insert("content_recovered".to_string(), Value::Bool(true));
+                map.insert("content_recovered_from".to_string(), Value::String(backup));
+            }
+            if let Some(err) = state.content_open_error() {
+                map.insert("content_open_error".to_string(), Value::String(err));
+            }
+            if let Some(err) = state.content_migrate_error() {
+                map.insert("content_migrate_error".to_string(), Value::String(err));
+            }
+        }
         Ok(v)
     }))
 }
@@ -1004,6 +1190,10 @@ pub fn storage_info(state: State<'_, StorageState>) -> Value {
         "exists": state.path().exists(),
         "standard": state.db_path_standard,
         "reason": state.db_path_reason,
+        // 内容库（拆分形态）的位置与存在性：诊断/迁移工具要能确认"正文在哪"
+        "content_path": state.content_path().to_string_lossy(),
+        "content_exists": state.content_path().exists(),
+        "content_engine": if content_engine_split_enabled() { "content" } else { "main" },
     })
 }
 

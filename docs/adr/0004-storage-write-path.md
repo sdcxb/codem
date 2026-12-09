@@ -169,6 +169,18 @@ index / FTS / event = best-effort / async
 - 迁移时原地覆盖唯一一份日志；
 - 先把 `session_events` 搬走再决定它的权威归属。
 
+## Meta/content physical split（2026-12-09）
+
+`messages` / `tool_calls` / `attachments` 已拆到 `<dataRoot>/content/index.db`，默认启用；主库保留 sessions/projects/settings/events/审计等 meta。
+
+- 首次升级由 `ensureContentMigratedOnce()` → `content.migrate` 单事务复制主库三表，逐表 `行数 / max(timestamp) / Σlen` 对账后写 `content_state.migrated_at`；失败回滚且不写标记，`content_target()` 继续读主库，历史对话不消失。
+- 主库旧三表**不删不覆盖**，作为回滚/取证副本；新消息在内容库，主库只写一条 `content=''`、`model='__content_shadow__'` 的影子行，保住 `message_feedback` / `todo_lists` 的外键与级联。
+- 删会话/项目/消息：主库先删（级联影子行）→ 内容库按 id/session_id 删；部分失败返回 `partial:true`，不回滚已成功的权威删除。
+- 内容库有独立审计触发器（本地 `storage_audit`），`audit.*` 跨库合并。
+- `sessions.message_count/last_message_at` 是主库派生列：内容写入后两段事务更新；失败只标记 `counter_synced:false`，由维护对账重算，不阻断消息。
+- 搜索侧车从内容库重建；`fts.search` 两阶段读内容正文 + 主库标题。
+- `CODEM_CONTENT_ENGINE=main` 回滚单文件；回滚/切换不会丢主库旧历史，但拆分期间新增消息只在内容库。
+
 ## Physical split decision（2026-12-09）
 
 搜索库拆分已实现并**默认启用**：

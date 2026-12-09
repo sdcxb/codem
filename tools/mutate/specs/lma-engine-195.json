@@ -1,7 +1,10 @@
 {
   "description": "O-57：会话活动时间 `sessions.last_message_at` 由引擎维护（消息写入 / 日志回放 / 打开时回填三条路径），语义是 `MAX(messages.timestamp)` 且只增不减。运行面是 cargo，目标是 `codem-db` 的 `tests/engine_tests.rs`（引擎判据住在那条 crate 里，不是 src-tauri 的 lib 单测）。",
   "cargoManifest": "src-tauri/codem-db/Cargo.toml",
-  "cargoTarget": ["--test", "engine_tests"],
+  "cargoTarget": [
+    "--test",
+    "engine_tests"
+  ],
   "mutations": [
     {
       "id": "MUT-1 消息写入不再维护活动时间（回到修复前）",
@@ -9,11 +12,13 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "        touch_session_on_message_write(\n            tx,\n            &f.session_id,\n            if exists == 0 { 1 } else { 0 },\n            Some(f.timestamp),\n        )?;",
-          "to": "        touch_session_on_message_write(\n            tx,\n            &f.session_id,\n            if exists == 0 { 1 } else { 0 },\n            None,\n        )?;"
+          "from": "        if !split {\n            touch_session_on_message_write(\n                tx,\n                &f.session_id,\n                if exists == 0 { 1 } else { 0 },\n                Some(f.timestamp),\n            )?;\n        }",
+          "to": "        if !split {\n            touch_session_on_message_write(\n                tx,\n                &f.session_id,\n                if exists == 0 { 1 } else { 0 },\n                None,\n            )?;\n        }"
         }
       ],
-      "tests": ["lma1_upsert_index_raises_session_activity_and_never_lowers_it"],
+      "tests": [
+        "lma1_upsert_index_raises_session_activity_and_never_lowers_it"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -27,7 +32,9 @@
           "to": "        touch_session_on_message_write(tx, &f.session_id, if is_new { 1 } else { 0 }, None)?;"
         }
       ],
-      "tests": ["lma2_create_paths_share_the_same_rule"],
+      "tests": [
+        "lma2_create_paths_share_the_same_rule"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -41,7 +48,9 @@
           "to": "            max_at_per_session.insert(f.session_id.clone(), f.timestamp);"
         }
       ],
-      "tests": ["lma2_create_paths_share_the_same_rule"],
+      "tests": [
+        "lma2_create_paths_share_the_same_rule"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -68,11 +77,13 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "                if touch_session_on_message_write(tx, sid, -*delta, None)? {",
-          "to": "                tx.execute(\n                    \"UPDATE sessions SET last_message_at = COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), 0) WHERE id = ?1\",\n                    params![sid],\n                )\n                .map_err(DbError::from)?;\n                if touch_session_on_message_write(tx, sid, -*delta, None)? {"
+          "from": "                for (sid, delta) in &per_session {\n                    if touch_session_on_message_write(tx, sid, -*delta, None)? {\n                        count_clamped = true;\n                    }\n                }",
+          "to": "                for (sid, delta) in &per_session {\n                    tx.execute(\n                        \"UPDATE sessions SET last_message_at = COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), 0) WHERE id = ?1\",\n                        params![sid],\n                    )\n                    .map_err(DbError::from)?;\n                    if touch_session_on_message_write(tx, sid, -*delta, None)? {\n                        count_clamped = true;\n                    }\n                }"
         }
       ],
-      "tests": ["lma3_delete_never_rewinds_session_activity"],
+      "tests": [
+        "lma3_delete_never_rewinds_session_activity"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -86,7 +97,9 @@
           "to": "            \"UPDATE sessions \\\n                SET last_message_at = (\\\n                      SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = sessions.id\\\n                    )\\\n               WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)\","
         }
       ],
-      "tests": ["lma4_open_backfills_stale_activity_only"],
+      "tests": [
+        "lma4_open_backfills_stale_activity_only"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -100,7 +113,9 @@
           "to": "    let sessions_backfilled: usize = 0;"
         }
       ],
-      "tests": ["lma4_open_backfills_stale_activity_only"],
+      "tests": [
+        "lma4_open_backfills_stale_activity_only"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -110,11 +125,13 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "                 ON CONFLICT(id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at), \\",
-          "to": "                 ON CONFLICT(id) DO UPDATE SET last_message_at = excluded.last_message_at, \\"
+          "from": "                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \\\n                 ON CONFLICT(id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at), \\\n                   message_count = excluded.message_count\",",
+          "to": "                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \\\n                 ON CONFLICT(id) DO UPDATE SET last_message_at = excluded.last_message_at, \\\n                   message_count = excluded.message_count\","
         }
       ],
-      "tests": ["lma5_rebuild_index_never_rewinds_and_takes_the_max_timestamp"],
+      "tests": [
+        "lma5_rebuild_index_never_rewinds_and_takes_the_max_timestamp"
+      ],
       "runner": "cargo",
       "expectRed": true
     },
@@ -128,7 +145,9 @@
           "to": "        let last_ts = msgs.last().map(|(f, _)| f.timestamp).unwrap_or(first_ts);"
         }
       ],
-      "tests": ["lma5_rebuild_index_never_rewinds_and_takes_the_max_timestamp"],
+      "tests": [
+        "lma5_rebuild_index_never_rewinds_and_takes_the_max_timestamp"
+      ],
       "runner": "cargo",
       "expectRed": true
     },

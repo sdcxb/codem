@@ -23,6 +23,10 @@
 //! （`<dataRoot>/search/index.db`），主库的 `session_fts` **冻结不动**（回滚时继续可用）。
 //! 不传它 = 与拆分前逐字一致的单文件行为。详见 `codem_db::search` 模块头。
 //!
+//! `--content-db <path>`（可选）启用**内容面拆分**：messages / tool_calls / attachments
+//! 落在独立的 SQLite 文件里（`<dataRoot>/content/index.db`）。不传 = 单文件形态（默认）。
+//! 打开顺序：主库 → 内容库 → 搜索库。详见 `codem_db::content` 模块头。
+//!
 //! `serve` 的请求/响应形状见 `codem_db::serve` 模块头（与 Tauri 的 `StorageReply` 逐字段对齐，
 //! 多带一个 `id`）。它存在的理由是**单写者**：常驻进程里只有一条连接，而 `invoke` 每次
 //! 都要重开一次库。
@@ -58,7 +62,7 @@ use codem_db::{capabilities, dispatch, DbError, Engine};
 use serde_json::{json, Value};
 
 fn usage() -> &'static str {
-    "codem-db-cli --db <path> [--search-db <path>] <init|health|integrity|checkpoint|counts|commands|invoke|batch|serve> [args]"
+    "codem-db-cli --db <path> [--content-db <path>] [--search-db <path>] <init|health|integrity|checkpoint|counts|commands|invoke|batch|serve> [args]"
 }
 
 fn print_json(v: &Value) {
@@ -259,6 +263,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut db_path: Option<String> = None;
     let mut search_db_path: Option<String> = None;
+    let mut content_db_path: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -295,11 +300,29 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            /*
+             * `--content-db <path>`：启用**内容面拆分**（messages / tool_calls / attachments
+             * 独立文件）。缺省不传 = 单文件形态（默认，与拆分前逐字一致）。
+             *
+             * 打开顺序与 Tauri 层一致：主库 → 内容库 → 搜索库。
+             */
+            "--content-db" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => content_db_path = Some(p.clone()),
+                    None => {
+                        print_json(&json!({
+                            "ok": false,
+                            "error": error_json(&DbError::other("--content-db 需要一个路径")),
+                        }));
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 eprintln!("{}", usage());
                 return ExitCode::SUCCESS;
-            }
-            other => rest.push(other.to_string()),
+            }            other => rest.push(other.to_string()),
         }
         i += 1;
     }
@@ -321,22 +344,53 @@ fn main() -> ExitCode {
     //
     // `--search-db`：拆分形态。**主库先开、搜索库后开**；搜索库损坏只备份它自己
     // （`search_recovered_from`），主库不会被替换（见 `search.rs` 锁/生命周期纪律）。
-    let (engine, recovered_from, search_recovered_from) = match &search_db_path {
-        Some(search_path) => match Engine::open_with_search_recovery(&path, search_path) {
-            Ok((engine, recovery)) => (engine, recovery.main, recovery.search),
-            Err(e) => {
-                print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
-                return ExitCode::from(1);
+    let (engine, recovered_from, search_recovered_from, content_recovered_from, content_open_error) =
+        match (&content_db_path, &search_db_path) {
+            // 三库拆分：主库 → 内容库 → 搜索库
+            (Some(content_path), Some(search_path)) => {
+                match Engine::open_with_content_and_search_recovery(&path, content_path, search_path) {
+                    Ok((engine, recovery)) => (
+                        engine,
+                        recovery.main,
+                        recovery.search,
+                        recovery.content,
+                        recovery.content_open_error,
+                    ),
+                    Err(e) => {
+                        print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                        return ExitCode::from(1);
+                    }
+                }
             }
-        },
-        None => match Engine::open_with_recovery(&path) {
-            Ok((engine, recovered)) => (engine, recovered, None),
-            Err(e) => {
-                print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
-                return ExitCode::from(1);
-            }
-        },
-    };
+            // 内容库拆分（FTS 仍在主库）
+            (Some(content_path), None) => match Engine::open_with_content_recovery(&path, content_path) {
+                Ok((engine, recovery)) => (
+                    engine,
+                    recovery.main,
+                    None,
+                    recovery.content,
+                    recovery.content_open_error,
+                ),
+                Err(e) => {
+                    print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                    return ExitCode::from(1);
+                }
+            },
+            (None, Some(search_path)) => match Engine::open_with_search_recovery(&path, search_path) {
+                Ok((engine, recovery)) => (engine, recovery.main, recovery.search, None, None),
+                Err(e) => {
+                    print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                    return ExitCode::from(1);
+                }
+            },
+            (None, None) => match Engine::open_with_recovery(&path) {
+                Ok((engine, recovered)) => (engine, recovered, None, None, None),
+                Err(e) => {
+                    print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                    return ExitCode::from(1);
+                }
+            },
+        };
 
     /*
      * 打开成功之后再提醒一次：如果这个库看起来是**旧引擎（sql.js）**写出来的，
@@ -422,6 +476,25 @@ fn main() -> ExitCode {
                 }
                 if let Some(sp) = &search_db_path {
                     map.insert("search_db".to_string(), Value::String(sp.clone()));
+                }
+                /*
+                 * 内容库：路径 + 重建备份 + "打开失败已回落主库"的原因。
+                 *
+                 * 回落时必须报出来：否则调用方看到 `ok:true` 会以为"内容拆分生效了"，
+                 * 而实际上正文仍在主库（迁移后的新消息会写进冻结副本）。
+                 */
+                if let Some(cp) = &content_db_path {
+                    map.insert("content_db".to_string(), Value::String(cp.clone()));
+                }
+                if let Some(backup) = &content_recovered_from {
+                    map.insert(
+                        "content_recovered_from".to_string(),
+                        Value::String(backup.display().to_string()),
+                    );
+                    map.insert("content_recovered".to_string(), Value::Bool(true));
+                }
+                if let Some(err) = &content_open_error {
+                    map.insert("content_open_error".to_string(), Value::String(err.clone()));
                 }
             }
             print_json(&v);

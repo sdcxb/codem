@@ -30,10 +30,11 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection};
 use serde_json::{json, Value};
 
+use crate::content::{is_content_table, ContentTarget};
 use crate::engine::Engine;
 use crate::error::{DbError, DbResult, ErrorCode};
 // `fts.*` 六条命令经 `FtsTarget` 路由：写到主库（单文件/回滚）还是搜索侧车（拆分）
-use crate::search::{FtsTarget, SearchEngine, IN_CHUNK};
+use crate::search::{FtsTarget, IN_CHUNK};
 // `fts.upsert` 需要与仓储命令同一套可选整数解析（时间戳缺失时按 0 处理）
 use crate::repo::opt_i64;
 use crate::repo::{limit_of, opt_text, req_text};
@@ -46,6 +47,96 @@ use crate::repo::{limit_of, opt_text, req_text};
 /// `tools/audit/gen-schema-sql.mjs` 从 `database.ts` 的 SCHEMA DDL 生成，
 /// 并由 `schema_parity` 门禁守住（TS 加表 → Rust 清单自动跟上）。
 pub const TABLE_LIST_JSON: &str = include_str!("../sql/tables.json");
+
+/// 导入/对账时某张表应落在哪个库：拆分形态下内容表在内容库，其余在主库。
+///
+/// 这是 `import.*` / `digest.tables` / `auto_migrate` 的**唯一路由判据**：
+/// 不路由就会把旧库的 messages 写进**冻结的主库**（用户看到"迁移成功但历史是空的"），
+/// 或者对账时拿主库那份旧副本去比内容库的真值（永远对不上）。
+fn import_target<'a>(engine: &'a Engine, table: &str) -> ContentTarget<'a> {
+    if engine.content_engine().is_some() && is_content_table(table) {
+        engine.content_target()
+    } else {
+        ContentTarget::Main(engine)
+    }
+}
+
+/// 回滚导入：**两个库都回滚**（内容库先、主库后；没有进行中的事务时是 no-op）。
+///
+/// 静默失败是刻意的：调用方此刻已经在处理另一个错误，回滚失败只可能发生在
+/// "连接已坏"的极端场景；把第二个错误覆盖上去会遮住真正的原因
+/// （两个库各自的状态由下一次 `import.begin` 与 `content.health` 暴露）。
+fn rollback_import_both(engine: &Engine) {
+    if let Some(content) = engine.content_engine() {
+        let _ = content.import_rollback();
+    }
+    let _ = engine.import_rollback();
+}
+
+/// 拆分形态：把刚导入内容库的 `messages` 行同步成**主库影子行**。
+///
+/// 主库的 `message_feedback.message_id` / `todo_lists.message_id` 外键指向主库
+/// `messages(id)`；旧库的反馈/待办是**随后**导入主库的（`IMPORT_ORDER` 里
+/// `message_feedback` 在 `messages` 之后），没有影子行就会当场撞 FK。
+/// `INSERT OR IGNORE`：迁移前已有的冻结行**绝不被覆盖**。
+///
+/// 必须在主库导入事务里执行（`import.begin` 同时开了两个事务）—— 对账失败时
+/// 两边一起回滚，不会留下"内容有消息、主库没影子"的半截导入。
+fn shadow_imported_messages_in_main(
+    engine: &Engine,
+    columns: &[String],
+    rows: &[Vec<SqlValue>],
+) -> DbResult<()> {
+    let idx = |name: &str| columns.iter().position(|c| c == name);
+    let (Some(id_i), Some(sid_i), Some(role_i), Some(ts_i)) = (
+        idx("id"),
+        idx("session_id"),
+        idx("role"),
+        idx("timestamp"),
+    ) else {
+        return Err(DbError::invalid(
+            "columns",
+            "messages 导入缺少 id/session_id/role/timestamp 之一：无法在主库建立影子行\
+             （反馈/待办的外键会指向不存在的消息），拒绝半写",
+        ));
+    };
+    let as_text = |v: &SqlValue, col: &str, row_i: usize| -> DbResult<String> {
+        match v {
+            SqlValue::Text(s) => Ok(s.clone()),
+            other => Err(DbError::invalid(
+                "rows",
+                format!("第 {row_i} 行的 {col} 必须是字符串，收到 {other:?}"),
+            )),
+        }
+    };
+    let as_i64 = |v: &SqlValue, row_i: usize| -> DbResult<i64> {
+        match v {
+            SqlValue::Integer(i) => Ok(*i),
+            SqlValue::Real(f) => Ok(*f as i64),
+            other => Err(DbError::invalid(
+                "rows",
+                format!("第 {row_i} 行的 timestamp 必须是整数，收到 {other:?}"),
+            )),
+        }
+    };
+    engine.import_write(|conn| {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, model) \
+                 VALUES (?1, ?2, ?3, '', ?4, ?5)",
+            )
+            .map_err(DbError::from)?;
+        for (row_i, row) in rows.iter().enumerate() {
+            let id = as_text(&row[id_i], "id", row_i)?;
+            let sid = as_text(&row[sid_i], "session_id", row_i)?;
+            let role = as_text(&row[role_i], "role", row_i)?;
+            let ts = as_i64(&row[ts_i], row_i)?;
+            stmt.execute(params![id, sid, role, ts, crate::content::SHADOW_MODEL])
+                .map_err(DbError::from)?;
+        }
+        Ok(())
+    })
+}
 
 fn generated_tables() -> Vec<String> {
     let v: serde_json::Value =
@@ -172,25 +263,24 @@ fn real_columns(conn: &Connection, table: &str) -> DbResult<HashSet<String>> {
 /// SQLite 的 `REPLACE` 语义是"先 DELETE 冲突行再 INSERT"，父表（如 `sessions`）
 /// 被 REPLACE 时会触发子表的 `ON DELETE CASCADE`，把该会话的消息一并删掉。
 /// 所以覆盖走 `UPDATE … WHERE pk = ?`，主键列必须准确。
-fn primary_key_columns(engine: &Engine, table: &str) -> DbResult<Vec<String>> {
-    engine.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
-            .map_err(DbError::from)?;
-        // (pk 序号, 列名)；pk=0 表示不是主键列
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
-            .map_err(DbError::from)?;
-        let mut pk: Vec<(i64, String)> = Vec::new();
-        for r in rows {
-            let (idx, name) = r.map_err(DbError::from)?;
-            if idx > 0 {
-                pk.push((idx, name));
-            }
+/// `primary_key_columns` 的连接形态（拆分形态下要能对内容库取主键）。
+fn primary_key_columns_conn(conn: &Connection, table: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .map_err(DbError::from)?;
+    // (pk 序号, 列名)；pk=0 表示不是主键列
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
+        .map_err(DbError::from)?;
+    let mut pk: Vec<(i64, String)> = Vec::new();
+    for r in rows {
+        let (idx, name) = r.map_err(DbError::from)?;
+        if idx > 0 {
+            pk.push((idx, name));
         }
-        pk.sort_by_key(|(i, _)| *i);
-        Ok(pk.into_iter().map(|(_, n)| n).collect())
-    })
+    }
+    pk.sort_by_key(|(i, _)| *i);
+    Ok(pk.into_iter().map(|(_, n)| n).collect())
 }
 
 fn to_sql_value(v: &Value) -> SqlValue {
@@ -317,7 +407,9 @@ pub fn import_table(engine: &Engine, p: &Value) -> DbResult<Value> {
         placeholders.join(", ")
     );
 
-    let real = engine.with_conn(|conn| real_columns(conn, &table))?;
+    // 拆分形态：内容表在内容库（列清单也必须从**目标库**取）
+    let target = import_target(engine, &table);
+    let real = target.with_conn(|conn| real_columns(conn, &table))?;
     for c in &columns {
         if !real.contains(c) {
             return Err(DbError::invalid(
@@ -328,7 +420,7 @@ pub fn import_table(engine: &Engine, p: &Value) -> DbResult<Value> {
     }
 
     let count = parsed.len();
-    let written = engine.import_write(|tx| {
+    let written = target.import_write(|tx| {
         let mut stmt = tx.prepare_cached(&sql).map_err(DbError::from)?;
         let mut n = 0usize;
         for vals in &parsed {
@@ -338,6 +430,13 @@ pub fn import_table(engine: &Engine, p: &Value) -> DbResult<Value> {
         }
         Ok(n)
     })?;
+    /*
+     * 拆分形态：messages 进内容库之后，同一个导入事务里在主库补**影子行**。
+     * 否则后面导入的 `message_feedback` / `todo_lists` 会撞主库外键。
+     */
+    if target.is_content() && table == "messages" {
+        shadow_imported_messages_in_main(engine, &columns, &parsed)?;
+    }
 
     Ok(json!({ "written": written, "table": table, "mode": mode, "count": count }))
 }
@@ -447,6 +546,15 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
     }
 
     engine.import_begin()?;
+    if let Some(content) = engine.content_engine() {
+        if let Err(e) = content.import_begin() {
+            let _ = engine.import_rollback();
+            return Err(DbError::new(
+                e.code,
+                format!("内容库导入事务开启失败（主库已回滚，未写入任何行）：{}", e.message),
+            ));
+        }
+    }
 
     /*
      * ⚠️ **这里原来会按 `replace: true` 把每张目标表整表清空**，而 `replace: true` 正是
@@ -495,7 +603,7 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
          * 主键列从 `PRAGMA table_info` 取（按 pk 序号排），因此复合主键也正确。
          */
         let pk_cols = if mode == "replace" {
-            primary_key_columns(engine, table)?
+            import_target(engine, table).with_conn(|conn| primary_key_columns_conn(conn, table))?
         } else {
             Vec::new()
         };
@@ -524,7 +632,7 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
             .collect::<Option<Vec<usize>>>()
             .unwrap_or_default();
 
-        let res: DbResult<usize> = engine.import_write(|tx| {
+        let res: DbResult<usize> = import_target(engine, table).import_write(|tx| {
             let mut insert_stmt = tx.prepare_cached(&insert_sql).map_err(DbError::from)?;
             let mut update_stmt = match &update_sql {
                 Some(sql) => Some(tx.prepare_cached(sql).map_err(DbError::from)?),
@@ -560,6 +668,19 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
         });
         match res {
             Ok(n) => {
+                /*
+                 * 拆分形态：messages 写进内容库后，主库补影子行（入站外键）。
+                 * 与 `import_table` 共用同一份实现；失败则两边一起回滚。
+                 */
+                if engine.content_engine().is_some() && table == "messages" {
+                    if let Err(e) = shadow_imported_messages_in_main(engine, columns, rows) {
+                        rollback_import_both(engine);
+                        return Err(DbError::new(
+                            e.code,
+                            format!("导入表 {table} 的主库影子行写入失败，已回滚整个事务：{}", e.message),
+                        ));
+                    }
+                }
                 total += n;
                 // **累加**而不是覆盖：同一张表可能分多批提交，
                 // 早先用 insert 覆盖，调用方看到的是"最后一批的行数"
@@ -569,12 +690,23 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
             }
             Err(e) => {
                 // 回滚整个事务：新库回到导入前的状态（**绝不留半个库**）
-                let _ = engine.import_rollback();
+                rollback_import_both(engine);
                 return Err(DbError::new(
                     e.code,
                     format!("导入表 {table} 失败，已回滚整个事务：{}", e.message),
                 ));
             }
+        }
+    }
+    // 与 `import_end` 同一顺序：先内容库、后主库（理由见 `import_end` 的注释）
+    if let Some(content) = engine.content_engine() {
+        if let Err(e) = content.import_commit() {
+            let _ = content.import_rollback();
+            let _ = engine.import_rollback();
+            return Err(DbError::new(
+                e.code,
+                format!("内容库导入提交失败（主库已回滚，导入未生效）：{}", e.message),
+            ));
         }
     }
     engine.import_commit()?;
@@ -590,15 +722,48 @@ pub fn import_all(engine: &Engine, payload: &Value) -> DbResult<Value> {
 }
 
 /// 开始一个**跨调用**的导入事务（CLI 分表导入时使用；一次 CLI 进程内也会用它）
+///
+/// 拆分形态下**两个库各开一个事务**（跨文件事务不存在）：内容表写内容库、其余写主库。
+/// 任一开启失败都会把已开启的那个回滚掉，不让调用方拿着"半个导入"继续写。
 pub fn import_begin(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
     engine.import_begin()?;
+    if let Some(content) = engine.content_engine() {
+        if let Err(e) = content.import_begin() {
+            let _ = engine.import_rollback();
+            return Err(DbError::new(
+                e.code,
+                format!("内容库导入事务开启失败（主库已回滚，未写入任何行）：{}", e.message),
+            ));
+        }
+    }
     Ok(json!({ "ok": true, "note": "导入事务已开启（import.end 提交，import.rollback 回滚）" }))
 }
 
 /// 提交导入事务
+///
+/// ## 顺序：**先内容库、后主库**
+///
+/// 内容库那份是"正文/工具调用/附件"（体量大、失败概率更高）；它提交失败时
+/// 主库事务还开着 ⇒ 可以整体回滚，库里一行都不留。反过来先提交主库，一旦
+/// 内容库提交失败就会留下"会话在、消息不在"的半截库 —— 那正是本仓库反复禁止的形态。
+///
+/// 代价（如实说明）：主库提交失败时内容库已经提交。这种"主库失败"通常是磁盘/IO
+/// 级别的极端故障，此时错误照实上抛；内容库多出来的行是**孤立内容**
+/// （读路径按 session_id/hidden 取，不会把不存在的会话显示出来），可由
+/// `content.health` 的行数对账发现，不会反过来影响主库数据。
 pub fn import_end(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
+    if let Some(content) = engine.content_engine() {
+        if let Err(e) = content.import_commit() {
+            let _ = content.import_rollback();
+            let _ = engine.import_rollback();
+            return Err(DbError::new(
+                e.code,
+                format!("内容库导入提交失败（主库已回滚，导入未生效）：{}", e.message),
+            ));
+        }
+    }
     let written = engine.import_commit()?;
     Ok(json!({ "ok": true, "written": written }))
 }
@@ -606,7 +771,8 @@ pub fn import_end(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 回滚导入事务（导入中任何一步失败时的收尾）
 pub fn import_rollback(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
-    engine.import_rollback()?;
+    // 两个库都回滚（内容库那份不存在就是 no-op）
+    rollback_import_both(engine);
     Ok(json!({ "ok": true }))
 }
 
@@ -630,43 +796,48 @@ pub fn table_digest(engine: &Engine, p: &Value) -> DbResult<Value> {
         _ => importable_tables(),
     };
 
-    engine.with_conn(|conn| {
-        let mut out = serde_json::Map::new();
-        let allowed = importable_tables();
-        for t in &tables {
-            if !allowed.iter().any(|x| x == t) {
-                return Err(DbError::invalid("tables", format!("{t} 不是可对账的表")));
-            }
-            let mut stmt = conn
-                .prepare(&format!("SELECT * FROM \"{t}\""))
-                .map_err(DbError::from)?;
-            let col_count = stmt.column_count();
-            let mut rows = stmt.query([]).map_err(DbError::from)?;
-            let mut hash: i64 = -0x7a5b_2a3d_1c4f_9e11i64; // FNV-1a 64 位偏移基准
-            let mut n: i64 = 0;
-            while let Some(row) = rows.next().map_err(DbError::from)? {
-                n += 1;
-                for i in 0..col_count {
-                    let v: SqlValue = row.get(i).map_err(DbError::from)?;
-                    for byte in value_bytes(&v) {
-                        hash ^= i64::from(byte);
-                        hash = hash.wrapping_mul(0x100_0000_01b3);
-                    }
-                    // 列分隔符（否则 ("ab","c") 与 ("a","bc") 会撞）
-                    hash ^= 0x1f;
+    /*
+     * 每张表单独路由：拆分形态下内容表在内容库，其余在主库。
+     *
+     * 不能把整批放进一次 `engine.with_conn`：那会拿冻结的主库副本去算 messages 的摘要
+     * —— 迁移后"行数一致、摘要不同"，而对账工具会把它报成"数据搬错了"。
+     */
+    let digest_one = |conn: &Connection, t: &str| -> DbResult<(i64, String)> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM \"{t}\""))
+            .map_err(DbError::from)?;
+        let col_count = stmt.column_count();
+        let mut rows = stmt.query([]).map_err(DbError::from)?;
+        let mut hash: i64 = -0x7a5b_2a3d_1c4f_9e11i64; // FNV-1a 64 位偏移基准
+        let mut n: i64 = 0;
+        while let Some(row) = rows.next().map_err(DbError::from)? {
+            n += 1;
+            for i in 0..col_count {
+                let v: SqlValue = row.get(i).map_err(DbError::from)?;
+                for byte in value_bytes(&v) {
+                    hash ^= i64::from(byte);
                     hash = hash.wrapping_mul(0x100_0000_01b3);
                 }
-                // 行分隔符
-                hash ^= 0x1e;
+                // 列分隔符（否则 ("ab","c") 与 ("a","bc") 会撞）
+                hash ^= 0x1f;
                 hash = hash.wrapping_mul(0x100_0000_01b3);
             }
-            out.insert(
-                t.clone(),
-                json!({ "rows": n, "digest": format!("{:016x}", hash as u64) }),
-            );
+            // 行分隔符
+            hash ^= 0x1e;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        Ok(Value::Object(out))
-    })
+        Ok((n, format!("{:016x}", hash as u64)))
+    };
+    let mut out = serde_json::Map::new();
+    let allowed = importable_tables();
+    for t in &tables {
+        if !allowed.iter().any(|x| x == t) {
+            return Err(DbError::invalid("tables", format!("{t} 不是可对账的表")));
+        }
+        let (n, digest) = import_target(engine, t).with_conn(|conn| digest_one(conn, t))?;
+        out.insert(t.clone(), json!({ "rows": n, "digest": digest }));
+    }
+    Ok(Value::Object(out))
 }
 
 /// 按与 JS 侧一致的规则把值变成字节（类型标签 + 内容），避免 1 与 "1" 摘要相同。
@@ -758,11 +929,23 @@ pub fn digest_rows(p: &Value) -> DbResult<Value> {
 /// 注意 `session_fts` **没有外键级联**（虚拟表），所以消息删除后 FTS 行不会自动消失 ——
 /// 这正是渲染侧要写那套对齐逻辑的原因。
 pub fn fts_rebuild(engine: &Engine, p: &Value) -> DbResult<Value> {
+    /*
+     * 拆分形态（内容库独立）下，**消息正文不在主库**：即使 FTS 仍在主库
+     * （`CODEM_FTS_ENGINE=main`），也必须用"两阶段"读内容库、写 FTS ——
+     * 单文件那条"一个事务里读完写完"的路径在这里读不到任何消息。
+     */
+    if engine.content_engine().is_some() {
+        let fts = engine.fts_target();
+        return fts_rebuild_split(engine, &fts, p);
+    }
     match engine.fts_target() {
         // 单文件/回滚形态：保持原有的「一个写事务里读完写完」（锁本来就只有一把）
         FtsTarget::Main(_) => fts_rebuild_single_file(engine, p),
         // 拆分形态：主库读 → 放锁 → 搜索库写（见 `fts_rebuild_split` 的锁纪律）
-        FtsTarget::Search(search) => fts_rebuild_split(engine, search, p),
+        FtsTarget::Search(search) => {
+            let fts = FtsTarget::Search(search);
+            fts_rebuild_split(engine, &fts, p)
+        }
     }
 }
 
@@ -937,11 +1120,7 @@ fn fts_rebuild_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 「按阶段 2 那一刻的 messages 重建，可能覆盖掉阶段 1 之后写进来的一行」——
 /// 这正是 `fts.rebuild` 的语义（"以 messages 为准对齐"），而且它是幂等的：
 /// 下一次 rebuild 会再次对齐。单文件形态保留单事务是刻意的（那里没有第二把锁）。
-fn fts_rebuild_split(
-    engine: &Engine,
-    search: &SearchEngine,
-    p: &Value,
-) -> DbResult<Value> {
+fn fts_rebuild_split(engine: &Engine, fts: &FtsTarget<'_>, p: &Value) -> DbResult<Value> {
     let session_id = req_text(p, "session_id")?;
     let keep: Vec<String> = match p.get("keep_ids") {
         None | Some(Value::Null) => Vec::new(),
@@ -958,7 +1137,7 @@ fn fts_rebuild_split(
     let keep_set: std::collections::HashSet<&String> = keep.iter().collect();
 
     // ---- 阶段 1（只持搜索库锁）：现有索引行 + 内容长度快照 ----
-    let (fts_ids, indexed_len) = search.with_conn(|conn| {
+    let (fts_ids, indexed_len) = fts.with_conn(|conn| {
         let mut ids: Vec<String> = Vec::new();
         {
             let mut stmt = conn
@@ -996,8 +1175,8 @@ fn fts_rebuild_split(
         Ok((ids, lens))
     })?;
 
-    // ---- 阶段 2（只持主库锁）：消息行 + 孤儿判定所需的"是否存在" ----
-    let (messages, existing) = engine.with_conn(|conn| {
+    // ---- 阶段 2（只持内容库锁）：消息行 + 孤儿判定所需的"是否存在" ----
+    let (messages, existing) = engine.content_target().with_conn(|conn| {
         let mut messages: Vec<(String, Option<String>, Option<String>, Option<i64>)> = Vec::new();
         {
             let mut stmt = conn
@@ -1025,7 +1204,7 @@ fn fts_rebuild_split(
     })?;
 
     // ---- 阶段 3（只持搜索库锁）：与单文件版逐条同规则的删/写 ----
-    search.write_tx(|tx| {
+    fts.write_tx(|tx| {
         // 1) 删孤儿：FTS 里有、但既不在 messages 也不在 keep 集合里的
         let mut removed = 0usize;
         for id in &fts_ids {
@@ -1264,11 +1443,22 @@ pub const FTS_SEARCH_MAX: usize = 50;
 ///    ② 再用 `repo::cap_by_bytes` 实施 16 MiB 字节预算（与所有分页读共用一份实现）；
 ///    ③ `has_more` 从"硬编码 false"改成**如实**回答"还有没有更多"。
 pub fn fts_search(engine: &Engine, p: &Value) -> DbResult<Value> {
+    /*
+     * 内容拆分形态：正文在内容库，单文件那条 `session_fts JOIN messages JOIN sessions`
+     * 看不到任何正文 —— 所以一律走两阶段（FTS 命中 → 补正文/标题）。
+     */
+    if engine.content_engine().is_some() {
+        let fts = engine.fts_target();
+        return fts_search_split(engine, &fts, p);
+    }
     match engine.fts_target() {
         // 单文件/回滚形态：一条 JOIN 查询（索引与正文在同一个库）
         FtsTarget::Main(_) => fts_search_single_file(engine, p),
         // 拆分形态：两阶段（搜索库查命中 → 主库补正文/标题），见下方说明
-        FtsTarget::Search(search) => fts_search_split(engine, search, p),
+        FtsTarget::Search(search) => {
+            let fts = FtsTarget::Search(search);
+            fts_search_split(engine, &fts, p)
+        }
     }
 }
 
@@ -1376,7 +1566,7 @@ fn fts_search_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 侧车按 `timestamp` 排序后取前 `limit+1` 行（多取一行只为如实回答 `has_more`）。
 /// `timestamp` 相同的行在两阶段下可能换序（SQL 未定义 tie 顺序），这是已知且
 /// 可接受的差别：搜索结果是给人看的列表，不承诺 tie 稳定。
-fn fts_search_split(engine: &Engine, search: &SearchEngine, p: &Value) -> DbResult<Value> {
+fn fts_search_split(engine: &Engine, fts: &FtsTarget<'_>, p: &Value) -> DbResult<Value> {
     let session_id = opt_text(p, "session_id")?;
     let raw_query = req_text(p, "query")?;
     let expr = crate::fts::query_expr(&raw_query)
@@ -1386,7 +1576,7 @@ fn fts_search_split(engine: &Engine, search: &SearchEngine, p: &Value) -> DbResu
 
     // ---- 阶段 1（只持搜索库锁）：命中行 ----
     type Hit = (Option<String>, Option<String>, Option<i64>, Option<String>);
-    let hits: Vec<Hit> = search.with_conn(|conn| {
+    let hits: Vec<Hit> = fts.with_conn(|conn| {
         let dir = if desc { "DESC" } else { "ASC" };
         let sql = match &session_id {
             Some(_) => format!(
@@ -1434,14 +1624,15 @@ fn fts_search_split(engine: &Engine, search: &SearchEngine, p: &Value) -> DbResu
         hits
     };
 
-    // ---- 阶段 2（只持主库锁）：正文与会话标题 ----
+    // ---- 阶段 2：会话标题（主库）→ 放锁 → 正文（内容库）→ 放锁 ----
     let message_ids: Vec<String> = hits.iter().filter_map(|h| h.0.clone()).collect();
     let session_ids: Vec<String> = hits.iter().filter_map(|h| h.3.clone()).collect();
-    let (contents, titles) = engine.with_conn(|conn| {
-        let contents = id_text_map(conn, "messages", "content", &message_ids)?;
-        let titles = id_text_map(conn, "sessions", "title", &session_ids)?;
-        Ok((contents, titles))
-    })?;
+    // 锁顺序：主库 → 内容库（全局顺序；两次加锁不重叠）
+    let titles = engine.with_conn(|conn| id_text_map(conn, "sessions", "title", &session_ids))?;
+    let contents =
+        engine
+            .content_target()
+            .with_conn(|conn| id_text_map(conn, "messages", "content", &message_ids))?;
 
     let mut items: Vec<Value> = hits
         .iter()
@@ -1545,11 +1736,23 @@ fn id_text_map(
 /// 顺带把"每次全表重写"改成"内容一致就跳过"（切分后的文本逐条比对）：
 /// 每次调用重写 100k 行是白写，而且会长时间占住单写者锁。
 pub fn rebuild_fts(engine: &Engine, p: &Value) -> DbResult<Value> {
+    /*
+     * 内容拆分形态：messages 在内容库，单文件那条"整表对齐在一个主库事务里"
+     * 读到的是**冻结副本**（迁移那一刻的旧行）—— 于是重建出来的索引会缺掉迁移后的
+     * 全部消息，而且调用方看到的 `indexed` 还是"成功"。必须走分页两阶段。
+     */
+    if engine.content_engine().is_some() {
+        let fts = engine.fts_target();
+        return rebuild_fts_split(engine, &fts);
+    }
     match engine.fts_target() {
         // 单文件/回滚形态：保留「整表对齐在一个写事务里」（锁本来就只有一把）
         FtsTarget::Main(_) => rebuild_fts_single_file(engine, p),
         // 拆分形态：搜索库快照 → 主库分页读 → 逐页写搜索库（见下方锁纪律）
-        FtsTarget::Search(search) => rebuild_fts_split(engine, search),
+        FtsTarget::Search(search) => {
+            let fts = FtsTarget::Search(search);
+            rebuild_fts_split(engine, &fts)
+        }
     }
 }
 
@@ -1716,9 +1919,9 @@ fn rebuild_fts_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
 ///
 /// 分页之间库可能被改（新消息写入）。这次重建以"主库当时的样子"为准做对齐，
 /// 之后写入的消息由 `fts.upsert` 正常进索引；重建本身幂等，重跑会再次对齐。
-fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> {
+fn rebuild_fts_split(engine: &Engine, fts: &FtsTarget<'_>) -> DbResult<Value> {
     // ---- 阶段 1（只持搜索库锁）：现有索引快照（id → (行数, 内容)）----
-    let existing: std::collections::HashMap<String, (usize, String)> = search.with_conn(|conn| {
+    let existing: std::collections::HashMap<String, (usize, String)> = fts.with_conn(|conn| {
         let mut stmt = conn
             .prepare("SELECT message_id, content FROM session_fts")
             .map_err(DbError::from)?;
@@ -1743,7 +1946,7 @@ fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> 
         Ok(m)
     })?;
 
-    // ---- 阶段 2/3：主库分页读 → 放锁 → 搜索库写 ----
+    // ---- 阶段 2/3：内容库分页读 → 放锁 → FTS 目标库写 ----
     const PAGE: i64 = 2_000;
     let mut after_rowid: i64 = 0;
     let mut indexed = 0usize;
@@ -1751,7 +1954,7 @@ fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> 
     let mut skipped_null_id = 0usize;
     loop {
         let page: Vec<(i64, Option<String>, String, Option<String>, Option<String>, Option<i64>)> =
-            engine.with_conn(|conn| {
+            engine.content_target().with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
                         "SELECT rowid, id, session_id, content, role, timestamp FROM messages \
@@ -1805,7 +2008,7 @@ fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> 
         if refreshed.is_empty() && added.is_empty() {
             continue;
         }
-        search.write_tx(|tx| {
+        fts.write_tx(|tx| {
             for (id, session_id, tokenized, role, timestamp) in &refreshed {
                 tx.execute(
                     "DELETE FROM session_fts WHERE message_id = ?1",
@@ -1831,18 +2034,20 @@ fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> 
         })?;
     }
 
-    // ---- 阶段 4：孤儿清理（需要"主库有没有这一行"这个事实，仍然一次只持一把锁）----
+    // ---- 阶段 4：孤儿清理（需要"内容库里有没有这一行"这个事实，仍然一次只持一把锁）----
     //
     // `message_id IS NULL` 的行：单文件版靠 `NOT EXISTS (… m.id = session_fts.message_id …)`
     // 的三值逻辑删掉它们（NULL 永远不匹配），这里显式删。
-    let mut orphans_removed = search.write_tx(|tx| {
+    let mut orphans_removed = fts.write_tx(|tx| {
         tx.execute("DELETE FROM session_fts WHERE message_id IS NULL", [])
             .map_err(DbError::from)
     })?;
     let fts_ids: Vec<String> = existing.keys().cloned().collect();
     let mut visible: std::collections::HashSet<String> = std::collections::HashSet::new();
     for chunk in fts_ids.chunks(IN_CHUNK) {
-        let found = engine.with_conn(|conn| visible_message_ids(conn, chunk))?;
+        let found = engine
+            .content_target()
+            .with_conn(|conn| visible_message_ids(conn, chunk))?;
         visible.extend(found);
     }
     let orphans: Vec<String> = fts_ids
@@ -1854,7 +2059,7 @@ fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> 
         if chunk.is_empty() {
             continue;
         }
-        let removed = search.write_tx(|tx| {
+        let removed = fts.write_tx(|tx| {
             let ph = (1..=chunk.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
@@ -1903,10 +2108,14 @@ fn visible_message_ids(
 }
 
 /// 库内实际存在、且允许导入的表（供迁移工具决定搬哪些）
+///
+/// 拆分形态下 `messages` / `tool_calls` / `attachments` 只存在于**内容库**，
+/// 所以这张清单必须跨库取；否则迁移工具会认为"目标库没有 messages 表"
+/// 而跳过它们 —— 表现为"迁移成功、历史是空的"。
 pub fn importable_existing(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
     let allowed = importable_tables();
-    engine.with_conn(|conn| {
+    let mut present: Vec<String> = engine.with_conn(|conn| {
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
             .map_err(DbError::from)?;
@@ -1920,8 +2129,17 @@ pub fn importable_existing(engine: &Engine, p: &Value) -> DbResult<Value> {
                 present.push(name);
             }
         }
-        Ok(json!({ "tables": present, "order": IMPORT_ORDER, "known": allowed }))
-    })
+        Ok(present)
+    })?;
+    if engine.content_engine().is_some() {
+        for t in crate::content::CONTENT_TABLES {
+            if allowed.iter().any(|x| x == t) && !present.iter().any(|x| x == t) {
+                present.push(t.to_string());
+            }
+        }
+        present.sort();
+    }
+    Ok(json!({ "tables": present, "order": IMPORT_ORDER, "known": allowed }))
 }
 
 /// **只读读旧库的某张表**（供渲染侧做定向补搬，例如配置面）。
@@ -4077,10 +4295,20 @@ pub fn auto_migrate(engine: &Engine, p: &Value) -> DbResult<Value> {
      * 报错文案要说清"有多少行、为什么不搬"，而不是含糊的拒绝。
      */
     if !dry_run && !force {
-        let target_messages: i64 = engine.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
-                .map_err(DbError::from)
-        })?;
+        /*
+         * 拆分形态下"目标库已有消息"要看**内容库**：主库那份 messages 是冻结副本，
+         * 拿它判会永远看到旧的迁移前数据（守卫失效）；而空主库也不代表内容库是空的。
+         */
+        let target_messages: i64 = match engine.content_engine() {
+            Some(content) => content.with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })?,
+            None => engine.with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })?,
+        };
         if target_messages > 0 {
             return Err(DbError::new(
                 ErrorCode::Other,
@@ -4368,8 +4596,8 @@ pub fn auto_migrate(engine: &Engine, p: &Value) -> DbResult<Value> {
          * 这也解释了为什么"只加一个 ORDER BY"**不够**：目标端只要"已有源端子集且顺序不同"，
          * 顺序敏感摘要就仍然不等 —— 真正的修复在判据上（多重集），不在扫描顺序上。
          */
-        let target_order = engine.with_conn(|conn| Ok(legacy_order_clause(conn, table)))?;
-        let after = engine.with_conn(|conn| {
+        let target_order = import_target(engine, table).with_conn(|conn| Ok(legacy_order_clause(conn, table)))?;
+        let after = import_target(engine, table).with_conn(|conn| {
             let exists: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

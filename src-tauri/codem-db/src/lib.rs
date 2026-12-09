@@ -13,6 +13,9 @@
 pub mod audit;
 pub mod authorizer;
 pub mod config;
+/// 会话**内容库**（独立 SQLite：`<dataRoot>/content/index.db`）——正文物理拆分
+/// （messages / tool_calls / attachments；默认关闭，见模块头与 `DEFAULT_CONTENT_SPLIT`）。
+pub mod content;
 pub mod crud;
 /// 项目级文档索引库（独立 SQLite；见 `docs/architecture/ADR-0008-PROJECT-DOCUMENT-INDEX.md`）
 pub mod docs;
@@ -143,6 +146,11 @@ pub const COMMANDS: &[&str] = &[
     // `backfill` 逐会话 `fts.rebuild` 把历史消息补进侧车（可续跑、幂等）。
     "search.health",
     "search.backfill",
+    // ===== 内容库（拆分形态；独立库 `<dataRoot>/content/index.db`）=====
+    // `health` 回答：这次 messages/tool_calls/attachments 落在哪个库（单文件形态也合法，报 mode=main）；
+    // `migrate` 把主库那三张表一次性复制进内容库（幂等、逐表对账、失败回滚且不动主库）。
+    "content.health",
+    "content.migrate",
     // ===== 项目级文档索引（独立库 `documents/index.db`）=====
     // 登记在这里是为了让渲染侧命令字面量与白名单**双向可对账**（`check-command-parity`）；
     // 执行在宿主的文档引擎里（`StorageState::docs_engine()`），不在主库 dispatch。
@@ -303,6 +311,9 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         // ===== 搜索侧车（拆分形态；单文件形态下两者都如实报 mode=main）=====
         "search.health" => search::health_command(engine, params),
         "search.backfill" => search::backfill(engine, params),
+        // ===== 内容库（拆分形态；单文件形态下两者都如实报 mode=main / skipped）=====
+        "content.health" => content::health_command(engine, params),
+        "content.migrate" => content::migrate_command(engine, params),
         // ===== 项目级文档索引（独立库；由宿主进程的 `docs::invoke` 执行）=====
         // 这些名字登记在白名单里是为了让渲染侧命令与 `COMMANDS` **双向可对账**
         // （`check-command-parity`），实际执行不经过这里 —— 它们走
@@ -345,34 +356,54 @@ fn documents_from_host() -> DbResult<Value> {
 }
 
 // ===== 删除审计（第 31 轮事故排查：让数据库自己记账，见 audit.rs）=====
+//
+// ## 拆分形态：审计表在**两个库**里各有一份
+//
+// `audit::install` 会在内容库同样安装 `trg_messages_del/hide` 与
+// `trg_tool_calls_del/hide`（触发器不能跨数据库写，所以内容库的审计落在内容库
+// 自己的 `storage_audit`）。这里五条 `audit.*` 命令负责把两边**合并**读出：
+// 只读主库会让"拆分后删消息/隐藏消息"在审计里完全看不见 —— 那正是静默丢失。
 
-/// 最近若干条删除/隐藏记录（默认 100）
+/// 最近若干条删除/隐藏记录（默认 100；拆分形态合并两个库）
 fn audit_recent(engine: &Engine, p: &Value) -> DbResult<Value> {
     let limit = p.get("limit").and_then(|x| x.as_u64()).unwrap_or(100) as usize;
-    engine.with_conn(|conn| {
-        let rows = audit::recent(conn, limit)?;
-        Ok(json!({ "items": rows, "limit": limit }))
-    })
+    let mut rows = engine.with_conn(|conn| audit::recent(conn, limit))?;
+    if let Some(content) = engine.content_engine() {
+        // 读失败**不吞**：吞掉就等于"内容库的删除在审计里消失了"
+        let mut extra = content.with_conn(|conn| audit::recent(conn, limit))?;
+        rows.append(&mut extra);
+        rows.sort_by(|a, b| b.at.cmp(&a.at));
+        rows.truncate(limit);
+    }
+    Ok(json!({ "items": rows, "limit": limit }))
 }
 
-/// 按 (表, 操作) 聚合的审计摘要 —— "哪张表被删得最多"
+/// 按 (表, 操作) 聚合的审计摘要 —— "哪张表被删得最多"（两个库求和）
 fn audit_summary(engine: &Engine, _p: &Value) -> DbResult<Value> {
-    engine.with_conn(|conn| {
-        let rows = audit::summary(conn)?;
-        let items: Vec<Value> = rows
-            .into_iter()
-            .map(|(t, op, n)| json!({ "table": t, "op": op, "records": n }))
-            .collect();
-        Ok(json!({ "items": items }))
-    })
+    let main_rows = engine.with_conn(|conn| audit::summary(conn))?;
+    let mut merged: std::collections::BTreeMap<(String, String), i64> = Default::default();
+    for (t, op, n) in main_rows {
+        *merged.entry((t, op)).or_insert(0) += n;
+    }
+    if let Some(content) = engine.content_engine() {
+        for (t, op, n) in content.with_conn(|conn| audit::summary(conn))? {
+            *merged.entry((t, op)).or_insert(0) += n;
+        }
+    }
+    let items: Vec<Value> = merged
+        .into_iter()
+        .map(|((t, op), n)| json!({ "table": t, "op": op, "records": n }))
+        .collect();
+    Ok(json!({ "items": items }))
 }
 
-/// 清空审计（排查完成后收尾；清审计本身不写审计）
+/// 清空审计（排查完成后收尾；清审计本身不写审计）—— 两个库都清
 fn audit_clear(engine: &Engine, _p: &Value) -> DbResult<Value> {
-    engine.with_conn(|conn| {
-        let removed = audit::clear(conn)?;
-        Ok(json!({ "removed": removed }))
-    })
+    let mut removed = engine.with_conn(|conn| audit::clear(conn))?;
+    if let Some(content) = engine.content_engine() {
+        removed += content.write_tx(|tx| audit::clear(tx))?;
+    }
+    Ok(json!({ "removed": removed }))
 }
 
 /// **按水位线裁剪审计**（`{ before: <毫秒时间戳> }`，必填）。
@@ -381,31 +412,61 @@ fn audit_clear(engine: &Engine, _p: &Value) -> DbResult<Value> {
 /// `prune` 是"保留窗口内、丢掉窗口外"。启动维护走后者 —— 于是这张表不再无界增长
 /// （真机实测它一度是库内最大的表：11.8 小时 61,416 行）。
 /// 缺 `before` 直接报错：删除必须有明确水位线（与 `telemetry.prune` 同一条原则）。
+///
+/// 拆分形态下两个库都裁：只裁主库会让内容库的审计表无界增长。
 fn audit_prune(engine: &Engine, p: &Value) -> DbResult<Value> {
     let before = repo::req_i64(p, "before")?;
-    engine.write_tx(|tx| {
+    let (mut removed, mut remaining, mut min_at, mut max_at) = engine.write_tx(|tx| {
         let removed = audit::prune(tx, before)?;
         let (remaining, min_at, max_at) = audit::stats(tx)?;
-        Ok(json!({
-            "removed": removed,
-            "before": before,
-            "remaining": remaining,
-            "oldest": min_at,
-            "newest": max_at,
-        }))
-    })
+        Ok((removed, remaining, min_at, max_at))
+    })?;
+    if let Some(content) = engine.content_engine() {
+        let (r, (rem2, min2, max2)) = content.write_tx(|tx| {
+            let removed = audit::prune(tx, before)?;
+            let stats = audit::stats(tx)?;
+            Ok((removed, stats))
+        })?;
+        removed += r;
+        remaining += rem2;
+        min_at = match (min_at, min2) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        max_at = match (max_at, max2) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Ok(json!({
+        "removed": removed,
+        "before": before,
+        "remaining": remaining,
+        "oldest": min_at,
+        "newest": max_at,
+    }))
 }
 
-/// 审计表现状（行数 / 时间跨度）—— 维护汇总行据此如实报数
+/// 审计表现状（行数 / 时间跨度）—— 维护汇总行据此如实报数（两个库求和）
 fn audit_stats(engine: &Engine, _p: &Value) -> DbResult<Value> {
-    engine.with_conn(|conn| {
-        let (count, min_at, max_at) = audit::stats(conn)?;
-        Ok(json!({
-            "count": count,
-            "oldest": min_at,
-            "newest": max_at,
-        }))
-    })
+    let (mut count, mut min_at, mut max_at) = engine.with_conn(|conn| audit::stats(conn))?;
+    if let Some(content) = engine.content_engine() {
+        let (c, mn, mx) = content.with_conn(|conn| audit::stats(conn))?;
+        count += c;
+        min_at = match (min_at, mn) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        max_at = match (max_at, mx) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Ok(json!({
+        "count": count,
+        "oldest": min_at,
+        "newest": max_at,
+    }))
 }
 
 /// 库文件的**空间回收**（第 44 轮：真机实测 115,191,808 B 的库里活数据只有 16,392,192 B，

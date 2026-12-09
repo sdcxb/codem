@@ -14,6 +14,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
 use crate::authorizer;
+use crate::content::{ContentEngine, ContentTarget};
 use crate::error::{DbError, DbResult, ErrorCode};
 use crate::schema::{self, SchemaReport};
 use crate::search::{FtsTarget, SearchEngine};
@@ -60,6 +61,24 @@ pub struct Health {
     /// 与主库的 `wal_backup_from` 同一纪律：发生过的事必须留下物证并报出来，
     /// 哪怕它只是可重建的缓存 —— 否则"搜索索引丢过一次"永远查不到。
     pub search_recovered_from: Option<String>,
+    /// 内容面当前落在哪个库：`"main"`（单文件/回滚形态）或 `"content"`（拆分形态）。
+    pub content_engine: &'static str,
+    /// 拆分形态下内容库的路径（单文件形态为 `None`）
+    pub content_path: Option<String>,
+    /// 内容库**打不开时已回落主库**的如实说明（单文件形态为 `None`）。
+    ///
+    /// 为什么必须报出来：拆分是"内容面换个文件"的能力开关，失败必须回落而不是
+    /// 让整个存储不可用；但"这次为什么没拆成"如果不报，用户看到的就是
+    /// "开关设了却没生效"。
+    pub content_open_error: Option<String>,
+    /// 内容库损坏后重建时保留的备份路径（`<库>.corrupt-<ts>`）
+    pub content_recovered_from: Option<String>,
+    /// 内容库**已一次性迁移**的时间戳（`None` = 未迁移/内容库没开）。
+    ///
+    /// 报它是为了区分 `content_engine == "main"` 的两种来源：**没开拆分**（正常）
+    /// 与 **开了但还没迁移**（此时读的是主库冻结副本，新消息会写主库）。
+    /// 两种形态的排障方向完全不同，合并成一个字段会永远查不清。
+    pub content_migrated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +98,10 @@ pub struct Recovery {
     pub main: Option<PathBuf>,
     /// 搜索侧车被备份并重建时的备份路径
     pub search: Option<PathBuf>,
+    /// 内容库被备份并重建时的备份路径（`None` = 内容库没开或没坏）
+    pub content: Option<PathBuf>,
+    /// 内容库**打不开**时的如实说明（此时已回落主库单文件形态）
+    pub content_open_error: Option<String>,
 }
 
 pub struct Engine {
@@ -90,6 +113,17 @@ pub struct Engine {
     /// 也是 `CODEM_FTS_ENGINE=main` 的回滚形态）。`Some` = 拆分形态：
     /// 六条 `fts.*` 命令经 [`Engine::fts_target`] 全部路由到它。
     search: Option<Arc<SearchEngine>>,
+    /// 独立**内容库**（`<dataRoot>/content/index.db`）：messages / tool_calls / attachments。
+    ///
+    /// `None` = 单文件形态（默认，`DEFAULT_CONTENT_SPLIT=false`）或内容库打开失败后回落。
+    /// `Some` = 拆分形态：内容面命令经 [`Engine::content_target`] 路由到它。
+    content: Option<Arc<ContentEngine>>,
+    /// 内容库打不开时的如实说明（已回落主库；见 [`Engine::content_open_error`]）
+    content_open_error: Option<String>,
+    /// 内容库损坏重建时保留的备份路径（见 [`Recovery::content`]）
+    content_recovered_from: Option<PathBuf>,
+    /// 打开时自动迁移失败的说明（**不影响打开**：主库仍是完整可读的单一形态）
+    content_migrate_error: Option<String>,
     /// 搜索侧车损坏恢复时保留的备份路径（见 [`Recovery::search`]）
     search_recovered_from: Option<PathBuf>,
     opened_at: Instant,
@@ -612,6 +646,214 @@ impl Engine {
             Recovery {
                 main,
                 search: search_backup,
+                content: None,
+                content_open_error: None,
+            },
+        ))
+    }
+
+    /// 打开主库 + **内容库**（不做损坏恢复、不打开搜索库）。    ///
+    /// 内容库失败时**回落主库单文件形态**并记录原因（与三库版本同一条纪律）。
+    pub fn open_with_content(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+    ) -> DbResult<Self> {
+        Self::open_with_content_opts(path.as_ref(), content_path.as_ref(), false)
+            .map(|(engine, _)| engine)
+    }
+
+    /// 打开主库 + 内容库，两者各自独立做损坏恢复。
+    ///
+    /// 内容库恢复失败**不返回错误**（回落主库 + 记录原因）；主库恢复失败按既有语义返回错误。
+    pub fn open_with_content_recovery(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+    ) -> DbResult<(Self, Recovery)> {
+        Self::open_with_content_opts(path.as_ref(), content_path.as_ref(), true)
+    }
+
+    fn open_with_content_opts(
+        path: &Path,
+        content_path: &Path,
+        recover: bool,
+    ) -> DbResult<(Self, Recovery)> {
+        let (mut engine, main) = if recover {
+            Self::open_with_recovery_inner(path, false)?
+        } else {
+            (Self::open_inner(path, false)?, None)
+        };
+        let mut recovery = Recovery {
+            main,
+            search: None,
+            content: None,
+            content_open_error: None,
+        };
+        let opened = if recover {
+            ContentEngine::open_or_recover(content_path)
+        } else {
+            ContentEngine::open(content_path).map(|c| (c, None))
+        };
+        match opened {
+            Ok((content, backup)) => {
+                engine.content = Some(Arc::new(content));
+                engine.content_recovered_from = backup.clone();
+                recovery.content = backup;
+                engine.settle_content_shadows();
+            }
+            Err(e) => {
+                eprintln!(
+                    "[codem-db] 内容库打开/恢复失败，已回落主库单文件形态：{}",
+                    e.message
+                );
+                engine.content = None;
+                engine.content_open_error = Some(format!(
+                    "内容库打开失败（已回落主库，主库未被改动）：{}",
+                    e.message
+                ));
+                recovery.content_open_error = engine.content_open_error.clone();
+            }
+        }
+        engine.settle_content_shadows();
+        Ok((engine, recovery))
+    }
+
+    /// 打开主库 + **内容库** + 搜索库（三库拆分形态）；不做损坏恢复。
+    ///
+    /// ## 打开顺序（结构性保证：内容库坏了也不能动主库）
+    ///
+    /// **主库先开 → 内容库 → 搜索库**。内容库打开失败时**不返回错误**：
+    /// 主库照常可用（内容表仍在主库），失败原因记进
+    /// [`Engine::content_open_error`]、由 health 报出去 ——
+    /// 内容拆分是能力开关，不是数据本身，不能让一个侧车把用户数据一起锁上。
+    ///
+    /// 搜索库沿用 `open_with_search` 的语义（打开失败**返回错误**），
+    /// 因为调用方（storage.rs）已有"侧车失败回落单文件"的处置，而这里不重复它。
+    pub fn open_with_content_and_search(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+    ) -> DbResult<Self> {
+        Self::open_with_content_and_search_opts(path, content_path, search_path, false)
+    }
+
+    /// 同上，但**显式要求**在打开后做一次内容迁移（`auto_migrate: true`）。
+    ///
+    /// 默认（`open_with_content_and_search`）**不自动迁移**：迁移是有明确对账语义的
+    /// 一次性动作，调用方应当显式选择（App 走 `content.migrate` 命令）。
+    /// 自动迁移失败**不让打开失败**（主库仍完整），原因记进 `content_migrate_error`。
+    pub fn open_with_content_and_search_auto_migrate(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+    ) -> DbResult<Self> {
+        Self::open_with_content_and_search_opts(path, content_path, search_path, true)
+    }
+
+    fn open_with_content_and_search_opts(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+        auto_migrate: bool,
+    ) -> DbResult<Self> {
+        let mut engine = Self::open_inner(path.as_ref(), false)?;
+        match ContentEngine::open(content_path.as_ref()) {
+            Ok(content) => {
+                engine.content = Some(Arc::new(content));
+                // 内容库空 + 无标记（被删/重建过）⇒ 先清主库残留影子行，再谈自动迁移
+                engine.settle_content_shadows();
+                if auto_migrate {
+                    if let Some(content) = engine.content_engine() {
+                        if let Err(e) = content.migrate_from_main(&engine) {
+                            eprintln!(
+                                "[codem-db] 内容库自动迁移失败（已回落：内容表命令继续读写主库；主库未被改动）：{}",
+                                e.message
+                            );
+                            engine.content_migrate_error = Some(e.message);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                /*
+                 * 内容库打不开 ⇒ **回落主库单文件形态**。
+                 *
+                 * 不能返回错误：主库是用户数据的载体，内容库只是"换一个文件放正文"。
+                 * 但必须说出来 —— 否则开关设了却没生效，用户只能看到"历史不在拆分库里"。
+                 */
+                eprintln!(
+                    "[codem-db] 内容库打开失败，已回落主库单文件形态：{}",
+                    e.message
+                );
+                engine.content = None;
+                engine.content_open_error = Some(format!(
+                    "内容库打开失败（已回落主库，主库未被改动）：{}",
+                    e.message
+                ));
+            }
+        }
+        let search = SearchEngine::open(search_path.as_ref()).map_err(|e| {
+            DbError::new(
+                e.code,
+                format!("搜索索引库打开失败（主库未被改动）：{}", e.message),
+            )
+        })?;
+        engine.search = Some(Arc::new(search));
+        Ok(engine)
+    }
+
+    /// 三库形态 + **各自独立**的损坏恢复（主库 / 搜索库 / 内容库）。
+    ///
+    /// 内容库恢复失败仍然不返回错误（回落主库单文件形态 + 记录原因）；
+    /// 搜索库恢复失败沿用 `open_with_search_recovery` 的语义（返回错误，
+    /// 由宿主决定是否回落）。
+    pub fn open_with_content_and_search_recovery(
+        path: impl AsRef<Path>,
+        content_path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+    ) -> DbResult<(Self, Recovery)> {
+        let path = path.as_ref().to_path_buf();
+        let (mut engine, main) = Self::open_with_recovery_inner(&path, false)?;
+        let mut content_backup: Option<PathBuf> = None;
+        let mut content_error: Option<String> = None;
+        match ContentEngine::open_or_recover(content_path.as_ref()) {
+            Ok((content, backup)) => {
+                content_backup = backup.clone();
+                engine.content = Some(Arc::new(content));
+                engine.content_recovered_from = backup;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[codem-db] 内容库打开/恢复失败，已回落主库单文件形态：{}",
+                    e.message
+                );
+                engine.content = None;
+                content_error = Some(format!(
+                    "内容库打开失败（已回落主库，主库未被改动）：{}",
+                    e.message
+                ));
+                engine.content_open_error = content_error.clone();
+            }
+        }
+        engine.settle_content_shadows();
+        let (search, search_backup) =
+            SearchEngine::open_or_recover(search_path.as_ref()).map_err(|e| {
+                DbError::new(
+                    e.code,
+                    format!(
+                        "搜索索引库打开失败（主库已正常打开、未被改动）：{}",
+                        e.message
+                    ),
+                )
+            })?;
+        engine.search_recovered_from = search_backup.clone();
+        engine.search = Some(Arc::new(search));
+        Ok((
+            engine,
+            Recovery {
+                main,
+                search: search_backup,
+                content: content_backup,
+                content_open_error: content_error,
             },
         ))
     }
@@ -745,6 +987,10 @@ impl Engine {
             path,
             conn: Mutex::new(conn),
             search: None,
+            content: None,
+            content_open_error: None,
+            content_recovered_from: None,
+            content_migrate_error: None,
             search_recovered_from: None,
             opened_at: Instant::now(),
             last_error_code: Mutex::new(None),
@@ -760,9 +1006,64 @@ impl Engine {
         &self.path
     }
 
+    /// 内容库 pristine 且没有迁移标记（= 内容库被删/重建过）时，清掉主库残留的
+    /// 影子 message 行（见 `ContentEngine::purge_shadow_messages`）。
+    ///
+    /// 失败只打日志、**不影响打开**：影子行最坏结果是"重迁时多出几条空正文消息"，
+    /// 而拒绝打开会把用户数据整个锁上。
+    fn settle_content_shadows(&self) {
+        let Some(content) = self.content_engine() else {
+            return;
+        };
+        match content.purge_shadow_messages(self) {
+            Ok(0) => {}
+            Ok(n) => eprintln!(
+                "[codem-db] 内容库为空且无迁移标记：已清理主库 {n} 条残留影子 message（内容库曾被删除/重建）"
+            ),
+            Err(e) => eprintln!(
+                "[codem-db] 清理主库残留影子 message 失败（不影响打开，重迁时可能多出空正文行）：{}",
+                e.message
+            ),
+        }
+    }
+
     /// 独立搜索索引库（拆分形态）；`None` = 单文件形态（全文索引在主库）。
     pub fn search_engine(&self) -> Option<&SearchEngine> {
         self.search.as_deref()
+    }
+
+    /// 独立**内容库**（拆分形态）；`None` = 单文件形态（内容表在主库）。
+    pub fn content_engine(&self) -> Option<&ContentEngine> {
+        self.content.as_deref()
+    }
+
+    /// 内容面命令的**唯一路由点**：messages / tool_calls / attachments / counts
+    /// 都经它决定读写哪个库。
+    pub fn content_target(&self) -> ContentTarget<'_> {
+        match self.content.as_deref() {
+            // 迁移标记存在才把读路径切到内容库；否则仍读主库。
+            // 这是历史对话的最后一道保护：拆库开关打开但迁移没成功时，
+            // 绝不能读一个空 content.db 把用户历史显示成“没有会话”。
+            Some(content) if content.migrated_at().ok().flatten().is_some() => {
+                ContentTarget::Content(content)
+            }
+            _ => ContentTarget::Main(self),
+        }
+    }
+
+    /// 内容库打不开时已回落主库的原因（`None` = 没有失败，或当前就是单文件形态）
+    pub fn content_open_error(&self) -> Option<&str> {
+        self.content_open_error.as_deref()
+    }
+
+    /// 打开时自动迁移失败的说明（`None` = 没要求自动迁移，或迁移成功）
+    pub fn content_migrate_error(&self) -> Option<&str> {
+        self.content_migrate_error.as_deref()
+    }
+
+    /// 内容库损坏重建的备份路径
+    pub fn content_recovered_from(&self) -> Option<&Path> {
+        self.content_recovered_from.as_deref()
     }
 
     /// FTS 命令的**唯一路由点**：六条 `fts.*` 命令都经它决定写/读哪个库。
@@ -897,6 +1198,15 @@ impl Engine {
                     .search_recovered_from
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
+                // 下面几项在锁外被覆盖（拆分形态要读的是侧车，不能再持主库锁）
+                content_engine: if self.content.is_some() { "content" } else { "main" },
+                content_path: None,
+                content_open_error: self.content_open_error.clone(),
+                content_recovered_from: self
+                    .content_recovered_from
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                content_migrated_at: None,
             })
         })?;
         /*
@@ -911,6 +1221,22 @@ impl Engine {
             h.fts_module =
                 search.with_conn(|conn| schema::fts_module(conn)).unwrap_or_else(|_| "unknown".to_string());
             h.search_path = Some(search.path().to_string_lossy().to_string());
+        }
+        /*
+         * 内容库同理：`content_path` 必须在主库锁释放之后才取（同一把锁的纪律）。
+         * `content_engine` 已经按"有没有打开"给出，这里只补路径。
+         */
+        if let Some(content) = self.content_engine() {
+            h.content_path = Some(content.path().to_string_lossy().to_string());
+            /*
+             * 路由判据与 `content_target` **必须同一份**：迁移标记存在才把读路径切到
+             * 内容库。health 报的 `content_engine` 是"这次命令会写到哪"，
+             * 不是"内容库文件开没开" —— 两者在"开关打开但没迁移"时不同，
+             * 而那个状态正是最需要被看见的（读的是主库冻结副本）。
+             */
+            let migrated = content.migrated_at().ok().flatten();
+            h.content_engine = if migrated.is_some() { "content" } else { "main" };
+            h.content_migrated_at = migrated;
         }
         Ok(h)
     }
@@ -941,6 +1267,10 @@ impl Engine {
         })?;
         if let Some(search) = self.search_engine() {
             search.checkpoint()?;
+        }
+        // 内容库的 WAL 也要合并（顺序：主库 → 内容库 → 搜索库，每次先释放前一把锁）
+        if let Some(content) = self.content_engine() {
+            content.checkpoint()?;
         }
         Ok(())
     }

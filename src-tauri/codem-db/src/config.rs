@@ -250,7 +250,8 @@ pub fn attachments_update(engine: &Engine, p: &Value) -> DbResult<Value> {
     let id = req_text(p, "id")?;
     let content = opt_text(p, "content")?;
     let preview = opt_text(p, "preview")?;
-    engine.write_tx(|tx| {
+    // 拆分形态：attachments 在内容库（与 `crud.*` / `attachments.list` 同一个路由判据）
+    engine.content_target().write_tx(|tx| {
         let n = tx
             .execute(
                 "UPDATE attachments SET content = COALESCE(?1, content), \
@@ -270,7 +271,7 @@ pub fn attachments_list(engine: &Engine, p: &Value) -> DbResult<Value> {
     let session_id = opt_text(p, "session_id")?;
     let limit = limit_of(p)?;
     let offset = offset_of(p)?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let mut items: Vec<Value> = Vec::new();
         match session_id {
             Some(sid) => {
@@ -337,7 +338,7 @@ fn attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 /// 这条命令只回正文，不回任何其它列（越少越好传）。
 pub fn attachments_content(engine: &Engine, p: &Value) -> DbResult<Value> {
     let id = req_text(p, "id")?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let row: Option<Option<String>> = conn
             .query_row(
                 "SELECT content FROM attachments WHERE id = ?1",
@@ -360,7 +361,7 @@ pub fn attachments_content(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 只把 id + 路径传出来。
 pub fn attachments_externalized(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let mut stmt = conn
             .prepare_cached("SELECT id, content FROM attachments WHERE content LIKE 'file:%'")
             .map_err(DbError::from)?;

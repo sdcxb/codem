@@ -436,8 +436,13 @@ pub fn backfill(engine: &Engine, p: &Value) -> DbResult<Value> {
     }
     let cursor = search.state_get("backfill.cursor")?;
 
-    // 主库读：按 session_id 字典序取下一批会话（**不持有搜索库锁**）
-    let sessions: Vec<String> = engine.with_conn(|conn| {
+    /*
+     * 消息所在库读：按 session_id 字典序取下一批会话（**不持有搜索库锁**）。
+     *
+     * 拆分形态下 messages 在内容库（`engine.content_target()`）—— 只读主库会拿到
+     * **冻结副本**，回填出来的索引缺掉迁移后的全部新会话，而调用方看到"回填完成"。
+     */
+    let sessions: Vec<String> = engine.content_target().with_conn(|conn| {
         let mut out = Vec::new();
         match &cursor {
             Some(cur) => {

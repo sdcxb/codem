@@ -161,6 +161,9 @@ export class HostRuntime {
       ...(process.env.CODEM_FTS_ENGINE === "main"
         ? {}
         : { searchDbPath: join(config.dataHome, "search", "index.db") }),
+      ...(process.env.CODEM_CONTENT_ENGINE === "main"
+        ? {}
+        : { contentDbPath: join(config.dataHome, "content", "index.db") }),
     });
     this.transport = new NodeTransport(this.client, config.dbPath);
     this.llm = deps.llm !== undefined ? deps.llm : takeLlmConfigFromEnv(process.env);
@@ -226,6 +229,11 @@ export class HostRuntime {
     }
     const { getStoragePort } = await import("../../../src/core/storage/port");
     this.port = getStoragePort() as unknown as HostRuntime["port"];
+    // 内容库迁移必须先于任何消息读写：标记写入前 content_target 仍读主库；
+    // 写入后切内容库。失败保持主库，历史不消失。
+    await (await import("../../../src/core/storage/bootstrap")).ensureContentMigratedOnce(
+      "host.content-migrate",
+    );
     const warm = await prefetchDomainMirrors({
       // 显式列出（而不是用默认的 HOT 表）：Host 的读路径就是"会话 + 消息 + 项目"，
       // 少预热一张，写入/合并/可见集就会退化成"读不到 ⇒ 静默跳过"。

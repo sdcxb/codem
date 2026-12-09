@@ -29,10 +29,97 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Value};
 
+use crate::content::{is_content_table, ContentTarget};
 use crate::engine::Engine;
 use crate::error::{DbError, DbResult};
 use crate::migrate::TABLE_LIST_JSON;
 use crate::repo::{limit_of, offset_of, reject_null_semantic_columns, to_sql_value};
+
+/// 一条通用命令应当落在哪个库：内容表在拆分形态下走内容库，其余走主库。
+///
+/// 这是 `crud.*` 的**唯一路由判据**。不路由的后果不是"少了个优化"，而是
+/// `crud.list {table:"messages"}` 会读到**冻结的主库副本**（迁移那一刻的旧行），
+/// 而 `crud.delete {table:"messages"}` 会删掉冻结副本、让用户可见的内容库一行不动
+/// —— 两条路径都会让"数据看起来丢了"，且没有任何错误。
+fn crud_target<'a>(engine: &'a Engine, table: &str) -> ContentTarget<'a> {
+    if engine.content_engine().is_some() && is_content_table(table) {
+        engine.content_target()
+    } else {
+        ContentTarget::Main(engine)
+    }
+}
+
+/// 构造 `WHERE` 片段（列名已由 `check_columns` 核对；值参数化绑定）。
+fn where_sql_of(where_pairs: &[(String, Option<Value>)]) -> (String, Vec<SqlValue>) {
+    let mut clauses = Vec::new();
+    let mut vals: Vec<SqlValue> = Vec::new();
+    for (col, v) in where_pairs {
+        match v {
+            None => clauses.push(format!("\"{col}\" IS NULL")),
+            Some(val) => {
+                vals.push(to_sql_value(val));
+                clauses.push(format!("\"{col}\" = ?{}", vals.len()));
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, vals)
+}
+
+/// 删 `messages` 之前，把会被删掉的消息 id 采集下来。
+///
+/// 拆分形态下正文在内容库、主库只有**影子行**（入站外键用）。这里在内容库里
+/// 按同一个 `where` 收集 id，删除提交后到主库按 id 删影子行 —— 否则
+/// `message_feedback` / `todo_lists` 会留下指向已删除消息的孤儿（主库外键还在，
+/// 但主库的删除从未发生）。
+fn message_ids_for_delete(
+    conn: &Connection,
+    where_pairs: &[(String, Option<Value>)],
+) -> DbResult<Vec<String>> {
+    let (where_sql, vals) = where_sql_of(where_pairs);
+    let sql = format!("SELECT id FROM \"messages\"{where_sql}");
+    let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+    let rows = stmt
+        .query_map(params_from_iter(vals.iter()), |r| r.get::<_, String>(0))
+        .map_err(DbError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(DbError::from)?);
+    }
+    Ok(out)
+}
+
+/// 删 `sessions` / `projects` 之前，把会被级联删除的会话 id 采集下来。
+///
+/// 拆分形态下内容库没有跨文件外键：主库 `ON DELETE CASCADE` 删掉会话时，
+/// 内容库里的消息行不会跟着消失 —— 必须由调用方按 id 显式清理。
+fn session_ids_for_delete(
+    conn: &Connection,
+    table: &str,
+    where_pairs: &[(String, Option<Value>)],
+) -> DbResult<Vec<String>> {
+    let (where_sql, vals) = where_sql_of(where_pairs);
+    let sql = match table {
+        "sessions" => format!("SELECT id FROM \"sessions\"{where_sql}"),
+        "projects" => format!(
+            "SELECT id FROM sessions WHERE project_id IN (SELECT id FROM projects{where_sql})"
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+    let rows = stmt
+        .query_map(params_from_iter(vals.iter()), |r| r.get::<_, String>(0))
+        .map_err(DbError::from)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(DbError::from)?);
+    }
+    Ok(out)
+}
 
 /// 受保护的"用户内容"表：一次删除如果波及它们太多行，必须显式确认。
 ///
@@ -321,7 +408,8 @@ pub fn crud_list(engine: &Engine, p: &Value) -> DbResult<Value> {
     let order_by = p.get("order_by").and_then(|x| x.as_str()).map(|s| s.to_string());
     let desc = p.get("desc").and_then(|x| x.as_bool()).unwrap_or(false);
 
-    engine.with_conn(|conn| {
+    // 拆分形态：`messages` / `tool_calls` / `attachments` 在内容库（见 `crud_target`）
+    crud_target(engine, &table).with_conn(|conn| {
         // 列清单：缺省取真实列（顺序稳定，便于摘要/对账）
         let columns: Vec<String> = match p.get("columns") {
             Some(Value::Array(a)) => a
@@ -483,7 +571,24 @@ pub fn crud_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
 
     let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
 
-    engine.write_tx(|tx| {
+    /*
+     * 拆分形态：内容表写内容库（`crud_target`）。
+     *
+     * `messages` 的 `session_id` 在内容库里没有外键目标（跨文件外键不存在），
+     * 所以只要这一批行带了 `session_id`，就必须先在主库校验会话存在 ——
+     * 否则会写出"永远读不到、也删不掉"的孤儿消息。
+     */
+    if engine.content_engine().is_some() && table == "messages" {
+        let mut sids: Vec<String> = Vec::new();
+        for row in rows {
+            if let Some(sid) = row.get("session_id").and_then(|v| v.as_str()) {
+                sids.push(sid.to_string());
+            }
+        }
+        crate::repo::require_sessions_in_main(engine, sids.iter().map(|s| s.as_str()))?;
+    }
+
+    crud_target(engine, &table).write_tx(|tx| {
         // 列名核对放在事务内（需要 conn），但**任何写入之前**
         let real = real_columns(tx, &table)?;
         for c in &cols {
@@ -616,8 +721,27 @@ pub fn crud_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     }
     // 受保护表的批量删除闸门（见 guard_bulk_delete 的说明）
     let confirmed = p.get("confirm_bulk").and_then(|x| x.as_bool()).unwrap_or(false);
-    engine.write_tx(|tx| {
+    let split = engine.content_engine().is_some();
+    /*
+     * 拆分形态：删 `sessions`/`projects` 会在主库级联带走会话，而内容库里的消息行
+     * 不会跟着消失（跨文件外键不存在）。删除前在主库事务内采集受影响的会话 id，
+     * 事务提交后再按 id 清内容库（两次加锁不重叠，满足锁纪律）。
+     */
+    let mut affected_session_ids: Vec<String> = Vec::new();
+    /*
+     * 拆分形态删 `messages`：内容库的正文删掉之后，主库的**影子行**也必须删
+     * （它带着 `message_feedback` / `todo_lists` 的外键目标）。删除前先按同一个
+     * `where` 在内容库收集 id，提交后到主库按 id 删影子行。
+     */
+    let mut affected_message_ids: Vec<String> = Vec::new();
+    let mut out = crud_target(engine, &table).write_tx(|tx| {
         check_columns(tx, &table, &where_pairs.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())?;
+        if split && !is_content_table(&table) && (table == "sessions" || table == "projects") {
+            affected_session_ids = session_ids_for_delete(tx, &table, &where_pairs)?;
+        }
+        if split && table == "messages" {
+            affected_message_ids = message_ids_for_delete(tx, &where_pairs)?;
+        }
         guard_bulk_delete(tx, &table, &where_pairs, confirmed)?;
         let mut clauses = Vec::new();
         let mut vals: Vec<SqlValue> = Vec::new();
@@ -665,7 +789,32 @@ pub fn crud_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
             // 两者差多少正是"级联带走了多少" —— 这是排查这类事故最需要的一个数
             "affected_rows": impact,
         }))
-    })
+    })?;
+    if split && !is_content_table(&table) && (table == "sessions" || table == "projects") {
+        if let Some((deleted, err)) = crate::repo::delete_content_for_sessions(engine, &affected_session_ids) {
+            crate::repo::mark_content_partial(&mut out, deleted, err);
+        }
+    }
+    if split && table == "messages" {
+        /*
+         * 主库影子行删除失败 = 反馈/待办会留下孤儿（主库外键目标还在）。
+         * 内容删除已提交（权威），所以报**结构化部分失败**而不是让命令报错。
+         */
+        match crate::repo::delete_shadow_messages_in_main(engine, &affected_message_ids) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "[codem-db] 内容拆分：消息已在内容库删除，但主库影子行清理失败（反馈/待办可能残留）：{}",
+                    e.message
+                );
+                if let Value::Object(ref mut map) = out {
+                    map.insert("partial".to_string(), Value::Bool(true));
+                    map.insert("shadow_delete_error".to_string(), Value::String(e.message));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 通用计数：`{ table, where? }`
@@ -677,7 +826,7 @@ pub fn crud_count(engine: &Engine, p: &Value) -> DbResult<Value> {
         .to_string();
     assert_table(&table)?;
     let where_pairs = parse_where(p)?;
-    engine.with_conn(|conn| {
+    crud_target(engine, &table).with_conn(|conn| {
         check_columns(conn, &table, &where_pairs.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())?;
         let mut sql = format!("SELECT COUNT(*) FROM \"{table}\"");
         let mut vals: Vec<SqlValue> = Vec::new();

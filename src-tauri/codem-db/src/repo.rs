@@ -13,6 +13,7 @@ use rusqlite::{params, params_from_iter, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::content::is_content_table;
 use crate::engine::{Engine, MAX_BYTES_PER_QUERY, MAX_ROWS_PER_QUERY};
 use crate::error::{DbError, DbResult, ErrorCode};
 use crate::schema::now_ms;
@@ -1249,9 +1250,255 @@ fn message_exists(tx: &rusqlite::Transaction<'_>, id: &str) -> DbResult<bool> {
     Ok(n > 0)
 }
 
+// ===== 内容拆分的会话侧校验 / 维护（跨文件外键不存在，由命令层维持不变量）=====
+
+/// 拆分形态下：`messages.session_id` 指向的会话**必须已经在主库存在**。
+///
+/// 内容库里没有 `sessions` 表（跨文件外键做不到），所以单文件形态里那句
+/// `FOREIGN KEY constraint failed` 必须由引擎自己判。返回**同一个错误码**
+/// （`CONSTRAINT`）并在文案里保留 `FOREIGN KEY constraint failed` 前缀 ——
+/// 调用方按 code 分支、按文案排查两种形态都不能分叉。
+///
+/// 为什么不在内容库里放一份 `sessions` 镜像：那会多出第二个真相源
+/// （会话标题/归属/计数在主库，镜像一漂移就会出现"两条读路径两个答案"）。
+pub(crate) fn require_session_in_main(engine: &Engine, session_id: &str) -> DbResult<()> {
+    let exists: i64 = engine.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    })?;
+    if exists == 0 {
+        return Err(DbError::new(
+            ErrorCode::Constraint,
+            format!(
+                "FOREIGN KEY constraint failed：messages.session_id={session_id} 在 sessions 里不存在\
+                 （内容拆分形态下由引擎在主库校验；单文件形态由 SQLite 外键拒绝）"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 批量版本：先去重再逐条校验（`messages.create_many` / `rebuild_index` 用）。
+pub(crate) fn require_sessions_in_main<'a>(
+    engine: &Engine,
+    session_ids: impl IntoIterator<Item = &'a str>,
+) -> DbResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for sid in session_ids {
+        if !seen.insert(sid) {
+            continue;
+        }
+        require_session_in_main(engine, sid)?;
+    }
+    Ok(())
+}
+
+/// 拆分形态下：把"消息写入对会话行的维护"补在主库做。
+///
+/// ## 为什么必须是**第二段事务**
+///
+/// 跨文件事务不存在：正文写进内容库、`sessions.message_count/last_message_at`
+/// 必须写进主库。两段事务之间进程崩溃会留下"正文写进去了、计数没加"的漂移 ——
+/// 这与本仓库既有的口径一致：`message_count` 有 `count_clamped` 信号与维护对账
+/// （`reconcileMessageCounts`）兜底，而 `last_message_at` 只增不减（下次写入会再次抬高）。
+/// 反过来（先加计数再写正文）会在失败时把计数**永久抬高**，更难收敛，所以顺序是
+/// **正文先落、计数后补**。
+///
+/// 失败**不让已提交的正文写入变成错误**：调用方会重试同一条消息，而重试时
+/// `is_new` 已是 false ⇒ 计数永远不会补上。所以这里返回 `Ok(false)` 由调用方
+/// 在结果里如实标注 `counter_synced: false`（形状是"只增字段"）。
+///
+/// ## 同一次主库事务里还要写**影子 message**（入站外键）
+///
+/// 主库的 `message_feedback.message_id` 与 `todo_lists.message_id` 都是
+/// `REFERENCES messages(id)`。拆分后新消息只在内容库，于是"给新消息点反馈/写待办"
+/// 会撞 `FOREIGN KEY constraint failed`（功能直接不可用）。
+/// 所以每条内容消息都要在主库留一条**影子行**：`id/session_id/role/timestamp`
+/// 相同、`content = ''`（NOT NULL 列必须有值，但绝不复制正文）。
+/// `INSERT OR IGNORE` 保证**已有的冻结行不被覆盖**（迁移前的正文原样保留）。
+fn sync_session_counter_in_main(
+    engine: &Engine,
+    session_id: &str,
+    count_delta: i64,
+    message_at: Option<i64>,
+    shadow: Option<ShadowMessage<'_>>,
+) -> bool {
+    match engine.write_tx(|tx| {
+        if let Some(s) = shadow {
+            ensure_shadow_message_in(tx, s.id, s.session_id, s.role, s.timestamp)?;
+        }
+        touch_session_on_message_write(tx, session_id, count_delta, message_at)
+    }) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!(
+                "[codem-db] 内容拆分：会话 {session_id} 的计数/影子行维护失败（正文已写入，待维护对账）：{}",
+                e.message
+            );
+            false
+        }
+    }
+}
+
+/// 影子 message 的四个必需字段（只用于满足主库入站外键，不含正文）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShadowMessage<'a> {
+    pub id: &'a str,
+    pub session_id: &'a str,
+    pub role: &'a str,
+    pub timestamp: i64,
+}
+
+/// 在主库事务里写一条**影子 message**：`INSERT OR IGNORE`，绝不覆盖冻结正文。
+///
+/// `model` 打上 [`crate::content::SHADOW_MODEL`] 标记：迁移复制与源端对账都按它排除
+/// 影子行，避免"内容库丢失后重新迁移把空正文当成历史消息"。
+pub(crate) fn ensure_shadow_message_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    session_id: &str,
+    role: &str,
+    timestamp: i64,
+) -> DbResult<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO messages (id, session_id, role, content, timestamp, model) \
+         VALUES (?1, ?2, ?3, '', ?4, ?5)",
+        params![id, session_id, role, timestamp, crate::content::SHADOW_MODEL],
+    )
+    .map_err(DbError::from)?;
+    Ok(())
+}
+
+/// 在主库事务里删掉一批影子/冻结 message（内容行已删之后调用）。
+///
+/// 删主库行会按主库外键**级联**清掉 `message_feedback` / `todo_lists` /
+/// 主库 `tool_calls` —— 与单文件形态的删除语义一致（否则反馈/待办会变成指向
+/// 已不存在消息的孤儿）。分块绑定，避开 SQLite 参数上限。
+pub(crate) fn delete_shadow_messages_in(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+) -> DbResult<usize> {
+    let mut n = 0usize;
+    for chunk in ids.chunks(400) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM messages WHERE id IN ({ph})");
+        n += tx
+            .execute(&sql, params_from_iter(chunk.iter()))
+            .map_err(DbError::from)?;
+    }
+    Ok(n)
+}
+
+/// 拆分形态下单独删主库影子行（失败**不推翻**已完成的内容删除，但如实返回错误）。
+pub(crate) fn delete_shadow_messages_in_main(
+    engine: &Engine,
+    ids: &[String],
+) -> DbResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    engine.write_tx(|tx| delete_shadow_messages_in(tx, ids))
+}
+
+/// 拆分形态下：主库删除会话/项目**之后**，清掉内容库里这些会话的消息行。
+///
+/// - 内部外键 `tool_calls -> messages`、`attachments -> messages` 都是
+///   `ON DELETE CASCADE`，所以只需删 `messages`；
+/// - 返回 `None` = 单文件形态（内容表就在主库，主库删除已经级联处理）；
+/// - 返回 `Some((deleted, Some(err)))` = 主库删成功但内容库清理失败
+///   （调用方报**结构化部分失败**，而不是让整条命令报错：主库删除是不可逆的，
+///   报错只会让调用方以为"没删掉"并重试，重试得到 not_found）。
+pub(crate) fn delete_content_for_sessions(
+    engine: &Engine,
+    session_ids: &[String],
+) -> Option<(i64, Option<String>)> {
+    let content = engine.content_engine()?;
+    if session_ids.is_empty() {
+        return Some((0, None));
+    }
+    let mut deleted = 0i64;
+    // 分块绑定（保守值 400，避开老 SQLite 的 999 参数上限）
+    for chunk in session_ids.chunks(400) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM messages WHERE session_id IN ({ph})");
+        match content.write_tx(|tx| {
+            let n = tx
+                .execute(&sql, params_from_iter(chunk.iter()))
+                .map_err(DbError::from)?;
+            Ok(n)
+        }) {
+            Ok(n) => deleted += n as i64,
+            Err(e) => return Some((deleted, Some(e.message))),
+        }
+    }
+    Some((deleted, None))
+}
+
+/// 结构化部分失败：把"主库删除成功、内容库清理失败"如实写进结果对象。
+///
+/// 只在失败时加字段（正常路径的输出形状与单文件形态逐字相同）。
+pub(crate) fn mark_content_partial(out: &mut Value, deleted: i64, error: Option<String>) {
+    if let Value::Object(ref mut map) = out {
+        map.insert("content_deleted".to_string(), json!(deleted));
+        if let Some(err) = error {
+            map.insert("partial".to_string(), Value::Bool(true));
+            map.insert("content_delete_error".to_string(), Value::String(err));
+        }
+    }
+}
+
 pub fn messages_create(engine: &Engine, p: &Value) -> DbResult<Value> {
     reject_null_semantic_columns(p)?;
     let f = message_fields(p)?;
+    /*
+     * 拆分形态：正文进内容库、计数进主库（两段事务，见 `sync_session_counter_in_main`）。
+     *
+     * 先校验会话存在（主库）——内容库没有跨文件外键，这一步替代 SQLite 的 FK 拒绝。
+     */
+    if engine.content_engine().is_some() {
+        require_session_in_main(engine, &f.session_id)?;
+        let target = engine.content_target();
+        let (n, is_new) = target.write_tx(|tx| {
+            let is_new = !message_exists(tx, &f.id)?;
+            let n = tx
+                .execute(
+                    MESSAGE_UPSERT,
+                    params![f.id, f.session_id, f.role, f.content, f.reasoning, f.timestamp, f.model, f.status, f.hidden],
+                )
+                .map_err(DbError::from)?;
+            Ok((n, is_new))
+        })?;
+        let synced = sync_session_counter_in_main(
+            engine,
+            &f.session_id,
+            if is_new { 1 } else { 0 },
+            Some(f.timestamp),
+            Some(ShadowMessage {
+                id: &f.id,
+                session_id: &f.session_id,
+                role: &f.role,
+                timestamp: f.timestamp,
+            }),
+        );
+        let mut out = json!({ "written": n, "id": f.id });
+        if !synced {
+            // 只增字段（正常路径不出现，形状与单文件形态逐字相同）
+            if let Value::Object(ref mut map) = out {
+                map.insert("counter_synced".to_string(), Value::Bool(false));
+            }
+        }
+        return Ok(out);
+    }
     engine.write_tx(|tx| {
         let is_new = !message_exists(tx, &f.id)?;
         let n = tx
@@ -1277,6 +1524,80 @@ pub fn messages_create_many(engine: &Engine, p: &Value) -> DbResult<Value> {
     // 同上：语义上不可为空的列不许被写成 NULL（`create_many` 与 `create` 共用 MESSAGE_UPSERT）
     for it in items {
         reject_null_semantic_columns(it)?;
+    }
+    /*
+     * 拆分形态：先校验这批消息涉及的会话都在主库存在（等价于单文件形态的外键），
+     * 再写内容库，最后在主库补会话计数（两段事务）。
+     */
+    if engine.content_engine().is_some() {
+        require_sessions_in_main(engine, parsed.iter().map(|f| f.session_id.as_str()))?;
+        let target = engine.content_target();
+        let (n, new_per_session, max_at_per_session) = target.write_tx(|tx| {
+            let mut exists_stmt = tx
+                .prepare_cached("SELECT COUNT(*) FROM messages WHERE id = ?1")
+                .map_err(DbError::from)?;
+            let mut stmt = tx.prepare_cached(MESSAGE_UPSERT).map_err(DbError::from)?;
+            let mut n = 0usize;
+            let mut new_per_session: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            let mut max_at_per_session: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            for f in &parsed {
+                let already: i64 = exists_stmt
+                    .query_row(params![f.id], |r| r.get(0))
+                    .map_err(DbError::from)?;
+                stmt.execute(params![
+                    f.id,
+                    f.session_id,
+                    f.role,
+                    f.content,
+                    f.reasoning,
+                    f.timestamp,
+                    f.model,
+                    f.status,
+                    f.hidden
+                ])
+                .map_err(DbError::from)?;
+                if already == 0 {
+                    *new_per_session.entry(f.session_id.clone()).or_insert(0) += 1;
+                }
+                let slot = max_at_per_session.entry(f.session_id.clone()).or_insert(f.timestamp);
+                if f.timestamp > *slot {
+                    *slot = f.timestamp;
+                }
+                n += 1;
+            }
+            Ok((n, new_per_session, max_at_per_session))
+        })?;
+        /*
+         * 一次主库事务里做完两件事（跨文件事务不存在，但主库内部必须原子）：
+         * ① 每条内容消息写一条影子行（入站外键：message_feedback / todo_lists）；
+         * ② 逐会话维护 message_count / last_message_at。
+         */
+        let mut all_synced = true;
+        if let Err(e) = engine.write_tx(|tx| {
+            for f in &parsed {
+                ensure_shadow_message_in(tx, &f.id, &f.session_id, &f.role, f.timestamp)?;
+            }
+            for (sid, at) in &max_at_per_session {
+                let delta = new_per_session.get(sid).copied().unwrap_or(0);
+                touch_session_on_message_write(tx, sid, delta, Some(*at))?;
+            }
+            Ok(())
+        }) {
+            all_synced = false;
+            eprintln!(
+                "[codem-db] 内容拆分：一批消息的计数/影子行维护失败（正文已写入，待维护对账）：{}",
+                e.message
+            );
+        }
+        let mut out = json!({ "written": n, "count": parsed.len() });
+        if !all_synced {
+            if let Value::Object(ref mut map) = out {
+                map.insert("counter_synced".to_string(), Value::Bool(false));
+            }
+        }
+        return Ok(out);
     }
     engine.write_tx(|tx| {
         let mut exists_stmt = tx
@@ -1400,7 +1721,7 @@ pub fn messages_update(engine: &Engine, p: &Value) -> DbResult<Value> {
         sets.join(", "),
         vals.len()
     );
-    engine.write_tx(|tx| {
+    engine.content_target().write_tx(|tx| {
         let n = tx
             .execute(&sql, params_from_iter(vals.iter()))
             .map_err(DbError::from)?;
@@ -1488,7 +1809,20 @@ pub fn messages_upsert_index(engine: &Engine, p: &Value) -> DbResult<Value> {
         }
     };
 
-    engine.write_tx(|tx| {
+    /*
+     * 拆分形态：正文行在内容库，会话计数在主库（`upsert_index` 是流式热路径，
+     * 同样是"正文先落、计数后补"两段事务，见 `sync_session_counter_in_main`）。
+     */
+    let split = engine.content_engine().is_some();
+    let split_session_id = f.session_id.clone();
+    let split_timestamp = f.timestamp;
+    // `f.role` 会被移进内容库写入的 `params!`/JSON；影子行要用同一份 role
+    let split_role = f.role.clone();
+    let split_id = f.id.clone();
+    if split {
+        require_session_in_main(engine, &split_session_id)?;
+    }
+    let mut out = engine.content_target().write_tx(|tx| {
         // 1) messages 主行：存在则更新（只更动给出的列），不存在则插入
         //    顺带把当前 hidden 取出来：没显式传 hidden 时要原样保留它。
         let (exists, current_hidden): (i64, i64) = tx
@@ -1607,12 +1941,14 @@ pub fn messages_upsert_index(engine: &Engine, p: &Value) -> DbResult<Value> {
          *    只按新增行处理时，222 个多次发送的会话里只有 6 个的时间列跟上了最后一条消息
          *    —— 剩下的全停在**第一次**发送，因为后续那些消息不走渲染侧那条写路径。
          */
-        touch_session_on_message_write(
-            tx,
-            &f.session_id,
-            if exists == 0 { 1 } else { 0 },
-            Some(f.timestamp),
-        )?;
+        if !split {
+            touch_session_on_message_write(
+                tx,
+                &f.session_id,
+                if exists == 0 { 1 } else { 0 },
+                Some(f.timestamp),
+            )?;
+        }
 
         /*
          * ## GAP-LIST `O-42`：把**权威计数**随结果回传（渲染侧读模型不再需要猜）
@@ -1630,15 +1966,19 @@ pub fn messages_upsert_index(engine: &Engine, p: &Value) -> DbResult<Value> {
          * 老的渲染侧（不认识这个字段）行为完全不变 —— 加字段不是改语义。
          * 它**不是**让渲染侧写这一列：这一列的唯一写入者仍然只有引擎自己。
          */
-        let session_message_count: i64 = tx
-            .query_row(
+        let session_message_count: i64 = if split {
+            // 拆分形态：会话行不在这个库里；提交后从主库补读（见闭包外的收尾）
+            0
+        } else {
+            tx.query_row(
                 "SELECT COALESCE(message_count, 0) FROM sessions WHERE id = ?1",
                 params![f.session_id],
                 |r| r.get(0),
             )
             .optional()
             .map_err(DbError::from)?
-            .unwrap_or(0);
+            .unwrap_or(0)
+        };
 
         Ok(json!({
             "written": written,
@@ -1647,7 +1987,64 @@ pub fn messages_upsert_index(engine: &Engine, p: &Value) -> DbResult<Value> {
             "tool_calls": tool_calls.as_ref().map(|c| c.len()).unwrap_or(0),
             "session_message_count": session_message_count,
         }))
-    })
+    })?;
+
+    /*
+     * 拆分形态的收尾：主库补会话计数 + 权威计数（`session_message_count`），
+     * 并把"计数维护失败"如实标在结果里（正文写入已经提交，不能把整条命令变成错误）。
+     */
+    if split {
+        let inserted = out
+            .get("inserted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        /*
+         * 一次主库事务：影子行（入站外键）+ 会话计数 + 权威计数读取。
+         * 影子行 `INSERT OR IGNORE`：迁移前的冻结正文不会被覆盖。
+         */
+        let main_result = engine.write_tx(|tx| {
+            ensure_shadow_message_in(
+                tx,
+                &split_id,
+                &split_session_id,
+                &split_role,
+                split_timestamp,
+            )?;
+            touch_session_on_message_write(
+                tx,
+                &split_session_id,
+                if inserted { 1 } else { 0 },
+                Some(split_timestamp),
+            )?;
+            let count: Option<i64> = tx
+                .query_row(
+                    "SELECT COALESCE(message_count, 0) FROM sessions WHERE id = ?1",
+                    params![split_session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(DbError::from)?;
+            Ok(count.unwrap_or(0))
+        });
+        match main_result {
+            Ok(count) => {
+                if let Value::Object(ref mut map) = out {
+                    map.insert("session_message_count".to_string(), json!(count));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[codem-db] 内容拆分：消息 {split_id} 的计数/影子行维护失败（正文已写入，待维护对账）：{}",
+                    e.message
+                );
+                if let Value::Object(ref mut map) = out {
+                    map.insert("counter_synced".to_string(), Value::Bool(false));
+                    map.insert("shadow_synced".to_string(), Value::Bool(false));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 struct ToolCallRow {
@@ -1689,7 +2086,7 @@ pub fn tool_calls_replace(engine: &Engine, p: &Value) -> DbResult<Value> {
             },
         });
     }
-    engine.write_tx(|tx| {
+    engine.content_target().write_tx(|tx| {
         // 目标消息必须存在：否则会写出"孤儿工具调用"（外键会拦，但错误信息不直观）
         let exists: i64 = tx
             .query_row(
@@ -1722,7 +2119,7 @@ pub fn tool_calls_replace(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 读某条消息的 tool_calls（索引读；按 id 稳定排序）
 pub fn tool_calls_list(engine: &Engine, p: &Value) -> DbResult<Value> {
     let message_id = req_text(p, "message_id")?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, tool, args, result, status, metadata FROM tool_calls \
@@ -1783,7 +2180,7 @@ pub fn messages_update_many(engine: &Engine, p: &Value) -> DbResult<Value> {
         prepared.push((id, sql));
         all_vals.push(vals);
     }
-    engine.write_tx(|tx| {
+    engine.content_target().write_tx(|tx| {
         let mut n = 0usize;
         for (i, (id, sql)) in prepared.iter().enumerate() {
             let hit = tx
@@ -1803,7 +2200,7 @@ pub fn messages_update_many(engine: &Engine, p: &Value) -> DbResult<Value> {
 
 pub fn messages_get(engine: &Engine, p: &Value) -> DbResult<Value> {
     let id = req_text(p, "id")?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let mut stmt = conn
             .prepare_cached(&format!("{MESSAGE_SELECT} WHERE id = ?1"))
             .map_err(DbError::from)?;
@@ -1825,7 +2222,7 @@ pub fn messages_list(engine: &Engine, p: &Value) -> DbResult<Value> {
         .get("include_hidden")
         .and_then(|x| x.as_bool())
         .ok_or_else(|| DbError::missing("include_hidden（布尔，显式声明是否需要 hidden 消息）"))?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let hidden_clause = if include_hidden { "" } else { " AND hidden = 0" };
         let sql = format!(
             "{MESSAGE_SELECT} WHERE session_id = ?1{hidden_clause} \
@@ -1884,7 +2281,17 @@ pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     let trim = p.get("trim").and_then(|x| x.as_bool()).unwrap_or(false);
     let soft = soft || trim;
     let confirmed = p.get("confirm_bulk").and_then(|x| x.as_bool()).unwrap_or(false);
-    engine.write_tx(|tx| {
+    /*
+     * 拆分形态：正文在内容库、会话计数在主库。
+     *
+     * 计数必须在**删除提交之后**才减（`per_session` 是删之前采集的），而且失败
+     * 不能让"已经删掉的正文"看起来像没删 —— 所以这里把计数维护的结果放进结果字段
+     * （`counter_synced`，只在失败时出现），而不是把整条命令变成错误。
+     */
+    let split = engine.content_engine().is_some();
+    let mut split_per_session: Option<std::collections::HashMap<String, i64>> = None;
+    let target = engine.content_target();
+    let mut out = target.write_tx(|tx| {
         // 会话计数是否被 `MAX(0, …)` 夹断过（见 `touch_session_on_message_write` 的说明）
         let mut count_clamped = false;
         /*
@@ -1989,11 +2396,16 @@ pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
                 impact,
                 confirmed,
             )?;
-            // 会话计数按会话逐个减（`per_session` 是在删除**之前**采集的）。
-            // `message_at` 传 `None`：删除不让"最后消息时间"回退（见该函数的说明）。
-            for (sid, delta) in &per_session {
-                if touch_session_on_message_write(tx, sid, -*delta, None)? {
-                    count_clamped = true;
+            if split {
+                // 拆分形态：不在内容库事务里碰主库（跨库事务不存在），提交后补
+                split_per_session = Some(per_session);
+            } else {
+                // 会话计数按会话逐个减（`per_session` 是在删除**之前**采集的）。
+                // `message_at` 传 `None`：删除不让"最后消息时间"回退（见该函数的说明）。
+                for (sid, delta) in &per_session {
+                    if touch_session_on_message_write(tx, sid, -*delta, None)? {
+                        count_clamped = true;
+                    }
                 }
             }
         }
@@ -2014,12 +2426,48 @@ pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
              */
             "count_clamped": count_clamped,
         }))
-    })
+    })?;
+
+    /*
+     * 拆分形态的第二段：在主库按会话减计数（正文删除已提交）。
+     *
+     * `count_clamped` 是"计数已经漂移过"的唯一在线信号，必须如实回填；
+     * 计数维护失败时补一个 `counter_synced: false`（正常路径不出现该字段）。
+     */
+    if let Some(per_session) = split_per_session {
+        let mut clamped = false;
+        /*
+         * 一次主库事务里：删**影子行**（同时按主库外键级联清掉 message_feedback /
+         * todo_lists / 主库 tool_calls —— 与单文件形态的删除语义一致），再按会话减计数。
+         * 只删内容库已经删成功的那些 id（`parsed` 就是本次请求的 id 集合）。
+         */
+        let main_result = engine.write_tx(|tx| {
+            delete_shadow_messages_in(tx, &parsed)?;
+            for (sid, delta) in &per_session {
+                if touch_session_on_message_write(tx, sid, -*delta, None)? {
+                    clamped = true;
+                }
+            }
+            Ok(())
+        });
+        if let Value::Object(ref mut map) = out {
+            map.insert("count_clamped".to_string(), Value::Bool(clamped));
+            if let Err(e) = main_result {
+                eprintln!(
+                    "[codem-db] 内容拆分：删除消息后的主库影子行/计数维护失败（正文已删除，待维护对账）：{}",
+                    e.message
+                );
+                map.insert("counter_synced".to_string(), Value::Bool(false));
+                map.insert("shadow_synced".to_string(), Value::Bool(false));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn messages_count(engine: &Engine, p: &Value) -> DbResult<Value> {
     let session_id = req_text(p, "session_id")?;
-    engine.with_conn(|conn| {
+    engine.content_target().with_conn(|conn| {
         let total: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
@@ -2152,6 +2600,176 @@ pub fn messages_rebuild_index(engine: &Engine, p: &Value) -> DbResult<Value> {
             last_ts,
             messages: msgs,
         });
+    }
+
+    /*
+     * ===== 拆分形态（内容库写正文、主库写会话行）=====
+     *
+     * 与单文件分支的语义逐条对齐，但把"一个事务"拆成三段，每段只持一把锁：
+     * ① 内容库快照（已有 hidden/trimmed —— 重建只改内容，不改变隐藏状态）；
+     * ② 内容库写消息 + tool_calls（同时算最终计数）；
+     * ③ 主库写 sessions（标题/项目/时间/最终计数）。
+     *
+     * 顺序刻意是"先内容、后主库"：内容库失败时主库一行都没动（不会留下
+     * "有会话行、没有消息"的幽灵会话）；反过来则会留下幽灵。
+     */
+    if let Some(content) = engine.content_engine() {
+        // ① 快照（内容库）
+        let hidden_trim_keep: std::collections::HashMap<String, (i64, i64)> =
+            content.with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id, COALESCE(hidden, 0), COALESCE(trimmed, 0) FROM messages")
+                    .map_err(DbError::from)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(DbError::from)?;
+                let mut m = std::collections::HashMap::new();
+                for r in rows {
+                    let (id, h, t) = r.map_err(DbError::from)?;
+                    m.insert(id, (h, t));
+                }
+                Ok(m)
+            })?;
+
+        // ② 内容库写：消息 upsert + tool_calls 整体替换 + 最终计数
+        let (msgs_written, tools_written, final_counts, index_total) = content.write_tx(|tx| {
+            let mut msg_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO messages \
+                       (id, session_id, role, content, reasoning, timestamp, model, status, hidden, trimmed) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                     ON CONFLICT(id) DO UPDATE SET content = excluded.content, reasoning = excluded.reasoning, \
+                       model = excluded.model, status = excluded.status, timestamp = excluded.timestamp, \
+                       hidden = CASE WHEN ?11 THEN hidden ELSE excluded.hidden END, \
+                       trimmed = CASE WHEN ?11 THEN trimmed \
+                                      WHEN excluded.hidden = 0 THEN 0 ELSE trimmed END",
+                )
+                .map_err(DbError::from)?;
+            let mut del_tc = tx
+                .prepare_cached("DELETE FROM tool_calls WHERE message_id = ?1")
+                .map_err(DbError::from)?;
+            let mut ins_tc = tx
+                .prepare_cached(
+                    "INSERT INTO tool_calls (id, message_id, tool, args, result, status, metadata) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(DbError::from)?;
+            let mut meta_stmt = tx
+                .prepare_cached(
+                    "UPDATE messages SET parent_message_id = COALESCE(?2, parent_message_id), \
+                       metadata = COALESCE(?3, metadata) WHERE id = ?1",
+                )
+                .map_err(DbError::from)?;
+            let mut msgs_written = 0i64;
+            let mut tools_written = 0i64;
+            for s in &parsed {
+                for (f, calls) in &s.messages {
+                    let keep = hidden_trim_keep.get(&f.id).copied();
+                    msg_stmt
+                        .execute(params![
+                            f.id,
+                            f.session_id,
+                            f.role,
+                            f.content,
+                            f.reasoning,
+                            f.timestamp,
+                            f.model,
+                            f.status,
+                            f.hidden,
+                            keep.map(|(_, t)| t).unwrap_or(0),
+                            keep.is_some()
+                        ])
+                        .map_err(DbError::from)?;
+                    msgs_written += 1;
+                    meta_stmt
+                        .execute(params![f.id, f.parent_message_id, f.metadata])
+                        .map_err(DbError::from)?;
+                    if let Some(list) = calls {
+                        del_tc.execute(params![f.id]).map_err(DbError::from)?;
+                        for tc in list {
+                            ins_tc
+                                .execute(params![
+                                    tc.id,
+                                    f.id,
+                                    tc.tool,
+                                    tc.args,
+                                    tc.result,
+                                    tc.status,
+                                    tc.metadata
+                                ])
+                                .map_err(DbError::from)?;
+                            tools_written += 1;
+                        }
+                    }
+                }
+            }
+            let final_counts = {
+                let mut stmt = tx
+                    .prepare("SELECT session_id, COUNT(*) FROM messages GROUP BY session_id")
+                    .map_err(DbError::from)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(DbError::from)?;
+                let mut m = std::collections::HashMap::new();
+                for r in rows {
+                    let (sid, n) = r.map_err(DbError::from)?;
+                    m.insert(sid, n);
+                }
+                m
+            };
+            let index_total: i64 = tx
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                .map_err(DbError::from)?;
+            Ok((msgs_written, tools_written, final_counts, index_total))
+        })?;
+
+        // ③ 主库写：sessions 行（最终计数来自内容库真值）+ 每条消息的**影子行**
+        engine.write_tx(|tx| {
+            let mut sess_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO sessions (id, project_id, title, created_at, last_message_at, message_count, pinned) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
+                     ON CONFLICT(id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at), \
+                       message_count = excluded.message_count",
+                )
+                .map_err(DbError::from)?;
+            for s in &parsed {
+                sess_stmt
+                    .execute(params![
+                        s.id,
+                        s.project_id,
+                        s.title,
+                        s.first_ts,
+                        s.last_ts,
+                        final_counts.get(&s.id).copied().unwrap_or(0)
+                    ])
+                    .map_err(DbError::from)?;
+            }
+            /*
+             * 影子 message 行：重建出来的消息同样要能在主库被 `message_feedback` /
+             * `todo_lists` 引用（见 `ensure_shadow_message_in` 的说明）。
+             * 必须在 sessions 行之后插入（主库外键 session_id -> sessions）。
+             */
+            for s in &parsed {
+                for (f, _) in &s.messages {
+                    ensure_shadow_message_in(tx, &f.id, &f.session_id, &f.role, f.timestamp)?;
+                }
+            }
+            Ok(())
+        })?;
+
+        return Ok(json!({
+            "sessions": parsed.len(),
+            "messages": msgs_written,
+            "index_message_count": index_total,
+            "tool_calls": tools_written,
+        }));
     }
 
     engine.write_tx(|tx| {
@@ -2502,7 +3120,7 @@ pub fn projects_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
 pub fn sessions_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     let id = req_text(p, "id")?;
     let confirmed = p.get("confirm_bulk").and_then(|x| x.as_bool()).unwrap_or(false);
-    engine.write_tx(|tx| {
+    let mut out = engine.write_tx(|tx| {
         /*
          * 级联规模闸门（第 32 轮事故）。
          *
@@ -2527,7 +3145,20 @@ pub fn sessions_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
         })?;
         crate::crud::guard_cascade_scope(&format!("删除会话 {id}"), impact, confirmed)?;
         Ok(json!({ "written": n, "affected_rows": impact }))
-    })
+    })?;
+
+    /*
+     * 拆分形态：主库删除成功之后，删内容库里这个会话的消息行。
+     *
+     * 顺序不能反：主库删除是**权威**（会话行没了，内容行再多也读不到）；
+     * 反过来先删内容再删主库，主库删除失败时会留下"会话还在、消息没了"的半截状态。
+     * 内容库清理失败 ⇒ 结构化部分失败（`partial: true`），见
+     * `delete_content_for_sessions` 的说明。
+     */
+    if let Some((deleted, err)) = delete_content_for_sessions(engine, &[id.clone()]) {
+        mark_content_partial(&mut out, deleted, err);
+    }
+    Ok(out)
 }
 
 pub fn projects_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
@@ -2539,7 +3170,29 @@ pub fn projects_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
         ));
     }
     let confirmed = p.get("confirm_bulk").and_then(|x| x.as_bool()).unwrap_or(false);
-    engine.write_tx(|tx| {
+    /*
+     * 拆分形态：删项目会在主库级联删掉它的全部会话，内容库里的消息行**不会**跟着消失
+     * （跨文件外键不存在）。所以删除前先把会话 id 采集下来，删除成功后按 id 清理内容库。
+     * 采集在主库锁内、内容库删除在主库锁释放后（锁纪律：任何时刻只持一把锁）。
+     */
+    let split_session_ids: Vec<String> = if engine.content_engine().is_some() {
+        engine.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE project_id = ?1")
+                .map_err(DbError::from)?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))
+                .map_err(DbError::from)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(DbError::from)?);
+            }
+            Ok(out)
+        })?
+    } else {
+        Vec::new()
+    };
+    let mut out = engine.write_tx(|tx| {
         /*
          * 删项目会级联删掉它的**全部会话 → 全部消息/工具调用/事件**，
          * 而 `written` 只显示 1。这是本系统里单条命令能造成的最大规模删除。
@@ -2561,7 +3214,11 @@ pub fn projects_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
             confirmed,
         )?;
         Ok(json!({ "written": n, "affected_rows": impact }))
-    })
+    })?;
+    if let Some((deleted, err)) = delete_content_for_sessions(engine, &split_session_ids) {
+        mark_content_partial(&mut out, deleted, err);
+    }
+    Ok(out)
 }
 
 pub fn projects_list(engine: &Engine, p: &Value) -> DbResult<Value> {    let limit = limit_of(p)?;
@@ -2692,11 +3349,41 @@ pub fn context_epochs_list(engine: &Engine, p: &Value) -> DbResult<Value> {
 }
 
 /// 一次性统计（迁移对账 / 诊断）
+///
+/// **拆分形态必须跨库读**：`messages` / `tool_calls` / `attachments` 在内容库，
+/// 其余在主库。只读主库会让诊断报出"0 条消息"（而用户看到的会话里有内容）——
+/// 那正是"两个真值"里最容易被当成数据丢失的一种。
 pub fn counts(engine: &Engine, tables: &[String]) -> DbResult<Value> {
-    let rows = engine.table_counts(tables)?;
+    let content_counts: Option<Vec<(String, i64)>> = match engine.content_engine() {
+        Some(content) => Some(content.table_counts()?),
+        None => None,
+    };
+    let mut main_tables: Vec<String> = Vec::new();
+    for t in tables {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(DbError::other(format!("非法表名：{t}")));
+        }
+        if content_counts.is_some() && is_content_table(t) {
+            continue;
+        }
+        main_tables.push(t.clone());
+    }
+    let main_counts = engine.table_counts(&main_tables)?;
     let mut map = serde_json::Map::new();
-    for (t, n) in rows {
-        map.insert(t, json!(n));
+    // 按调用方给的顺序输出（与单文件形态的键序一致；JSON 对象本身无序，但便于 diff）
+    for t in tables {
+        let n = if let Some(cc) = &content_counts {
+            if is_content_table(t) {
+                cc.iter().find(|(name, _)| name == t).map(|(_, n)| *n)
+            } else {
+                main_counts.iter().find(|(name, _)| name == t).map(|(_, n)| *n)
+            }
+        } else {
+            main_counts.iter().find(|(name, _)| name == t).map(|(_, n)| *n)
+        };
+        if let Some(n) = n {
+            map.insert(t.clone(), json!(n));
+        }
     }
     Ok(Value::Object(map))
 }

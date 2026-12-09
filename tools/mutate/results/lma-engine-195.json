@@ -1,8 +1,8 @@
 {
   "wave": "lma-engine-195",
   "description": "O-57：会话活动时间 `sessions.last_message_at` 由引擎维护（消息写入 / 日志回放 / 打开时回填三条路径），语义是 `MAX(messages.timestamp)` 且只增不减。运行面是 cargo，目标是 `codem-db` 的 `tests/engine_tests.rs`（引擎判据住在那条 crate 里，不是 src-tauri 的 lib 单测）。",
-  "runAt": "2026-10-10T01:58:44.928Z",
-  "specFingerprint": "408441c4e6e019bcac4e8e512e2ec6533943bbd0",
+  "runAt": "2026-12-09T10:03:25.395Z",
+  "specFingerprint": "49c9fd211dc2e3bebd085c87703d9a261c550d92",
   "files": [
     "src-tauri/codem-db/src/repo.rs",
     "src-tauri/codem-db/src/schema.rs"
@@ -22,8 +22,8 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "        touch_session_on_message_write(\n            tx,\n            &f.session_id,\n            if exists == 0 { 1 } else { 0 },\n            Some(f.timestamp),\n        )?;",
-          "to": "        touch_session_on_message_write(\n            tx,\n            &f.session_id,\n            if exists == 0 { 1 } else { 0 },\n            None,\n        )?;"
+          "from": "        if !split {\n            touch_session_on_message_write(\n                tx,\n                &f.session_id,\n                if exists == 0 { 1 } else { 0 },\n                Some(f.timestamp),\n            )?;\n        }",
+          "to": "        if !split {\n            touch_session_on_message_write(\n                tx,\n                &f.session_id,\n                if exists == 0 { 1 } else { 0 },\n                None,\n            )?;\n        }"
         }
       ],
       "tests": [
@@ -34,7 +34,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1738
+      "ms": 2658
     },
     {
       "id": "MUT-2 `messages.create` 不再维护活动时间",
@@ -54,7 +54,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1710
+      "ms": 2656
     },
     {
       "id": "MUT-3 批量写入取「最后一行」的时间而不是最大值",
@@ -74,7 +74,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1821
+      "ms": 2831
     },
     {
       "id": "MUT-4 时间列从 `MAX` 改成「照写」（可回退）",
@@ -95,7 +95,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2054
+      "ms": 3216
     },
     {
       "id": "MUT-5 删除路径改成「按剩下的消息重算」（会把时间往回拉）",
@@ -103,8 +103,8 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "                if touch_session_on_message_write(tx, sid, -*delta, None)? {",
-          "to": "                tx.execute(\n                    \"UPDATE sessions SET last_message_at = COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), 0) WHERE id = ?1\",\n                    params![sid],\n                )\n                .map_err(DbError::from)?;\n                if touch_session_on_message_write(tx, sid, -*delta, None)? {"
+          "from": "                for (sid, delta) in &per_session {\n                    if touch_session_on_message_write(tx, sid, -*delta, None)? {\n                        count_clamped = true;\n                    }\n                }",
+          "to": "                for (sid, delta) in &per_session {\n                    tx.execute(\n                        \"UPDATE sessions SET last_message_at = COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), 0) WHERE id = ?1\",\n                        params![sid],\n                    )\n                    .map_err(DbError::from)?;\n                    if touch_session_on_message_write(tx, sid, -*delta, None)? {\n                        count_clamped = true;\n                    }\n                }"
         }
       ],
       "tests": [
@@ -115,7 +115,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1778
+      "ms": 2986
     },
     {
       "id": "MUT-6 回填不再「只改陈旧的」（无条件覆盖）",
@@ -135,7 +135,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1799
+      "ms": 2907
     },
     {
       "id": "MUT-7 打开库时不做回填",
@@ -155,7 +155,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1586
+      "ms": 2509
     },
     {
       "id": "MUT-8 日志回放又变回无条件覆盖",
@@ -163,8 +163,8 @@
       "patches": [
         {
           "file": "src-tauri/codem-db/src/repo.rs",
-          "from": "                 ON CONFLICT(id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at), \\",
-          "to": "                 ON CONFLICT(id) DO UPDATE SET last_message_at = excluded.last_message_at, \\"
+          "from": "                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \\\n                 ON CONFLICT(id) DO UPDATE SET last_message_at = MAX(last_message_at, excluded.last_message_at), \\\n                   message_count = excluded.message_count\",",
+          "to": "                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \\\n                 ON CONFLICT(id) DO UPDATE SET last_message_at = excluded.last_message_at, \\\n                   message_count = excluded.message_count\","
         }
       ],
       "tests": [
@@ -175,7 +175,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 1759
+      "ms": 2717
     },
     {
       "id": "MUT-9 日志回放取「最后一个元素」的时间",
@@ -195,7 +195,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2647
+      "ms": 4459
     },
     {
       "id": "MUT-10 反向对照：只改一行说明注释",
@@ -216,7 +216,7 @@
       "observedRed": false,
       "ok": true,
       "exitCode": 0,
-      "ms": 3100
+      "ms": 4734
     }
   ]
 }

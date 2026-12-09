@@ -8,7 +8,7 @@
  * - 回填分批直到 done，失败必须如实报错而不是“没有历史”。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { repairSearchStoreOnce } from "../core/storage/bootstrap";
+import { repairSearchStoreOnce, ensureContentMigratedOnce } from "../core/storage/bootstrap";
 import { setStoragePort } from "../core/storage/port";
 
 function installPort(handler: (cmd: string, params?: Record<string, unknown>) => Promise<unknown>) {
@@ -20,6 +20,31 @@ function installPort(handler: (cmd: string, params?: Record<string, unknown>) =>
 afterEach(() => setStoragePort(null));
 
 describe("搜索侧车回填", () => {
+  it("CM-1: 内容拆分开启但未迁移时必须调用 content.migrate", async () => {
+    let migrated = false;
+    const command = installPort(async (cmd) => {
+      if (cmd === "content.health") return { mode: "content", migrated_at: null };
+      if (cmd === "content.migrate") {
+        migrated = true;
+        return { migrated: true, counts: { messages: 2 } };
+      }
+      return {};
+    });
+    const result = await ensureContentMigratedOnce();
+    expect(result.kind).toBe("migrated");
+    expect(migrated).toBe(true);
+    expect(command.mock.calls.some(([c]) => c === "content.migrate")).toBe(true);
+  });
+
+  it("CM-2: 单文件形态不调用 content.migrate", async () => {
+    const command = installPort(async (cmd) => {
+      if (cmd === "content.health") return { mode: "main" };
+      return {};
+    });
+    const result = await ensureContentMigratedOnce();
+    expect(result.kind).toBe("skipped");
+    expect(command.mock.calls.some(([c]) => c === "content.migrate")).toBe(false);
+  });
   it("SB-1: 单文件形态直接跳过，不调 search.backfill", async () => {
     const command = installPort(async (cmd) => {
       if (cmd === "search.health") return { mode: "main" };
