@@ -64,8 +64,8 @@ function installFsStub(): void {
 }
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
-import { createMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
-import { appendSessionMessage, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration } from "../core/storage/session-jsonl";
+import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
+import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import type { FakeStoragePort } from "./fake-storage-port";
@@ -148,6 +148,46 @@ describe("追加日志（JSONL）", () => {
     expect(verification.ok, JSON.stringify(verification.mismatches)).toBe(true);
     expect(verification.compared).toBe(2);
     expect(verification.skippedLines).toBe(0);
+  });
+
+  it("SLOG-2c: 旧版可忽略的 delta 行能被新读路径折叠", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await appendSessionDelta(SESSION, "m1", "reasoning", "R");
+    await flushSessionLogWrites(SESSION);
+
+    const { messages } = await readSessionMessages(SESSION);
+    expect(messages.find((m) => m.id === "m1")?.content).toBe("AB");
+    expect(messages.find((m) => m.id === "m1")?.reasoning).toBe("R");
+
+    const raw = files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+    expect(raw[1]).toMatchObject({ v: 1, kind: "delta", messageId: "m1", field: "content", text: "B" });
+    expect(raw[1].id, "旧版本按坏行跳过，而不是被版本门禁整份拒绝").toBeUndefined();
+  });
+
+  it("SLOG-2d: updateMessage 的流式正文只追加 delta，定稿才写全量快照", async () => {
+    createMessage({
+      id: "m3",
+      role: "assistant",
+      content: "",
+      timestamp: 3000,
+      status: "streaming",
+    } as Message, SESSION);
+    updateMessage("m3", { content: "你" });
+    updateMessage("m3", { content: "你好" });
+    await flushSessionLogWrites(SESSION);
+
+    const { messages } = await readSessionMessages(SESSION);
+    expect(messages.find((m) => m.id === "m3")?.content).toBe("你好");
+    const raw = files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+    expect(raw.filter((r) => r.kind === "delta")).toHaveLength(2);
+    expect(raw.filter((r) => r.kind === "delta" && r.id !== undefined), "delta 不能冒充完整消息").toHaveLength(0);
+
+    updateMessage("m3", { status: "done", content: "你好" });
+    await flushSessionLogWrites(SESSION);
+    const after = await readSessionMessages(SESSION);
+    expect(after.messages.find((m) => m.id === "m3")?.status).toBe("done");
+    expect(files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.includes('"status":"done"'))).toHaveLength(1);
   });
 
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {

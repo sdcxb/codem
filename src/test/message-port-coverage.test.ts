@@ -42,6 +42,7 @@ vi.mock("../core/storage/session-jsonl", () => ({
   appendSessionMessage: async (sessionId: string, message: { id: string; content: string }) => {
     logAppends.push({ sessionId, id: message.id, content: message.content });
   },
+  appendSessionDelta: async () => {},
   appendMessageTombstone: async (sessionId: string, id: string) => {
     tombstones.push({ sessionId, id });
   },

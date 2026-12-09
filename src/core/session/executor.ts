@@ -681,6 +681,8 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
             const messageId = ensureAssistantMessage();
             persistToolCallStart(messageId, tc);
             flushStreamingMessageUpdate(messageId);
+            // 工具边界写一张完整快照：delta 只表达正文增量，工具调用/结果必须靠快照进权威日志。
+            MessageStorage.updateMessage(messageId, {});
           }
           break;
         }
@@ -710,6 +712,7 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
             });
             // 工具结果已经进索引缓存；这时再 flush 才能让权威 JSONL 也带上结果。
             flushStreamingMessageUpdate(currentAssistantMsgId);
+            MessageStorage.updateMessage(currentAssistantMsgId, {});
           }
           break;
         }
@@ -724,6 +727,7 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
             /* 与 tool_start / tool_complete 同一份落库实现（空 id 的 LLM 级失败不落，见该文件头） */
             persistToolCallError(ensureAssistantMessage(), tc, err);
             flushStreamingMessageUpdate(currentAssistantMsgId);
+            MessageStorage.updateMessage(currentAssistantMsgId, {});
           }
           break;
         }

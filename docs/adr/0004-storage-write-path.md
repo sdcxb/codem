@@ -1,7 +1,7 @@
 # ADR-0004: 流式写入热路径与 Log-first 读模型
 
 **Date**: 2026-12-09
-**Status**: Accepted — Phase 1 implemented; Phase 2/3 gated
+**Status**: Accepted — Phase 1 + v1-compatible delta bridge implemented; full v2 migration staged
 **Decision Maker**: Engineering Team
 **Supersedes**: ADR-0001 的 Phase 2/3（消息从事件投影重建并删除 CRUD 表）
 
@@ -119,6 +119,23 @@ index / FTS / event = best-effort / async
 - `src/test/streaming-write-hot-path.test.ts` — 防止 executor 回退到逐 delta 直写
 - `src/test/message-port-coverage.test.ts::PC-4b` — 流式 0 次 FTS、定稿 1 次
 - `src/test/delegated-turn-persistence.test.ts::EXEC-1b` — 工具结果在边界进入 JSONL
+
+## Phase 2 bridge（2026-12-09，已进生产写路径）
+
+生产不再每个流式 flush 都追加完整快照，而是追加 **v1 兼容的 delta 行**：
+
+```json
+{"v":1,"kind":"delta","seq":123,"sessionId":"...","messageId":"...","field":"content","text":"增量"}
+```
+
+- 旧版本读取器看不到 `id`，会按坏行跳过；create/final 的 v1 全量快照仍在，所以旧版本仍能读出最终消息。
+- 新读取器识别 `kind:"delta"`，按文件顺序把 content/reasoning 增量折回快照。
+- 工具开始/完成/错误边界显式写全量快照，工具结果继续在 JSONL 里。
+- 定稿 `status:"done"` 仍写全量快照；这是回滚锚点。
+- 含 delta 的日志**暂时跳过压缩**（按 id 留最后一行会删掉增量）；折叠式压缩留到迁移阶段。
+- 非前缀编辑/回写仍写全量快照，delta 只表达追加。
+
+这使线上实际写入从“每 300ms 一条越来越长的完整快照”变成“每 300ms 一条短增量”，同时保留旧版本读取最终消息的能力。
 
 ## Phase 2 staging（2026-12-09）
 

@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -3195,7 +3195,46 @@ export function updateMessage(id: string, update: Partial<Message>): void {
     const base = updateMessageBaseline(sessionId, id);
     if (base) {
       snapshot = { ...base, ...update, id, timestamp: base.timestamp ?? Date.now() } as Message;
-      void appendSessionMessage(sessionId, snapshot);
+      /**
+       * 流式正文只追加 delta，不再每个 flush 追加完整快照。
+       *
+       * 条件必须同时成立：
+       * - 基准/新状态仍是 streaming（定稿必须写快照，旧版本才读得到完整消息）
+       * - 本次没有改 status
+       * - 新正文是旧正文的**前缀扩展**（退格/重写/编辑都退回全量快照）
+       *
+       * 定稿快照仍由 status:"done" 那次 updateMessage 写入；这是旧版本回滚的锚点。
+       */
+      const streamingPatch = base.status === "streaming" && update.status === undefined;
+      const contentDelta =
+        streamingPatch &&
+        update.content !== undefined &&
+        typeof base.content === "string" &&
+        typeof snapshot.content === "string" &&
+        snapshot.content.startsWith(base.content)
+          ? snapshot.content.slice(base.content.length)
+          : null;
+      const reasoningDelta =
+        streamingPatch &&
+        update.reasoning !== undefined &&
+        typeof (base.reasoning ?? "") === "string" &&
+        typeof (snapshot.reasoning ?? "") === "string" &&
+        (snapshot.reasoning ?? "").startsWith(base.reasoning ?? "")
+          ? (snapshot.reasoning ?? "").slice((base.reasoning ?? "").length)
+          : null;
+      const contentNeedsSnapshot = update.content !== undefined && contentDelta === null;
+      const reasoningNeedsSnapshot = update.reasoning !== undefined && reasoningDelta === null;
+
+      if (contentNeedsSnapshot || reasoningNeedsSnapshot) {
+        // 非前缀扩展（编辑/回写）必须留全量快照，delta 无法表达“替换”。
+        void appendSessionMessage(sessionId, snapshot);
+      } else if (contentDelta || reasoningDelta) {
+        if (contentDelta) void appendSessionDelta(sessionId, id, "content", contentDelta);
+        if (reasoningDelta) void appendSessionDelta(sessionId, id, "reasoning", reasoningDelta);
+      } else if (update.content === undefined && update.reasoning === undefined) {
+        // status/error 等非流式字段：保留完整快照。
+        void appendSessionMessage(sessionId, snapshot);
+      }
       noteLogMirrorWrite(sessionId, { ...(snapshot as unknown as Record<string, unknown>), sessionId, v: 1 });
     } else {
       void appendUpdatedMessageToLog(id);

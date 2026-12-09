@@ -179,6 +179,39 @@ export interface JsonlMessageRecord {
 }
 
 /**
+ * v1 兼容的增量记录。
+ *
+ * `v` 故意保持 1：旧版本读取器看到没有 `id` 的行会按坏行跳过，
+ * 仍能用 create/final 的 v1 全量快照恢复完整消息；新版本读到 `kind:"delta"`
+ * 则把正文增量折叠回快照。这样 v2 写入可以先上线而不让旧版本整份日志读失败。
+ *
+ * `seq` 用于折叠排序/未来 projector cursor；同一会话单调。
+ */
+export interface SessionLogDeltaRecord {
+  v: number;
+  kind: "delta";
+  seq: number;
+  sessionId: string;
+  messageId: string;
+  field: "content" | "reasoning";
+  text: string;
+}
+
+export function isSessionLogDeltaRecord(value: unknown): value is SessionLogDeltaRecord {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.kind === "delta" &&
+    typeof rec.sessionId === "string" &&
+    typeof rec.messageId === "string" &&
+    (rec.field === "content" || rec.field === "reasoning") &&
+    typeof rec.text === "string" &&
+    typeof rec.seq === "number" &&
+    Number.isFinite(rec.seq)
+  );
+}
+
+/**
  * `hidden` / `trimmed` 的**唯一判定入口**（第 184 波存储审计 S2）。
  *
  * ## 为什么必须收成一份
@@ -491,6 +524,47 @@ export function appendSessionMessage(sessionId: string, message: Message): Promi
 }
 
 /**
+ * 追加一条 v1 兼容 delta（正文/推理增量）。
+ *
+ * 老版本读不到 delta 行（按坏行跳过），但 create/final 的 v1 全量快照仍在，
+ * 旧版本仍能读出最终消息；新版本按 `kind:"delta"` 折叠。
+ */
+let deltaSeq = Date.now() * 1000;
+
+export function appendSessionDelta(
+  sessionId: string,
+  messageId: string,
+  field: SessionLogDeltaRecord["field"],
+  text: string,
+): Promise<void> {
+  const task = (async () => {
+    try {
+      const mine = pendingAppendsBySession.get(sessionId);
+      if (mine && mine.size > 0) await Promise.allSettled([...mine]);
+      const path = await sessionLogPath(sessionId);
+      const record: SessionLogDeltaRecord = {
+        v: LINE_VERSION,
+        kind: "delta",
+        seq: ++deltaSeq,
+        sessionId,
+        messageId,
+        field,
+        text,
+      };
+      await appendFile(path, JSON.stringify(record) + "\n");
+    } catch (e) {
+      reportPersistFailure(
+        "sessionLog.appendDelta",
+        e,
+        `会话 ${sessionId} 的消息 ${messageId} 的 ${field} 增量未写入权威日志（索引仍是最新）`,
+      );
+    }
+  })();
+  trackPendingAppend(sessionId, task);
+  return task;
+}
+
+/**
  * 逐行消费一份会话日志 —— **分窗读取**，整份文件永远不一次性进 JS 堆。
  *
  * ## 为什么必须这样读（第 68 轮的真机取证）
@@ -662,6 +736,10 @@ function isFileMissingError(e: unknown): boolean {
 
 interface SessionLogScanResult {
   records: JsonlMessageRecord[];
+  entries: Array<
+    | { kind: "snapshot"; record: JsonlMessageRecord }
+    | { kind: "delta"; record: SessionLogDeltaRecord }
+  >;
   skippedLines: number;
   tornTailLines: number;
   salvagedLines: number;
@@ -674,6 +752,7 @@ interface SessionLogScanResult {
 async function scanSessionLogRecords(sessionId: string): Promise<SessionLogScanResult> {
   const result: SessionLogScanResult = {
     records: [],
+    entries: [],
     skippedLines: 0,
     tornTailLines: 0,
     salvagedLines: 0,
@@ -690,12 +769,18 @@ async function scanSessionLogRecords(sessionId: string): Promise<SessionLogScanR
         parsed = null;
       }
       if (parsed === null || typeof (parsed as JsonlMessageRecord).id !== "string") {
+        if (isSessionLogDeltaRecord(parsed)) {
+          assertReadableLogVersion(parsed);
+          result.entries.push({ kind: "delta", record: parsed });
+          return;
+        }
         if (meta?.unterminated) result.tornTailLines++;
         const salvaged = salvageGluedRecord(trimmed);
         if (salvaged) {
           assertReadableLogVersion(salvaged.record);
           result.salvagedLines++;
           result.records.push(salvaged.record);
+          result.entries.push({ kind: "snapshot", record: salvaged.record });
           return;
         }
         result.skippedLines++;
@@ -703,6 +788,7 @@ async function scanSessionLogRecords(sessionId: string): Promise<SessionLogScanR
       }
       assertReadableLogVersion(parsed);
       result.records.push(parsed);
+      result.entries.push({ kind: "snapshot", record: parsed });
     });
   } catch (e) {
     if (isFileMissingError(e)) return result;
@@ -731,7 +817,18 @@ export async function readSessionMessages(sessionId: string): Promise<{
   const scan = await scanSessionLogRecords(sessionId);
   const byId = new Map<string, JsonlMessageRecord>();
   const tombstones = new Set<string>();
-  for (const record of scan.records) {
+  for (const entry of scan.entries) {
+    if (entry.kind === "delta") {
+      const current = byId.get(entry.record.messageId);
+      if (!current) continue;
+      const previous = entry.record.field === "content" ? current.content : current.reasoning;
+      byId.set(entry.record.messageId, {
+        ...current,
+        [entry.record.field]: (typeof previous === "string" ? previous : "") + entry.record.text,
+      });
+      continue;
+    }
+    const record = entry.record;
     if (record.deleted) {
       tombstones.add(record.id);
       byId.delete(record.id);
@@ -1052,6 +1149,8 @@ export async function compactSessionLog(
        */
       const lastById = new Map<string, string>();
       let linesBefore = 0;
+      /** 含 v2 delta 的日志不能按“每个 id 留最后一行”重写：delta 会被整行删掉。 */
+      let hasDelta = false;
       /** 第 94 波：压缩时也别把"粘在残尾后面的合法记录"丢掉 */
       let salvagedDuringCompact = 0;
       try {
@@ -1060,6 +1159,10 @@ export async function compactSessionLog(
           linesBefore++;
           try {
             const parsed = JSON.parse(line) as JsonlMessageRecord;
+            if (isSessionLogDeltaRecord(parsed)) {
+              hasDelta = true;
+              return;
+            }
             if (parsed && typeof parsed.id === "string") lastById.set(parsed.id, line);
           } catch {
             /**
@@ -1088,6 +1191,12 @@ export async function compactSessionLog(
           );
         }
         return out;
+      }
+      if (hasDelta) {
+        console.warn(
+          `[SessionJSONL] 会话 ${sessionId} 含 v2 delta 记录，跳过本次压缩（按 id 留最后一行会删掉增量）`,
+        );
+        return { compacted: false, linesBefore, linesAfter: linesBefore };
       }
       /**
        * 读完之后再查一次：这段时间里若有**本会话的**追加写登记进来，它写的是我们手里
