@@ -1092,7 +1092,9 @@ export async function deleteSessionLog(sessionId: string): Promise<void> {
  */
 export async function compactSessionLog(
   sessionId: string,
+  options: { force?: boolean } = {},
 ): Promise<{ compacted: boolean; linesBefore: number; linesAfter: number }> {
+  const force = options.force === true;
   const out = { compacted: false, linesBefore: 0, linesAfter: 0 };
   /**
    * ## 第 47 轮补：压缩**自己也要登记进"在途写"集合**，否则它会吃掉并发追加
@@ -1213,7 +1215,7 @@ export async function compactSessionLog(
           return out;
         }
         out.linesBefore = linesBefore;
-        if (linesBefore < MIN_LOG_LINES_TO_COMPACT) return out;
+        if (!force && linesBefore < MIN_LOG_LINES_TO_COMPACT) return out;
         const records = [...foldedById.values()].filter((record) => !isSessionTombstone(record));
         out.linesAfter = records.length;
         if (out.linesAfter === 0 || out.linesAfter >= linesBefore) return out;
@@ -1246,7 +1248,7 @@ export async function compactSessionLog(
         return out;
       }
       out.linesBefore = linesBefore;
-      if (linesBefore < MIN_LOG_LINES_TO_COMPACT) return out;
+      if (!force && linesBefore < MIN_LOG_LINES_TO_COMPACT) return out;
 
       out.linesAfter = lastById.size;
       /**
@@ -1284,6 +1286,49 @@ export async function compactSessionLog(
 
 /** 行数低于这个值不值得压缩 */
 const MIN_LOG_LINES_TO_COMPACT = 200;
+
+/**
+ * 把单会话日志中的 delta 折成 v1 快照（一次迁移/维护用）。
+ *
+ * 与普通压缩的区别：
+ * - 不要求 >=200 行；
+ * - 只在确实有 delta 时改写，纯 v1 日志不动；
+ * - 失败/墓碑/并发追加由 compactSessionLog 的既有安全路径处理。
+ */
+export async function migrateSessionLogToSnapshots(sessionId: string): Promise<{
+  migrated: boolean;
+  deltaLines: number;
+  linesBefore: number;
+  linesAfter: number;
+}> {
+  const scan = await scanSessionLogRecords(sessionId);
+  const deltaLines = scan.entries.filter((entry) => entry.kind === "delta").length;
+  if (deltaLines === 0) {
+    return { migrated: false, deltaLines: 0, linesBefore: 0, linesAfter: 0 };
+  }
+  const result = await compactSessionLog(sessionId, { force: true });
+  return { migrated: result.compacted, deltaLines, ...result };
+}
+
+/** 把所有含 delta 的会话日志折成快照；返回逐会话结果，不隐去失败。 */
+export async function migrateAllSessionLogsToSnapshots(): Promise<{
+  sessions: number;
+  migrated: number;
+  failed: Array<{ sessionId: string; error: string }>;
+}> {
+  const ids = await listSessionLogs();
+  let migrated = 0;
+  const failed: Array<{ sessionId: string; error: string }> = [];
+  for (const sessionId of ids) {
+    try {
+      const result = await migrateSessionLogToSnapshots(sessionId);
+      if (result.migrated) migrated++;
+    } catch (e) {
+      failed.push({ sessionId, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return { sessions: ids.length, migrated, failed };
+}
 
 /** 测试用：直接写一份日志文件 */
 export async function __writeSessionLogForTests(sessionId: string, lines: string[]): Promise<void> {

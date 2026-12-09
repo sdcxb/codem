@@ -65,7 +65,7 @@ function installFsStub(): void {
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
 import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
-import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog } from "../core/storage/session-jsonl";
+import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog, migrateSessionLogToSnapshots } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import type { FakeStoragePort } from "./fake-storage-port";
@@ -215,6 +215,20 @@ describe("追加日志（JSONL）", () => {
     expect(compacted.linesAfter).toBeLessThan(compacted.linesBefore);
     const after = await readSessionMessages(SESSION);
     expect(after.messages[0].content).toBe("A" + "x".repeat(240));
+  });
+
+  it("SLOG-2g: 小日志也能被强制迁移成快照（不依赖 200 行阈值）", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await flushSessionLogWrites(SESSION);
+
+    const result = await migrateSessionLogToSnapshots(SESSION);
+    expect(result.deltaLines).toBe(1);
+    expect(result.migrated).toBe(true);
+    const raw = files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.trim());
+    expect(raw).toHaveLength(1);
+    expect(JSON.parse(raw[0]).content).toBe("AB");
+    expect(JSON.parse(raw[0]).kind).toBeUndefined();
   });
 
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {

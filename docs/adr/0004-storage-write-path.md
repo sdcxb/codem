@@ -147,6 +147,7 @@ index / FTS / event = best-effort / async
 - `SessionLogV2Projector` — 增量 feed / snapshot / reset 的最小 projector 内核
 - `verifyLegacySessionLogMigration()` — v1 最终状态 vs v2 折叠结果逐字段核对（离线迁移 gate）
 - `verifySessionLogV2Migration()` — 扫描真实 `sessions/<id>.jsonl` 后调用上面的核对，只读
+- `migrateSessionLogToSnapshots()` / `migrateAllSessionLogsToSnapshots()` — 强制把含 delta 的日志折成快照（不依赖 200 行阈值）
 - `SessionLogV2Record` / `SESSION_LOG_V2_VERSION`
 - `src/test/session-log-v2.test.ts` — 迁移、delta、seq 排序、墓碑、无 snapshot 的 delta、增量重放
 
