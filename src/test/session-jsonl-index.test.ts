@@ -362,6 +362,23 @@ describe("追加日志（JSONL）", () => {
     expect(files.get(await sessionLogPath(SESSION))).toContain('"deleted":true');
   });
 
+  it("SLOG-2o: 正文 delta 夹带 metadata 时必须写全量快照", async () => {
+    createMessage({
+      id: "m5",
+      role: "assistant",
+      content: "A",
+      timestamp: 5000,
+      status: "streaming",
+    } as Message, SESSION);
+    await flushSessionLogWrites(SESSION);
+
+    updateMessage("m5", { content: "AB", metadata: { k: 1 } } as Partial<Message>);
+    await flushSessionLogWrites(SESSION);
+    const { messages } = await readSessionMessages(SESSION);
+    expect(messages.find((m) => m.id === "m5")?.metadata).toEqual({ k: 1 });
+    expect(messages.find((m) => m.id === "m5")?.content).toBe("AB");
+  });
+
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {
     const path = "C:\\appdata\\sessions\\sess-jsonl.jsonl";
     files.set(

@@ -169,6 +169,15 @@ index / FTS / event = best-effort / async
 - 迁移时原地覆盖唯一一份日志；
 - 先把 `session_events` 搬走再决定它的权威归属。
 
+## Physical split decision（2026-12-09）
+
+Phase 3 的搜索库拆分已做设计评审，但**本轮不实现**：
+
+- 结论是独立 `search/index.db` + 第二个 `Engine`，不是 ATTACH（ATTACH 共用同一把写锁，且 authorizer 禁止）。
+- 它必须和 log-first/projector 的目标迁移一起做，不能先拆库再迁日志（本 ADR 第 4 条）。
+- 预计 1,200–1,600 LOC + 一个版本 soak，且需要真实语料做中英文搜索 parity。
+- 触发条件仍是实测单写者争用；没有指标前只做接口预留，不动物理文件。
+
 ## Open decisions before Phase 2
 
 1. 权威日志是 per-session JSONL 还是 `session_events`；必须二选一或明确双权威。

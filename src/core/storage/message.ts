@@ -3230,14 +3230,15 @@ export function updateMessage(id: string, update: Partial<Message>): void {
         (key) => key !== "content" && key !== "reasoning",
       );
 
-      if (contentNeedsSnapshot || reasoningNeedsSnapshot) {
-        // 非前缀扩展（编辑/回写）必须留全量快照，delta 无法表达“替换”。
+      if (contentNeedsSnapshot || reasoningNeedsSnapshot || hasNonStreamField) {
+        // 非前缀扩展（编辑/回写）或夹带 metadata/toolCalls/model 等字段时必须写全量快照；
+        // delta 只表达正文/推理的追加，不能承载其它字段。
         void appendSessionMessage(sessionId, snapshot);
       } else if (contentDelta || reasoningDelta) {
         if (contentDelta) void appendSessionDelta(sessionId, id, "content", contentDelta);
         if (reasoningDelta) void appendSessionDelta(sessionId, id, "reasoning", reasoningDelta);
-      } else if (update.content === undefined && update.reasoning === undefined || hasNonStreamField) {
-        // status/model/metadata 等非流式字段：正文即使没变也必须落快照，否则只改索引。
+      } else if (update.content === undefined && update.reasoning === undefined) {
+        // status/error 等非流式字段：保留完整快照。
         void appendSessionMessage(sessionId, snapshot);
       }
       noteLogMirrorWrite(sessionId, { ...(snapshot as unknown as Record<string, unknown>), sessionId, v: 1 });
