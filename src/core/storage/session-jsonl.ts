@@ -660,120 +660,54 @@ function isFileMissingError(e: unknown): boolean {
   );
 }
 
-export async function readSessionMessages(sessionId: string): Promise<{
-  messages: JsonlMessageRecord[];
+interface SessionLogScanResult {
+  records: JsonlMessageRecord[];
   skippedLines: number;
   tornTailLines: number;
   salvagedLines: number;
-}> {
-  const result = {
-    messages: [] as JsonlMessageRecord[],
+}
+
+/**
+ * 读取日志的**原始记录**（不去重、不折叠）。读路径与迁移验收共用同一套
+ * 解析/版本/残尾抢救规则，避免迁移扫描把坏行读成“空日志”。
+ */
+async function scanSessionLogRecords(sessionId: string): Promise<SessionLogScanResult> {
+  const result: SessionLogScanResult = {
+    records: [],
     skippedLines: 0,
-    /** 第 94 波：文件末尾**没有换行**的那一行（崩断留下的半截记录） */
     tornTailLines: 0,
-    /** 第 94 波：从坏行里抢救回来的合法记录数（残尾粘住了下一条） */
     salvagedLines: 0,
   };
   const path = await sessionLogPath(sessionId);
-  const byId = new Map<string, JsonlMessageRecord>();
-  const tombstones = new Set<string>();
   try {
-    /*
-     * 第 68 轮：整读 → **分窗逐行**。
-     *
-     * 原来这里 `raw = await readFile(path)`：一份日志一旦超过 50 MB（真机见过 600 MB），
-     * 它就恒抛 `E_FILE_TOO_LARGE` —— 于是这个会话的权威副本永久读不到
-     * （上层"回退到索引"、回填跳过、压缩静默失效，详见 `forEachLogLine` 的注释）。
-     * 现在按 8 MB 窗口循环消费，语义（后写者胜 / 墓碑 / 坏行计数）一字未改。
-     */
     await forEachLogLine(path, (line, meta) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      /**
-       * ## 解析与"这道行能不能读"分开处理（第 103+ 轮）
-       *
-       * 这里原来是一个 try 把所有事包住：`JSON.parse` + 字段判据 + **版本**（版本当时根本没判）。
-       * 把版本校验放进那个 try 是**做不到"大声失败"**的 —— 它的 catch 会把任何错误
-       * 记成 `skippedLines++`（"坏行只计数"），于是"这份日志是更新版本写的"会退化成
-       * "这一行读不出来"，最终整份日志被当成**空会话**渲染出来。
-       *
-       * 所以：**只有"解析不了/形状不对"才计入坏行**；版本太新直接抛出
-       * （穿过 `forEachLogLine` → 下面那个 catch 判为"不是文件不存在" → 照原样上抛
-       *  → `hydrateSessionLog` 记 `failed`，界面说"读不到"并给重试，而不是欢迎页）。
-       */
       let parsed: JsonlMessageRecord | null = null;
       try {
         parsed = JSON.parse(trimmed) as JsonlMessageRecord;
       } catch {
         parsed = null;
       }
-      /**
-       * 第 94 波：解析不了的行**先试着抢救**"粘在残尾后面的那条合法记录"。
-       *
-       * 残尾（崩断的半截行）本身该丢；但它后面粘着的那条是**真实写入过的记录**，
-       * 原来会跟着一起被永久丢掉（压缩那道"只比行数"的闸门看不见这种形态）。
-       */
       if (parsed === null || typeof (parsed as JsonlMessageRecord).id !== "string") {
-        // 文件末尾没有换行 ⇒ 这一行是**残尾**（崩在写入中途）：先如实计数，再试着抢救
         if (meta?.unterminated) result.tornTailLines++;
         const salvaged = salvageGluedRecord(trimmed);
         if (salvaged) {
           assertReadableLogVersion(salvaged.record);
           result.salvagedLines++;
-          if (salvaged.record.deleted) {
-            tombstones.add(salvaged.record.id);
-            byId.delete(salvaged.record.id);
-            return;
-          }
-          tombstones.delete(salvaged.record.id);
-          byId.set(salvaged.record.id, salvaged.record);
+          result.records.push(salvaged.record);
           return;
         }
         result.skippedLines++;
         return;
       }
-      // 不认识的**更新**格式：大声失败（v 缺失 = v0 老格式，照旧读；政策见 LINE_VERSION 上方）
       assertReadableLogVersion(parsed);
-      if (parsed.deleted) {
-        // 墓碑：后写者胜的语义在"删除"上同样成立 —— 删除之后再写入就是重新出现
-        tombstones.add(parsed.id);
-        byId.delete(parsed.id);
-        return;
-      }
-      tombstones.delete(parsed.id);
-      byId.set(parsed.id, parsed);
+      result.records.push(parsed);
     });
   } catch (e) {
-    /**
-     * ## 第 50 轮：**"文件不存在"与"读失败"必须分开**（同一类缺陷的最后一层）
-     *
-     * 原来这里一律 `catch { return 空 }`，于是两种完全不同的情况合并成一个空结果：
-     * - **还没有日志**（新会话 / 老会话尚未回填）→ 空是**对的**；
-     * - **读取失败**（IPC 断了 / 权限 / 磁盘问题）→ 空是**谎话**：
-     *   日志是**权威副本**，读不到它却报"没有消息"，用户会以为对话被清空了
-     *   （这正是本仓库反复出现的那一类："读失败被渲染成没有数据"）。
-     *
-     * 现在只有"确实不存在"才返回空，其余**照原样抛出**，让上层如实报"读不到"
-     * （`hydrateSessionLog` 会把它记成 `session-log read failed`，
-     * 界面显示"暂时读不到…"+ 重试，而不是欢迎页）。
-     *
-     * 判据为什么按错误文本：文件 API 是 Tauri 命令，错误以字符串回来
-     * （Rust 侧 `std::fs::read` 的 `e.to_string()`，形如
-     * `系统找不到指定的文件。 (os error 2)` / `No such file or directory (os error 2)`）。
-     * 所以认三个信号：`os error 2`、`no such file`、`not found`。
-     * ⚠️ 这是**文本判据**，会随 Rust 侧错误格式变化而失效 —— 失效的方向是安全的
-     * （判不出来就当成"读失败"抛出，宁可多报一次"读不到"，也不把失败说成"没有"）。
-     */
-    if (isFileMissingError(e)) return result; // 还没有日志：正常（老会话尚未回填）
+    if (isFileMissingError(e)) return result;
     throw e;
   }
-  /**
-   * 第 94 波：让"日志被崩断过"**可见**。
-   *
-   * 原来 `skippedLines` 在生产代码里**没有任何消费者**，于是"半截行"事实上不可见 ——
-   * 没人知道这个会话的权威副本断过、更没人知道有没有记录因此被丢。
-   * 现在残尾与"抢救回来的记录"都在这里留一条 warn（同一会话只报一次，避免刷屏）。
-   */
   if ((result.tornTailLines > 0 || result.salvagedLines > 0) && !tornTailWarned.has(sessionId)) {
     tornTailWarned.add(sessionId);
     console.warn(
@@ -785,10 +719,35 @@ export async function readSessionMessages(sessionId: string): Promise<{
           : "（残尾本身按坏行丢弃是正确的：它是一条没写完的记录。）"),
     );
   }
-  result.messages = [...byId.values()]
-    .filter((m) => !tombstones.has(m.id))
-    .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
   return result;
+}
+
+export async function readSessionMessages(sessionId: string): Promise<{
+  messages: JsonlMessageRecord[];
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+}> {
+  const scan = await scanSessionLogRecords(sessionId);
+  const byId = new Map<string, JsonlMessageRecord>();
+  const tombstones = new Set<string>();
+  for (const record of scan.records) {
+    if (record.deleted) {
+      tombstones.add(record.id);
+      byId.delete(record.id);
+      continue;
+    }
+    tombstones.delete(record.id);
+    byId.set(record.id, record);
+  }
+  return {
+    messages: [...byId.values()]
+      .filter((m) => !tombstones.has(m.id))
+      .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0)),
+    skippedLines: scan.skippedLines,
+    tornTailLines: scan.tornTailLines,
+    salvagedLines: scan.salvagedLines,
+  };
 }
 
 /**
@@ -1509,4 +1468,32 @@ export function verifyLegacySessionLogMigration(
   }
 
   return { ok: mismatches.length === 0, compared: legacy.size, mismatches };
+}
+
+export interface SessionLogV2FileVerification extends LegacyV2MigrationVerification {
+  sessionId: string;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+}
+
+/**
+ * 真实日志的离线迁移验收：扫描原始 JSONL，逐字段比较 v1 最终状态与 v2 折叠结果。
+ *
+ * 只读；不写临时文件、不切读。runbook 的 shadow/迁移 gate 调用它。
+ */
+export async function verifySessionLogV2Migration(
+  sessionId: string,
+): Promise<SessionLogV2FileVerification> {
+  const scan = await scanSessionLogRecords(sessionId);
+  const verification = verifyLegacySessionLogMigration(
+    scan.records as Array<JsonlMessageRecord & { deleted?: boolean }>,
+  );
+  return {
+    ...verification,
+    sessionId,
+    skippedLines: scan.skippedLines,
+    tornTailLines: scan.tornTailLines,
+    salvagedLines: scan.salvagedLines,
+  };
 }

@@ -65,7 +65,7 @@ function installFsStub(): void {
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
 import { createMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
-import { appendSessionMessage, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache } from "../core/storage/session-jsonl";
+import { appendSessionMessage, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import type { FakeStoragePort } from "./fake-storage-port";
@@ -136,6 +136,18 @@ describe("追加日志（JSONL）", () => {
     const { messages } = await readSessionMessages(SESSION);
     expect(messages).toHaveLength(1);
     expect(messages[0].content).toBe("最终版");
+  });
+
+  it("SLOG-2b: 真实日志的 v1→v2 离线验收逐字段一致", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "第一版"));
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "最终版"));
+    await appendSessionMessage(SESSION, makeMessage("m2", 2000, "第二条"));
+    await flushSessionLogWrites(SESSION);
+
+    const verification = await verifySessionLogV2Migration(SESSION);
+    expect(verification.ok, JSON.stringify(verification.mismatches)).toBe(true);
+    expect(verification.compared).toBe(2);
+    expect(verification.skippedLines).toBe(0);
   });
 
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {
