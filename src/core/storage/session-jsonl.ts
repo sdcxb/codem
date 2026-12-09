@@ -1148,9 +1148,11 @@ export async function compactSessionLog(
        * 并且读失败**如实上报**（`reportPersistFailure`）——不再是"静默没压"。
        */
       const lastById = new Map<string, string>();
+      /** delta 折叠后的完整消息；含 delta 的压缩必须写回这些快照，不能只留原始行。 */
+      const foldedById = new Map<string, JsonlMessageRecord>();
       let linesBefore = 0;
-      /** 含 v2 delta 的日志不能按“每个 id 留最后一行”重写：delta 会被整行删掉。 */
       let hasDelta = false;
+      let sessionDeleted = false;
       /** 第 94 波：压缩时也别把"粘在残尾后面的合法记录"丢掉 */
       let salvagedDuringCompact = 0;
       try {
@@ -1161,9 +1163,21 @@ export async function compactSessionLog(
             const parsed = JSON.parse(line) as JsonlMessageRecord;
             if (isSessionLogDeltaRecord(parsed)) {
               hasDelta = true;
+              const current = foldedById.get(parsed.messageId);
+              if (current && !current.deleted) {
+                const previous = parsed.field === "content" ? current.content : current.reasoning;
+                foldedById.set(parsed.messageId, {
+                  ...current,
+                  [parsed.field]: (typeof previous === "string" ? previous : "") + parsed.text,
+                });
+              }
               return;
             }
-            if (parsed && typeof parsed.id === "string") lastById.set(parsed.id, line);
+            if (parsed && typeof parsed.id === "string") {
+              if (isSessionTombstone(parsed)) sessionDeleted = true;
+              lastById.set(parsed.id, line);
+              foldedById.set(parsed.id, parsed);
+            }
           } catch {
             /**
              * 坏了就**先试着抢救**：残尾粘住的那条是真实写入过的记录，
@@ -1173,6 +1187,7 @@ export async function compactSessionLog(
             const salvaged = salvageGluedRecord(line);
             if (salvaged) {
               lastById.set(salvaged.record.id, JSON.stringify(salvaged.record));
+              foldedById.set(salvaged.record.id, salvaged.record);
               salvagedDuringCompact++;
             }
           }
@@ -1193,10 +1208,23 @@ export async function compactSessionLog(
         return out;
       }
       if (hasDelta) {
-        console.warn(
-          `[SessionJSONL] 会话 ${sessionId} 含 v2 delta 记录，跳过本次压缩（按 id 留最后一行会删掉增量）`,
+        if (sessionDeleted) {
+          console.warn(`[SessionJSONL] 会话 ${sessionId} 已删除，跳过 delta 折叠压缩`);
+          return out;
+        }
+        out.linesBefore = linesBefore;
+        if (linesBefore < MIN_LOG_LINES_TO_COMPACT) return out;
+        const records = [...foldedById.values()].filter((record) => !isSessionTombstone(record));
+        out.linesAfter = records.length;
+        if (out.linesAfter === 0 || out.linesAfter >= linesBefore) return out;
+        const tmp = `${path}.tmp`;
+        await writeFile(tmp, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+        await renameFile(tmp, path);
+        out.compacted = true;
+        console.log(
+          `[SessionJSONL] 会话 ${sessionId} 日志折叠压缩：${out.linesBefore} 行 → ${out.linesAfter} 行（delta 已折进快照）`,
         );
-        return { compacted: false, linesBefore, linesAfter: linesBefore };
+        return out;
       }
       /**
        * 读完之后再查一次：这段时间里若有**本会话的**追加写登记进来，它写的是我们手里

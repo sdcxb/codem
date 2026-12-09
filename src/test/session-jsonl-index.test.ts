@@ -65,7 +65,7 @@ function installFsStub(): void {
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
 import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
-import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration } from "../core/storage/session-jsonl";
+import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import type { FakeStoragePort } from "./fake-storage-port";
@@ -199,6 +199,22 @@ describe("追加日志（JSONL）", () => {
     expect(verification.deltaLines).toBe(1);
     expect(verification.ok, "v1→v2 迁移还没折叠 delta，不能报 ok").toBe(false);
     expect((await readSessionMessages(SESSION)).messages[0].content).toBe("AB");
+  });
+
+  it("SLOG-2f: 含 delta 的日志可以折叠压缩，增量不丢", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    for (let i = 0; i < 240; i++) {
+      await appendSessionDelta(SESSION, "m1", "content", "x");
+    }
+    await flushSessionLogWrites(SESSION);
+    const before = await readSessionMessages(SESSION);
+    expect(before.messages[0].content.length).toBe(241);
+
+    const compacted = await compactSessionLog(SESSION);
+    expect(compacted.compacted).toBe(true);
+    expect(compacted.linesAfter).toBeLessThan(compacted.linesBefore);
+    const after = await readSessionMessages(SESSION);
+    expect(after.messages[0].content).toBe("A" + "x".repeat(240));
   });
 
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {
