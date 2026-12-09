@@ -13,6 +13,8 @@ vi.mock("../core/storage/session-jsonl", () => ({
     if (readFailure) throw readFailure;
     return { messages: durable, skippedLines: 0, tornTailLines: 0, salvagedLines: 0 };
   },
+  consumeDeltaWriteFailure: () => false,
+  appendSessionDelta: async () => {},
   appendSessionMessage: async (_sessionId: string, message: { id: string; hidden?: number }) => {
     if (appendFailure) throw appendFailure;
     appendCalls.push({ id: message.id, hidden: message.hidden });

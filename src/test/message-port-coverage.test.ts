@@ -39,6 +39,7 @@ const tombstones: Array<{ sessionId: string; id: string }> = [];
 let durableIds = new Set<string>();
 
 vi.mock("../core/storage/session-jsonl", () => ({
+  consumeDeltaWriteFailure: () => false,
   appendSessionMessage: async (sessionId: string, message: { id: string; content: string }) => {
     logAppends.push({ sessionId, id: message.id, content: message.content });
   },

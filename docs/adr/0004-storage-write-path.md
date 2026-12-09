@@ -128,8 +128,9 @@ index / FTS / event = best-effort / async
 {"v":1,"kind":"delta","seq":123,"sessionId":"...","messageId":"...","field":"content","text":"增量"}
 ```
 
-- 旧版本读取器看不到 `id`，会按坏行跳过；create/final 的 v1 全量快照仍在，所以旧版本仍能读出最终消息。
-- 新读取器识别 `kind:"delta"`，按文件顺序把 content/reasoning 增量折回快照。
+- 旧版本读取器看不到 `id`，会按坏行跳过；create/final 的 v1 全量快照仍在，所以旧版本仍能读出**正常定稿**的消息。
+  ⚠️ 流式中途崩溃且尚未写 final 快照时，旧版本只能看到 create 的空壳；delta 内容只有新版本能恢复。
+- 新读取器识别 `kind:"delta"`，按文件顺序把 content/reasoning 增量折回快照；终态后的迟到 delta 被忽略。
 - 工具开始/完成/错误边界显式写全量快照，工具结果继续在 JSONL 里。
 - 定稿 `status:"done"` 仍写全量快照；这是回滚锚点。
 - 含 delta 的日志压缩会先把 delta 折进完整快照，再按 id 去重；不能直接按原始行“每个 id 留最后一行”。

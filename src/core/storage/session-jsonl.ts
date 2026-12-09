@@ -530,6 +530,12 @@ export function appendSessionMessage(sessionId: string, message: Message): Promi
  * 旧版本仍能读出最终消息；新版本按 `kind:"delta"` 折叠。
  */
 let deltaSeq = Date.now() * 1000;
+const deltaWriteFailures = new Set<string>();
+
+/** 消费一次“该消息的 delta 写失败”标记；下次 updateMessage 必须写全量快照重锚。 */
+export function consumeDeltaWriteFailure(messageId: string): boolean {
+  return deltaWriteFailures.delete(messageId);
+}
 
 export function appendSessionDelta(
   sessionId: string,
@@ -551,8 +557,9 @@ export function appendSessionDelta(
         field,
         text,
       };
-      await appendFile(path, JSON.stringify(record) + "\n");
+      await appendFile(path, JSON.stringify(record));
     } catch (e) {
+      deltaWriteFailures.add(messageId);
       reportPersistFailure(
         "sessionLog.appendDelta",
         e,
@@ -745,6 +752,10 @@ interface SessionLogScanResult {
   salvagedLines: number;
 }
 
+function isTerminalMessageStatus(status: unknown): boolean {
+  return status === "done" || status === "error";
+}
+
 /**
  * 读取日志的**原始记录**（不去重、不折叠）。读路径与迁移验收共用同一套
  * 解析/版本/残尾抢救规则，避免迁移扫描把坏行读成“空日志”。
@@ -820,7 +831,7 @@ export async function readSessionMessages(sessionId: string): Promise<{
   for (const entry of scan.entries) {
     if (entry.kind === "delta") {
       const current = byId.get(entry.record.messageId);
-      if (!current) continue;
+      if (!current || isTerminalMessageStatus(current.status)) continue;
       const previous = entry.record.field === "content" ? current.content : current.reasoning;
       byId.set(entry.record.messageId, {
         ...current,
@@ -856,6 +867,9 @@ export async function readSessionMessages(sessionId: string): Promise<{
 export async function appendMessageTombstone(sessionId: string, messageId: string): Promise<void> {
   const task = (async () => {
     try {
+      // 墓碑是删除的唯一持久证据：必须排在压缩/重写之后，不能被 rename 覆盖。
+      const mine = pendingAppendsBySession.get(sessionId);
+      if (mine && mine.size > 0) await Promise.allSettled([...mine]);
       const record: JsonlMessageRecord = {
         v: LINE_VERSION,
         id: messageId,
@@ -973,6 +987,9 @@ export async function listSessionLogs(): Promise<string[]> {
 export async function appendSessionTombstone(sessionId: string): Promise<void> {
   const task = (async () => {
     try {
+      // 同消息墓碑：删除会话的记录不能被并发压缩的 rename 覆盖。
+      const mine = pendingAppendsBySession.get(sessionId);
+      if (mine && mine.size > 0) await Promise.allSettled([...mine]);
       const record: JsonlMessageRecord = {
         v: LINE_VERSION,
         id: `${SESSION_TOMBSTONE_PREFIX}${sessionId}`,
@@ -1166,7 +1183,7 @@ export async function compactSessionLog(
             if (isSessionLogDeltaRecord(parsed)) {
               hasDelta = true;
               const current = foldedById.get(parsed.messageId);
-              if (current && !current.deleted) {
+              if (current && !current.deleted && !isTerminalMessageStatus(current.status)) {
                 const previous = parsed.field === "content" ? current.content : current.reasoning;
                 foldedById.set(parsed.messageId, {
                   ...current,
@@ -1210,6 +1227,7 @@ export async function compactSessionLog(
         return out;
       }
       if (hasDelta) {
+        if (othersPending()) return out;
         if (sessionDeleted) {
           console.warn(`[SessionJSONL] 会话 ${sessionId} 已删除，跳过 delta 折叠压缩`);
           return out;
@@ -1314,20 +1332,23 @@ export async function migrateSessionLogToSnapshots(sessionId: string): Promise<{
 export async function migrateAllSessionLogsToSnapshots(): Promise<{
   sessions: number;
   migrated: number;
+  unmigrated: Array<{ sessionId: string; deltaLines: number }>;
   failed: Array<{ sessionId: string; error: string }>;
 }> {
   const ids = await listSessionLogs();
   let migrated = 0;
+  const unmigrated: Array<{ sessionId: string; deltaLines: number }> = [];
   const failed: Array<{ sessionId: string; error: string }> = [];
   for (const sessionId of ids) {
     try {
       const result = await migrateSessionLogToSnapshots(sessionId);
       if (result.migrated) migrated++;
+      else if (result.deltaLines > 0) unmigrated.push({ sessionId, deltaLines: result.deltaLines });
     } catch (e) {
       failed.push({ sessionId, error: e instanceof Error ? e.message : String(e) });
     }
   }
-  return { sessions: ids.length, migrated, failed };
+  return { sessions: ids.length, migrated, unmigrated, failed };
 }
 
 /** 测试用：直接写一份日志文件 */
@@ -1483,6 +1504,7 @@ export function foldSessionLogV2(records: readonly unknown[]): SessionLogV2Proje
     const current = byId.get(record.messageId);
     if (!current) continue;
     if (record.kind === "delta") {
+      if (isTerminalMessageStatus(current.status)) continue;
       const previous = record.field === "content" ? current.content : current.reasoning;
       byId.set(record.messageId, {
         ...current,
@@ -1528,6 +1550,7 @@ export function foldSessionLogV2Incremental(
     const current = byId.get(record.messageId);
     if (!current) continue;
     if (record.kind === "delta") {
+      if (isTerminalMessageStatus(current.status)) continue;
       const previous = record.field === "content" ? current.content : current.reasoning;
       byId.set(record.messageId, {
         ...current,

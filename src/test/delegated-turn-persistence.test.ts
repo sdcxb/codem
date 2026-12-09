@@ -178,6 +178,24 @@ describe("后台会话每轮消息的持久化", () => {
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line));
+    const boundary = records
+      .filter(
+        (r) =>
+          typeof r.id === "string" &&
+          r.status === "streaming" &&
+          (r.toolCalls ?? []).some(
+            (tc: any) =>
+              tc.tool === "write" &&
+              typeof tc.result === "string" &&
+              tc.result.includes("Successfully wrote"),
+          ),
+      )
+      .at(-1);
+    expect(boundary, "工具完成边界必须先有一张带结果的完整快照").toBeTruthy();
+    expect((boundary.toolCalls ?? []).find((tc: any) => tc.tool === "write")?.result).toContain(
+      "Successfully wrote",
+    );
+
     const second = records
       .filter((r) => (r.content || "").includes("已经拿到三个文件的内容"))
       .at(-1);

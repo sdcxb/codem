@@ -22,6 +22,8 @@ import { RustStoragePort } from "../core/storage/rust-port";
 
 const appendCalls: Array<{ sessionId: string; id: string; content: string }> = [];
 vi.mock("../core/storage/session-jsonl", () => ({
+  consumeDeltaWriteFailure: () => false,
+  appendSessionDelta: async () => {},
   appendSessionMessage: async (sessionId: string, message: { id: string; content: string }) => {
     appendCalls.push({ sessionId, id: message.id, content: message.content });
   },

@@ -117,7 +117,8 @@ export function __resetStreamingMessageBufferForTests(): void {
  * 任何 `flushSessionLogWrites(sessionId?)` 都先排空本缓冲。
  * 这样退出、压缩、裁剪、上下文迁移不需要各自记得“还有一个消息 buffer”。
  */
-registerSessionLogDrainHook((sessionId) => {
-  if (sessionId) flushStreamingMessageUpdate(sessionId);
-  else flushAllStreamingMessageUpdates();
+registerSessionLogDrainHook(() => {
+  // buffer 的 key 是 messageId，而调用方传的是 sessionId；不能把 sessionId 当 messageId。
+  // 缓冲只保存极短窗口，统一排空所有待写项，保证按会话 flush 也不会漏。
+  flushAllStreamingMessageUpdates();
 });

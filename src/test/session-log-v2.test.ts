@@ -165,4 +165,15 @@ describe("session log v2 contract", () => {
     expect(result.compared).toBe(2);
     expect(result.mismatches).toEqual([]);
   });
+
+  it("V2-9: 终态之后到达的 delta 不得再改写正文", () => {
+    const projection = foldSessionLogV2([
+      { v: 2, kind: "snapshot", seq: 1, message: { ...base } },
+      { v: 2, kind: "delta", seq: 2, sessionId: "s1", messageId: "m1", field: "content", text: "A" },
+      { v: 2, kind: "patch", seq: 3, sessionId: "s1", messageId: "m1", patch: { status: "done" } },
+      { v: 2, kind: "delta", seq: 4, sessionId: "s1", messageId: "m1", field: "content", text: "幽灵" },
+    ]);
+    expect(projection.messages[0].content).toBe("A");
+    expect(projection.cursor).toBe(4);
+  });
 });

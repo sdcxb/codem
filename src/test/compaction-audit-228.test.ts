@@ -43,6 +43,8 @@ vi.mock("../core/storage/message", async (importOriginal) => {
 });
 
 vi.mock("../core/storage/session-jsonl", () => ({
+  consumeDeltaWriteFailure: () => false,
+  appendSessionDelta: async () => {},
   appendSessionMessage: async () => {},
   appendMessageTombstone: (...a: unknown[]) => {
     appendTombstoneMock(...a);

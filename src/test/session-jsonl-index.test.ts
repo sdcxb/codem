@@ -65,7 +65,7 @@ function installFsStub(): void {
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
 import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
-import { appendSessionMessage, appendSessionDelta, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog, migrateSessionLogToSnapshots } from "../core/storage/session-jsonl";
+import { appendSessionMessage, appendSessionDelta, appendSessionTombstone, appendMessageTombstone, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog, migrateSessionLogToSnapshots, migrateAllSessionLogsToSnapshots } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import type { FakeStoragePort } from "./fake-storage-port";
@@ -229,6 +229,137 @@ describe("追加日志（JSONL）", () => {
     expect(raw).toHaveLength(1);
     expect(JSON.parse(raw[0]).content).toBe("AB");
     expect(JSON.parse(raw[0]).kind).toBeUndefined();
+  });
+
+  it("SLOG-2h: 迁移必须让验收门由红转绿", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await flushSessionLogWrites(SESSION);
+
+    const before = await verifySessionLogV2Migration(SESSION);
+    expect(before.ok).toBe(false);
+    expect(before.deltaLines).toBe(1);
+
+    const migration = await migrateSessionLogToSnapshots(SESSION);
+    expect(migration.migrated).toBe(true);
+    const after = await verifySessionLogV2Migration(SESSION);
+    expect(after.deltaLines).toBe(0);
+    expect(after.ok, JSON.stringify(after.mismatches)).toBe(true);
+    expect(after.compared).toBe(1);
+  });
+
+  it("SLOG-2i: 定稿后的迟到 delta 不得改写正文（读与迁移都忽略）", async () => {
+    await appendSessionMessage(SESSION, {
+      ...makeMessage("m1", 1000, "最终"),
+      status: "done",
+    } as Message);
+    await appendSessionDelta(SESSION, "m1", "content", "幽灵增量");
+    await flushSessionLogWrites(SESSION);
+    expect((await readSessionMessages(SESSION)).messages[0].content).toBe("最终");
+
+    const migration = await migrateSessionLogToSnapshots(SESSION);
+    expect(migration.deltaLines).toBe(1);
+    const raw = files.get(await sessionLogPath(SESSION))!.trim().split("\n").filter((l) => l.trim());
+    expect(JSON.parse(raw[0]).content).toBe("最终");
+    expect(files.get(await sessionLogPath(SESSION))).not.toContain("幽灵增量");
+  });
+
+  it("SLOG-2j: delta 只占一行，不额外制造空行", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await flushSessionLogWrites(SESSION);
+    const raw = files.get(await sessionLogPath(SESSION))!;
+    expect(raw.split("\n").slice(0, -1).every((line) => line.length > 0)).toBe(true);
+  });
+
+  it("SLOG-2k: delta 写失败后下一次更新必须用全量快照重锚", async () => {
+    createMessage({
+      id: "m4",
+      role: "assistant",
+      content: "A",
+      timestamp: 4000,
+      status: "streaming",
+    } as Message, SESSION);
+    await flushSessionLogWrites(SESSION);
+    const invoke = (window as any).__TAURI__.core.invoke;
+    let failNext = true;
+    (window as any).__TAURI__.core.invoke = async (cmd: string, args: any) => {
+      if (cmd === "append_file" && failNext) {
+        failNext = false;
+        throw new Error("EIO: delta append failed");
+      }
+      return invoke(cmd, args);
+    };
+
+    updateMessage("m4", { content: "AB" });
+    await flushSessionLogWrites(SESSION);
+    updateMessage("m4", { content: "ABC" });
+    await flushSessionLogWrites(SESSION);
+
+    const { messages } = await readSessionMessages(SESSION);
+    expect(messages.find((m) => m.id === "m4")?.content, "缺一段 delta 后必须由快照补全").toBe("ABC");
+  });
+
+  it("SLOG-2l: 迁移前后 content/reasoning 必须逐字段相等", async () => {
+    await appendSessionMessage(SESSION, {
+      ...makeMessage("m1", 1000, "A"),
+      reasoning: "R",
+    } as Message);
+    await appendSessionDelta(SESSION, "m1", "content", "B");
+    await appendSessionDelta(SESSION, "m1", "reasoning", "S");
+    await flushSessionLogWrites(SESSION);
+    const before = (await readSessionMessages(SESSION)).messages.find((m) => m.id === "m1")!;
+
+    await migrateSessionLogToSnapshots(SESSION);
+    const after = (await readSessionMessages(SESSION)).messages.find((m) => m.id === "m1")!;
+    expect(after.content).toBe(before.content);
+    expect(after.reasoning).toBe(before.reasoning);
+    expect((await verifySessionLogV2Migration(SESSION)).ok).toBe(true);
+  });
+
+  it("SLOG-2m: 聚合迁移必须报告未能迁移的 delta 会话", async () => {
+    await appendSessionMessage(SESSION, makeMessage("canonical", 1000, "ok"));
+    const other = "sess-jsonl-other";
+    await appendSessionMessage(other, makeMessage("m1", 1000, "A"));
+    await appendSessionDelta(other, "m1", "content", "B");
+    await flushSessionLogWrites();
+    await appendSessionTombstone(other);
+    await flushSessionLogWrites(other);
+
+    const result = await migrateAllSessionLogsToSnapshots();
+    expect(result.sessions).toBeGreaterThanOrEqual(2);
+    expect(result.unmigrated.some((entry) => entry.sessionId === other && entry.deltaLines === 1)).toBe(true);
+  });
+
+  it("SLOG-2n: 压缩 rename 期间到达的删除墓碑不能被覆盖", async () => {
+    await appendSessionMessage(SESSION, makeMessage("m1", 1000, "A"));
+    for (let i = 0; i < 240; i++) await appendSessionDelta(SESSION, "m1", "content", "x");
+    await flushSessionLogWrites(SESSION);
+
+    const rawInvoke = (window as any).__TAURI__.core.invoke;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+    (window as any).__TAURI__.core.invoke = async (cmd: string, args: any) => {
+      if (cmd === "write_file" && String(args.path).endsWith(".tmp")) {
+        entered();
+        await gate;
+      }
+      return rawInvoke(cmd, args);
+    };
+
+    const compaction = compactSessionLog(SESSION, { force: true });
+    await enteredP;
+    const tombstone = appendMessageTombstone(SESSION, "m1");
+    release();
+    await compaction;
+    await tombstone;
+    await flushSessionLogWrites(SESSION);
+
+    const { messages } = await readSessionMessages(SESSION);
+    expect(messages.some((m) => m.id === "m1"), "被删消息不能在压缩后复活").toBe(false);
+    expect(files.get(await sessionLogPath(SESSION))).toContain('"deleted":true');
   });
 
   it("SLOG-3: 损坏行只计数不致命（崩在写入中途最多丢最后一行）", async () => {

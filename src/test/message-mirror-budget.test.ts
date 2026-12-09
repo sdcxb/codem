@@ -28,6 +28,8 @@ vi.mock("../core/storage/persist-failure", () => ({
   reportAdvisory: (_s, finding, _o) => failures.push(typeof finding === "string" ? finding : String(finding)),
 }));
 vi.mock("../core/storage/session-jsonl", () => ({
+  consumeDeltaWriteFailure: () => false,
+  appendSessionDelta: async () => {},
   appendSessionMessage: async () => {},
   appendMessageTombstone: async () => {},
   readSessionMessages: () => [],

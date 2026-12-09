@@ -76,11 +76,12 @@ describe("streaming message write buffer", () => {
     expect(__pendingStreamingMessageCount()).toBe(0);
   });
 
-  it("BUF-5: flushSessionLogWrites 会先排空消息缓冲，避免退出/压缩漏最后一个窗口", async () => {
+  it("BUF-5: flushSessionLogWrites(sessionId) 会先排空消息缓冲，避免退出/压缩漏最后一个窗口", async () => {
     bufferStreamingMessageUpdate("m5", { content: "半截正文" });
     const { flushSessionLogWrites } = await import("../core/storage/session-jsonl");
 
-    await flushSessionLogWrites("m5");
+    // 真实调用点传的是 sessionId，不是 messageId —— 这里必须按真实形状钉住。
+    await flushSessionLogWrites("sess-1");
 
     expect(updateMessage).toHaveBeenCalledWith("m5", { content: "半截正文" });
     expect(__pendingStreamingMessageCount()).toBe(0);

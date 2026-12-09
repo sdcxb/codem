@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendSessionDelta, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -3206,6 +3206,8 @@ export function updateMessage(id: string, update: Partial<Message>): void {
        * 定稿快照仍由 status:"done" 那次 updateMessage 写入；这是旧版本回滚的锚点。
        */
       const streamingPatch = base.status === "streaming" && update.status === undefined;
+      // 上一条 delta 写失败 ⇒ 这次必须用全量快照重锚，否则日志会永久缺一段正文。
+      const deltaWriteFailed = consumeDeltaWriteFailure(id);
       const contentDelta =
         streamingPatch &&
         update.content !== undefined &&
@@ -3222,8 +3224,11 @@ export function updateMessage(id: string, update: Partial<Message>): void {
         (snapshot.reasoning ?? "").startsWith(base.reasoning ?? "")
           ? (snapshot.reasoning ?? "").slice((base.reasoning ?? "").length)
           : null;
-      const contentNeedsSnapshot = update.content !== undefined && contentDelta === null;
-      const reasoningNeedsSnapshot = update.reasoning !== undefined && reasoningDelta === null;
+      const contentNeedsSnapshot = deltaWriteFailed || (update.content !== undefined && contentDelta === null);
+      const reasoningNeedsSnapshot = deltaWriteFailed || (update.reasoning !== undefined && reasoningDelta === null);
+      const hasNonStreamField = Object.keys(update).some(
+        (key) => key !== "content" && key !== "reasoning",
+      );
 
       if (contentNeedsSnapshot || reasoningNeedsSnapshot) {
         // 非前缀扩展（编辑/回写）必须留全量快照，delta 无法表达“替换”。
@@ -3231,8 +3236,8 @@ export function updateMessage(id: string, update: Partial<Message>): void {
       } else if (contentDelta || reasoningDelta) {
         if (contentDelta) void appendSessionDelta(sessionId, id, "content", contentDelta);
         if (reasoningDelta) void appendSessionDelta(sessionId, id, "reasoning", reasoningDelta);
-      } else if (update.content === undefined && update.reasoning === undefined) {
-        // status/error 等非流式字段：保留完整快照。
+      } else if (update.content === undefined && update.reasoning === undefined || hasNonStreamField) {
+        // status/model/metadata 等非流式字段：正文即使没变也必须落快照，否则只改索引。
         void appendSessionMessage(sessionId, snapshot);
       }
       noteLogMirrorWrite(sessionId, { ...(snapshot as unknown as Record<string, unknown>), sessionId, v: 1 });

@@ -37,6 +37,8 @@ vi.mock("../core/storage/persist-failure", () => ({
   reportAdvisory: () => {},
 }));
 vi.mock("../core/storage/session-jsonl", () => ({
+  consumeDeltaWriteFailure: () => false,
+  appendSessionDelta: async () => {},
   appendSessionMessage: async () => {},
   appendMessageTombstone: async () => {},
   readSessionMessages: () => [],
