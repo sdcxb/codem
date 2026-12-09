@@ -458,7 +458,7 @@ describe("D-11 恢复默认界面设置", () => {
 // ==========================================================================
 
 describe("D-12 codem-cost-limits 的 null 哨兵", () => {
-  it("SKEY-D12-1: 清空输入框 → 落库保留键且值为 null ⇒ 重启后 $5 默认上限不复活", async () => {
+  it("SKEY-D12-1: 清空输入框 → 落库保留键且值为 null ⇒ 重启后默认上限不复活", async () => {
     const { UsageStats } = await import("../components/UsageStats");
     const { CostTracker, getCostTracker } = await import("../core/llm/cost-tracker");
 
@@ -493,11 +493,11 @@ describe("D-12 codem-cost-limits 的 null 哨兵", () => {
       ).toBe(true);
       expect(saved!.perSession).toBeNull();
 
-      // 模拟重启：新实例从同一份存储读回，**不该**把默认 $5 上限 merge 回来
+      // 模拟重启：新实例从同一份存储读回，**不该**把默认上限 merge 回来
       const restarted = new CostTracker();
       const limits = restarted.getLimits();
       expect(limits.perSession ?? null, `重启后 perSession 应为"不限"，实际 ${String(limits.perSession)}`).toBeNull();
-      expect(limits.perDay).toBe(20); // 没动过的每日限额仍是默认值
+      expect(limits.perDay).toBeNull(); // 没动过的每日限额默认不限
       void getCostTracker;
     } finally {
       cleanup();

@@ -24,7 +24,7 @@ type CostLimits = ReturnType<typeof getCostTracker.prototype.getLimits>;
  * 第 45 轮 D-12：清空输入框表示"不限"，而 `undefined` **不能**表达这件事 ——
  * `setLimits` 是 `{...this.config.limits, ...limits}` 合并后 `JSON.stringify` 落库，
  * 而 `JSON.stringify` 会丢掉值为 `undefined` 的自有属性：于是"清空每会话限额"落库后
- * 只剩 `perDay`，重启时又与默认值 merge → **$5 上限原样复活**（`agentic-loop` 据此停止运行）。
+ * 只剩 `perDay`，重启时又与默认值 merge → **默认上限复活**（`agentic-loop` 据此停止运行）。
  * 用显式哨兵 `null` 落库（JSON 保留键），消费方本来就是真值判断（`if (limits.perSession)`），
  * 所以 `null` 的语义正好是"不限"。
  */
@@ -309,7 +309,7 @@ export function UsageStats({ onClose }: UsageStatsProps) {
         {activeTab === "limits" && limits && (
           <div className="usage-limits">
             <div className="usage-limits-hint">
-              设置费用上限，超出限额时将在控制台输出告警日志。
+              默认全部不限。只有你显式填写限额后才会生效；每会话限额会停止 Agent 循环，每日/总额用于提示。
             </div>
 
             {/* Per-session limit */}
@@ -317,7 +317,7 @@ export function UsageStats({ onClose }: UsageStatsProps) {
               <div className="usage-limit-row">
                 <span className="usage-stat-label usage-limit-label"><ClipboardList size={16} /> 每会话限额</span>
                 <span className="usage-limit-used">
-                  {stats.todayCost > 0 ? `今日已用 $${stats.todayCost.toFixed(4)}` : ""}
+                  {stats.todayCost > 0 ? `今日累计 $${stats.todayCost.toFixed(4)}` : ""}
                 </span>
               </div>
               <div className="usage-limit-input-row">
@@ -333,7 +333,7 @@ export function UsageStats({ onClose }: UsageStatsProps) {
                 />
                 <span className="usage-limit-unit">USD</span>
               </div>
-              <div className="usage-limit-note">单次对话最高费用，默认 $5</div>
+              <div className="usage-limit-note">单次对话最高费用，默认不限</div>
             </div>
 
             {/* Per-day limit */}
@@ -341,7 +341,7 @@ export function UsageStats({ onClose }: UsageStatsProps) {
               <div className="usage-limit-row">
                 <span className="usage-stat-label usage-limit-label"><Calendar size={16} /> 每日限额</span>
                 <span className="usage-limit-used">
-                  {stats.todayCost > 0 ? `今日已用 $${stats.todayCost.toFixed(4)}` : ""}
+                  {stats.todayCost > 0 ? `今日累计 $${stats.todayCost.toFixed(4)}` : ""}
                 </span>
               </div>
               <div className="usage-limit-input-row">
@@ -357,7 +357,7 @@ export function UsageStats({ onClose }: UsageStatsProps) {
                 />
                 <span className="usage-limit-unit">USD</span>
               </div>
-              <div className="usage-limit-note">每天累计最高费用，默认 $20</div>
+              <div className="usage-limit-note">每天累计最高费用，默认不限</div>
             </div>
 
             {/* Total limit */}
@@ -381,12 +381,12 @@ export function UsageStats({ onClose }: UsageStatsProps) {
                 />
                 <span className="usage-limit-unit">USD</span>
               </div>
-              <div className="usage-limit-note">所有时间的总费用上限，不设则无限制</div>
+              <div className="usage-limit-note">所有时间的总费用上限，默认不限</div>
             </div>
 
             {/* Usage progress bars */}
             <div className="usage-progress-block">
-              {limits.perSession && stats.todayCost > 0 && (
+              {limits.perDay && stats.todayCost > 0 && (
                 <div>
                   <div className="usage-progress-head">
                     <span>每日用量</span>

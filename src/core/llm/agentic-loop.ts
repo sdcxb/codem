@@ -2865,8 +2865,10 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
         // Use perSession limit (fallback to total)
         const limit = limits?.perSession ?? limits?.total;
         if (limit) {
-          // Get current session cost
-          const sessionCost = this.config.costTracker.getTodayCost(); // Approximate — use today's cost as proxy
+          // Use the current session's cost. Do not use the daily aggregate:
+          // it spans all sessions and makes a new session inherit unrelated spend.
+          const session = this.config.costTracker.getSessionCost(sessionId);
+          const sessionCost = session?.totalCost ?? 0;
           const ratio = sessionCost / limit;
 
           // Hard stop: cost exceeds stop threshold

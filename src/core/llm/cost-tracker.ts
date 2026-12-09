@@ -98,7 +98,7 @@ export interface UsageRecord {
    * ★ 第 184 波（G4）：这个模型**没有价目** —— `cost` 里的 0 是「不知道」，不是「免费」。
    *
    * 为什么要有这个字段：改前表外模型只留一个 0，界面上看起来免费、
-   * `checkLimits`（默认 $5/会话、$20/天）也永远不触发 ⇒ 成本闸门形同虚设。
+   * `checkLimits`（旧版默认 $5/会话、$20/天；现默认不限）也永远不触发 ⇒ 成本闸门形同虚设。
    * 现在「未知」是一件**可被判据与界面读到的事实**（数字仍然不编）。
    */
   costUnknown?: boolean;
@@ -116,7 +116,7 @@ export interface SessionCost {
    * 第 184 波（G4）：费用**未知**的调用次数（表外模型）。
    *
    * 为什么必须单独计数：`totalCost` 对这些调用只累加 0，于是 `checkLimits`
-   * （默认 $5/会话、$20/天）在这些调用上**不可能触发** —— 用户看到"花得很少"，
+   * （旧版默认 $5/会话、$20/天；现默认不限）在这些调用上**不可能触发** —— 用户看到"花得很少"，
    * 而真相是"有一部分算不出来"。有了这个计数，界面/日志才能如实说
    * 「本会话有 N 次调用的费用未知，成本上限可能未生效」。
    */
@@ -155,7 +155,7 @@ export interface CostTrackerConfig {
    *
    * "清空输入框"在设置页里的语义是**不限**。原来的类型是 `number | undefined`，
    * 而 `undefined` 的自有属性会被 `JSON.stringify` **丢掉** —— 于是落库对象里根本没有这个键，
-   * 重启时与默认值 merge（`{...DEFAULT_CONFIG.limits, ...saved}`）→ **$5 上限复活**，
+   * 重启时与默认值 merge（`{...DEFAULT_CONFIG.limits, ...saved}`）→ **默认上限复活**，
    * 而界面刚刚显示过"已保存"。
    *
    * `null` 是 JSON 里能表达的"显式无值"：它会被序列化、会被这里的 merge 保留，
@@ -178,9 +178,10 @@ const DEFAULT_CONFIG: CostTrackerConfig = {
   maxRecords: 10000,
   persist: true,
   limits: {
-    // E8: Default cost limits — degrade at 80%, stop at 100%
-    perSession: 5.0,  // $5 per session — degrade to cheaper model at $4
-    perDay: 20.0,     // $20 per day
+    // 默认不做任何费用限制；用户在设置里显式填写后才生效。
+    perSession: null,
+    perDay: null,
+    total: null,
   },
 };
 
@@ -455,7 +456,7 @@ export class CostTracker {
    *
    * 为什么必须有这个判据：改前表外模型 `calculateCost` 返回 `0`，于是
    * · 用量面板显示 **$0**（看起来"免费"）；
-   * · `checkLimits`（默认 $5/会话、$20/天）**永远不触发** ⇒ 成本闸门形同虚设。
+   * · `checkLimits`（旧版默认 $5/会话、$20/天；现默认不限）**永远不触发** ⇒ 成本闸门形同虚设。
    *
    * 数字仍然是 0（我们不编价格），但"未知"这个事实必须**可被判据与界面读到**。
    * 见过的表外模型会记进 `uncostedModels`，供一次性提醒与诊断使用。
