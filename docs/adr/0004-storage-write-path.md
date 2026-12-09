@@ -169,6 +169,20 @@ index / FTS / event = best-effort / async
 - 迁移时原地覆盖唯一一份日志；
 - 先把 `session_events` 搬走再决定它的权威归属。
 
+## 迁移压测（2026-12-09 本机）
+
+数据结构 = 真实主库 schema + 真实消息内容放大；`content.migrate` 对账全部通过。
+
+| 规模 | 消息 | tool_calls | 内容库 | 迁移耗时 |
+|---|---:|---:|---:|---:|
+| 本机真实历史 | 24,944 | 31,516 | — | 3.6 s |
+| 500k | 500,000 | 269,044 | 2.2 GB | 34.9 s（CLI）/ 45.6 s（安装版首启） |
+| 2M | 2,000,000 | 1,019,044 | 8.5 GB | 121 s |
+| 5M | 5,000,000 | 2,519,044 | 20.5 GB | 403 s |
+
+500k 安装版搜索回填实测 **507 s**，FTS 414,754 行；搜索回填是后台任务，不阻塞会话打开。
+5M 搜索回填按 500k 的 817 行/秒线性外推约 **85 分钟**——**大库首启后搜索会持续重建，但历史对话正文已可用**。
+
 ## Meta/content physical split（2026-12-09）
 
 `messages` / `tool_calls` / `attachments` 已拆到 `<dataRoot>/content/index.db`，默认启用；主库保留 sessions/projects/settings/events/审计等 meta。

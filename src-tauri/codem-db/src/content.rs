@@ -708,7 +708,16 @@ impl ContentEngine {
         // ③ 迁移前从主库读一次源指纹（只持有主库锁，读完即放）
         let source_before = Self::main_fingerprints(main)?;
 
-        // ④ 关外键 → BEGIN → 复制 → 对账 → 写标记 → COMMIT（失败则全部回滚）
+        // ④ 关外键 → 批量模式 → BEGIN → 复制 → 对账 → 写标记 → COMMIT（失败则全部回滚）
+        // 大批量导入时先关掉自动 checkpoint、降同步级别并移除二级索引：
+        // 5M 消息的 WAL 会到 10GB，逐页 checkpoint 和随机索引维护会把一次性迁移拖到 20 分钟。
+        // 这些设置只影响迁移窗口；失败/成功后都恢复，主库不参与。
+        self.bulk_prepare().map_err(|e| {
+            DbError::new(
+                e.code,
+                format!("内容库迁移：进入批量模式失败（未开始复制）：{}", e.message),
+            )
+        })?;
         self.set_foreign_keys(false)
             .map_err(|e| {
                 DbError::new(
@@ -718,6 +727,7 @@ impl ContentEngine {
             })?;
         let begun = self.import_begin();
         if let Err(e) = begun {
+            let _ = self.bulk_finish();
             let _ = self.set_foreign_keys(true);
             return Err(DbError::new(
                 e.code,
@@ -729,6 +739,8 @@ impl ContentEngine {
             for spec in TABLE_SPECS {
                 self.copy_table_from_main(main, spec)?;
             }
+            // 索引在复制完成后重建：复制期间不维护二级索引，避免 5M 行随机写放大。
+            self.recreate_indexes()?;
             // 对账：主库**现在**的指纹 vs 内容库**现在**的指纹
             let source_after = Self::main_fingerprints(main)?;
             let target = self.fingerprints()?;
@@ -806,11 +818,13 @@ impl ContentEngine {
                         format!("内容库迁移：提交失败（已回滚，主库未改动）：{}", e.message),
                     )
                 })?;
+                let _ = self.bulk_finish();
                 let _ = self.set_foreign_keys(true);
                 Ok(report)
             }
             Err(e) => {
                 let _ = self.import_rollback();
+                let _ = self.bulk_finish();
                 let _ = self.set_foreign_keys(true);
                 Err(DbError::new(
                     e.code,
@@ -821,6 +835,57 @@ impl ContentEngine {
                 ))
             }
         }
+    }
+
+    /// 迁移批量模式：关闭自动 checkpoint、降同步级别、移除二级索引。
+    ///
+    /// 只用于 `migrate_from_main` 的一次性复制窗口。失败/成功后 `bulk_finish` 恢复。
+    fn bulk_prepare(&self) -> DbResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE;\
+                 PRAGMA synchronous=OFF;\
+                 PRAGMA wal_autocheckpoint=0;\
+                 PRAGMA cache_size=-65536;\
+                 DROP INDEX IF EXISTS idx_messages_session;\
+                 DROP INDEX IF EXISTS idx_messages_session_ts;\
+                 DROP INDEX IF EXISTS idx_tool_calls_message;\
+                 DROP INDEX IF EXISTS idx_attachments_session;",
+            )
+            .map_err(DbError::from)
+        })
+    }
+
+    /// 迁移批量模式收尾：重建索引、恢复同步级别与自动 checkpoint。
+    fn bulk_finish(&self) -> DbResult<()> {
+        self.recreate_indexes()?;
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;\
+                 PRAGMA synchronous=NORMAL;\
+                 PRAGMA wal_autocheckpoint=1000;\
+                 PRAGMA cache_size=-2000;",
+            )
+            .map_err(DbError::from)
+        })?;
+        let _ = self.with_conn(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .map(|_| ())
+                .map_err(DbError::from)
+        });
+        Ok(())
+    }
+
+    fn recreate_indexes(&self) -> DbResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);\
+                 CREATE INDEX IF NOT EXISTS idx_messages_session_ts ON messages(session_id, timestamp, id);\
+                 CREATE INDEX IF NOT EXISTS idx_tool_calls_message ON tool_calls(message_id);\
+                 CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id);",
+            )
+            .map_err(DbError::from)
+        })
     }
 
     /// 切换本连接的 `PRAGMA foreign_keys`（迁移用；必须在事务之外调用）。
