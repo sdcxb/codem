@@ -1193,3 +1193,214 @@ const MIN_LOG_LINES_TO_COMPACT = 200;
 export async function __writeSessionLogForTests(sessionId: string, lines: string[]): Promise<void> {
   await writeFile(await sessionLogPath(sessionId), lines.join("\n") + "\n");
 }
+
+// ==========================================================================
+// v2 日志 / projector 数据契约（Phase 2 staging；尚未切生产写入）
+// ==========================================================================
+
+/**
+ * v2 是 `delta + snapshot` 的**纯数据契约**，当前生产仍写 v1 全量快照。
+ *
+ * 为什么不直接改 `LINE_VERSION`：v1 读取器不认 v2；在 projector、迁移和回滚
+ * 都验证通过前，生产写 v2 会让旧版本读不到会话。这里先把折叠/迁移做成
+ * 可测试的纯函数，接入时只替换写入器，读取器已经有明确语义。
+ */
+export const SESSION_LOG_V2_VERSION = 2;
+
+export type SessionLogV2DeltaField = "content" | "reasoning";
+
+export type SessionLogV2Record =
+  | {
+      v: typeof SESSION_LOG_V2_VERSION;
+      kind: "snapshot";
+      seq: number;
+      message: JsonlMessageRecord;
+    }
+  | {
+      v: typeof SESSION_LOG_V2_VERSION;
+      kind: "delta";
+      seq: number;
+      sessionId: string;
+      messageId: string;
+      field: SessionLogV2DeltaField;
+      text: string;
+    }
+  | {
+      v: typeof SESSION_LOG_V2_VERSION;
+      kind: "patch";
+      seq: number;
+      sessionId: string;
+      messageId: string;
+      patch: Partial<JsonlMessageRecord>;
+    }
+  | {
+      v: typeof SESSION_LOG_V2_VERSION;
+      kind: "tombstone";
+      seq: number;
+      sessionId: string;
+      messageId: string;
+    };
+
+export interface SessionLogV2Projection {
+  messages: JsonlMessageRecord[];
+  /** 已消费的最大 seq；空日志为 0。 */
+  cursor: number;
+}
+
+function isFiniteSeq(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isV2Record(value: unknown): value is SessionLogV2Record {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  if (rec.v !== SESSION_LOG_V2_VERSION || !isFiniteSeq(rec.seq)) return false;
+  switch (rec.kind) {
+    case "snapshot":
+      return !!rec.message && typeof (rec.message as { id?: unknown }).id === "string";
+    case "delta":
+      return (
+        typeof rec.sessionId === "string" &&
+        typeof rec.messageId === "string" &&
+        (rec.field === "content" || rec.field === "reasoning") &&
+        typeof rec.text === "string"
+      );
+    case "patch":
+      return typeof rec.sessionId === "string" && typeof rec.messageId === "string" && !!rec.patch;
+    case "tombstone":
+      return typeof rec.sessionId === "string" && typeof rec.messageId === "string";
+    default:
+      return false;
+  }
+}
+
+function cloneLogRecord(record: JsonlMessageRecord): JsonlMessageRecord {
+  return { ...record };
+}
+
+/**
+ * 把 v1 全量快照日志压成 v2 snapshot 序列。
+ *
+ * 这是**一次性迁移**的纯函数部分：同 id 后写者胜，墓碑保留为 tombstone。
+ * 不修改原数组，不读写磁盘；调用方负责把结果写到新文件并校验。
+ */
+export function compactLegacySessionLogToV2(
+  records: readonly (JsonlMessageRecord & { deleted?: boolean })[],
+): SessionLogV2Record[] {
+  const lastById = new Map<string, JsonlMessageRecord & { deleted?: boolean }>();
+  for (const record of records) {
+    if (record && typeof record.id === "string") lastById.set(record.id, record);
+  }
+  let seq = 0;
+  const out: SessionLogV2Record[] = [];
+  for (const record of lastById.values()) {
+    seq += 1;
+    if (record.deleted) {
+      out.push({
+        v: SESSION_LOG_V2_VERSION,
+        kind: "tombstone",
+        seq,
+        sessionId: record.sessionId,
+        messageId: record.id,
+      });
+      continue;
+    }
+    out.push({
+      v: SESSION_LOG_V2_VERSION,
+      kind: "snapshot",
+      seq,
+      message: cloneLogRecord(record),
+    });
+  }
+  return out;
+}
+
+/**
+ * 折叠 v2 日志。记录按 seq 排序；非法/低版本记录被忽略（由调用方诊断计数）。
+ *
+ * 缺 snapshot 的 delta 不猜默认正文——直接跳过，避免把损坏日志折叠成
+ * “看起来正常”的空消息。
+ */
+export function foldSessionLogV2(records: readonly unknown[]): SessionLogV2Projection {
+  const valid = records
+    .filter(isV2Record)
+    .map((record, index) => ({ record, index }))
+    .sort((a, b) => a.record.seq - b.record.seq || a.index - b.index);
+
+  const byId = new Map<string, JsonlMessageRecord>();
+  let cursor = 0;
+  for (const { record } of valid) {
+    cursor = Math.max(cursor, record.seq);
+    if (record.kind === "snapshot") {
+      byId.set(record.message.id, cloneLogRecord(record.message));
+      continue;
+    }
+    if (record.kind === "tombstone") {
+      byId.delete(record.messageId);
+      continue;
+    }
+    const current = byId.get(record.messageId);
+    if (!current) continue;
+    if (record.kind === "delta") {
+      const previous = record.field === "content" ? current.content : current.reasoning;
+      byId.set(record.messageId, {
+        ...current,
+        [record.field]: (typeof previous === "string" ? previous : "") + record.text,
+      });
+    } else {
+      byId.set(record.messageId, { ...current, ...record.patch, id: record.messageId });
+    }
+  }
+
+  return { messages: [...byId.values()], cursor };
+}
+
+/**
+ * 增量折叠：只消费 `seq > projection.cursor` 的记录。
+ *
+ * projector 用这个语义做幂等重放：崩溃后从 checkpoint 再跑一遍，
+ * 已消费的 seq 不会再叠加一次 delta。
+ */
+export function foldSessionLogV2Incremental(
+  records: readonly unknown[],
+  projection: SessionLogV2Projection,
+): SessionLogV2Projection {
+  const after = projection.cursor;
+  const byId = new Map(projection.messages.map((message) => [message.id, cloneLogRecord(message)]));
+  const valid = records
+    .filter(isV2Record)
+    .filter((record) => record.seq > after)
+    .map((record, index) => ({ record, index }))
+    .sort((a, b) => a.record.seq - b.record.seq || a.index - b.index);
+
+  let cursor = after;
+  for (const { record } of valid) {
+    cursor = Math.max(cursor, record.seq);
+    if (record.kind === "snapshot") {
+      byId.set(record.message.id, cloneLogRecord(record.message));
+      continue;
+    }
+    if (record.kind === "tombstone") {
+      byId.delete(record.messageId);
+      continue;
+    }
+    const current = byId.get(record.messageId);
+    if (!current) continue;
+    if (record.kind === "delta") {
+      const previous = record.field === "content" ? current.content : current.reasoning;
+      byId.set(record.messageId, {
+        ...current,
+        [record.field]: (typeof previous === "string" ? previous : "") + record.text,
+      });
+    } else {
+      byId.set(record.messageId, { ...current, ...record.patch, id: record.messageId });
+    }
+  }
+
+  return { messages: [...byId.values()], cursor };
+}
+
+/** 空 projector 状态。 */
+export function emptySessionLogV2Projection(): SessionLogV2Projection {
+  return { messages: [], cursor: 0 };
+}

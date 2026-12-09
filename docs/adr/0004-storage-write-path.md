@@ -120,6 +120,33 @@ index / FTS / event = best-effort / async
 - `src/test/message-port-coverage.test.ts::PC-4b` — 流式 0 次 FTS、定稿 1 次
 - `src/test/delegated-turn-persistence.test.ts::EXEC-1b` — 工具结果在边界进入 JSONL
 
+## Phase 2 staging（2026-12-09）
+
+生产仍写 v1 全量快照；v2 先以**纯数据契约**落地，避免在 projector/迁移/回滚未验证前改变磁盘格式：
+
+- `compactLegacySessionLogToV2()` — 把 v1 后写者胜日志压成 v2 snapshot/tombstone，保留 toolCalls/附件元数据/metadata
+- `foldSessionLogV2()` — 从 snapshot + delta + patch 折叠出最终消息与 cursor
+- `foldSessionLogV2Incremental()` — 只消费 `seq > cursor`，重放幂等
+- `SessionLogV2Record` / `SESSION_LOG_V2_VERSION`
+- `src/test/session-log-v2.test.ts` — 迁移、delta、seq 排序、墓碑、无 snapshot 的 delta、增量重放
+
+这部分的判据只证明**数据契约**；还没有接入生产写入器、读取器或 SQLite 迁移。
+
+## Migration runbook（一次性切 v2 时执行）
+
+1. **冻结写入**：停止新回合，等待 `flushSessionLogWrites()`；记录数据根、库、WAL、每个会话日志的摘要。
+2. **备份**：整组复制 `codem-db-rust.bin*` 与 `sessions/*.jsonl`，保留只读副本；不覆盖原文件。
+3. **离线转换**：对每个日志运行 `compactLegacySessionLogToV2()`，写到临时段；用 `foldSessionLogV2()` 对比 v1 后写者胜结果（正文、reasoning、toolCalls、附件元数据、metadata、hidden/trimmed、墓碑）。
+4. **影子 projector**：从临时段折叠到 side table/临时库，按会话比较消息数、id 集合、内容摘要、工具调用摘要；不一致即中止，不动生产。
+5. **切读**：feature flag 开启；读取优先 v2 段，v1 只读兜底；旧日志不删。
+6. **切写**：只有切读稳定后才写 v2 delta；保留 v1 写入开关一个版本。
+7. **回滚**：关 flag → 读回 v1；v2 临时段可丢弃；备份库不动。删除旧日志必须等到回滚窗口结束。
+
+禁止：
+- 在 v2 折叠结果未与 v1 逐会话比对前切换读取；
+- 迁移时原地覆盖唯一一份日志；
+- 先把 `session_events` 搬走再决定它的权威归属。
+
 ## Open decisions before Phase 2
 
 1. 权威日志是 per-session JSONL 还是 `session_events`；必须二选一或明确双权威。
