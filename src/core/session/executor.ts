@@ -16,6 +16,11 @@
 import type { LLMEngine } from "../llm";
 import type { LoopEvent } from "../llm/agentic-loop";
 import * as MessageStorage from "../storage/message";
+import {
+  bufferStreamingMessageUpdate,
+  flushAllStreamingMessageUpdates,
+  flushStreamingMessageUpdate,
+} from "../storage/message-write-buffer";
 import { reportPersistFailure } from "../storage/persist-failure";
 /* 工具调用/结果的落库语义与 Bot 子智能体路径共用**唯一实现**（见该文件头） */
 import {
@@ -24,6 +29,7 @@ import {
   persistToolCallSuccess,
 } from "./tool-call-persistence";
 import * as SessionStorage from "../storage/session";
+import { flushSessionLogWrites } from "../storage/session-jsonl";
 // 第 191 波：会话 → 项目根路径走**唯一实现**（安全模式的项目级覆盖按项目根路径存键）
 import { sessionProjectPath } from "../storage/session-project";
 /* 第 193 轮：前缀常量与回填判据共用一处定义（两处各写一遍，改的时候必漏一处） */
@@ -640,13 +646,13 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
         case "reasoning_delta":
           reasoningContent += event.text;
           ensureAssistantMessage();
-          MessageStorage.updateMessage(currentAssistantMsgId, { reasoning: reasoningContent });
+          bufferStreamingMessageUpdate(currentAssistantMsgId, { reasoning: reasoningContent });
           break;
 
         case "text_delta":
           assistantContent += event.text;
           ensureAssistantMessage();
-          MessageStorage.updateMessage(currentAssistantMsgId, { content: assistantContent });
+          bufferStreamingMessageUpdate(currentAssistantMsgId, { content: assistantContent });
           break;
 
         case "tool_start": {
@@ -672,7 +678,9 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
              * 落库动作（`args` 形状、`status`）走 `tool-call-persistence.ts` ——
              * 与 Bot 子智能体路径同一份实现，禁止在这里再写一套。
              */
-            persistToolCallStart(ensureAssistantMessage(), tc);
+            const messageId = ensureAssistantMessage();
+            persistToolCallStart(messageId, tc);
+            flushStreamingMessageUpdate(messageId);
           }
           break;
         }
@@ -700,6 +708,8 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
               toolCall: tc,
               result: event.result,
             });
+            // 工具结果已经进索引缓存；这时再 flush 才能让权威 JSONL 也带上结果。
+            flushStreamingMessageUpdate(currentAssistantMsgId);
           }
           break;
         }
@@ -713,6 +723,7 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
           if (tc) {
             /* 与 tool_start / tool_complete 同一份落库实现（空 id 的 LLM 级失败不落，见该文件头） */
             persistToolCallError(ensureAssistantMessage(), tc, err);
+            flushStreamingMessageUpdate(currentAssistantMsgId);
           }
           break;
         }
@@ -721,8 +732,10 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
           // 新迭代：finalize 上一个 assistant message，开启新的一条
           const iter = "iteration" in event ? event.iteration : 1;
           if (iter > 1 && currentAssistantMsgId) {
+            flushStreamingMessageUpdate(currentAssistantMsgId);
             MessageStorage.updateMessage(currentAssistantMsgId, {
               status: "done",
+              content: assistantContent,
               reasoning: reasoningContent || undefined,
             });
             /**
@@ -907,6 +920,7 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
      * 所以只有它补一条空 `assistant_text` 把自己钉住；有工具调用的空行由工具事件记账，不补。
      */
     if (currentAssistantMsgId) {
+      flushStreamingMessageUpdate(currentAssistantMsgId);
       MessageStorage.updateMessage(currentAssistantMsgId, {
         status: "done",
         content: assistantContent,
@@ -941,6 +955,24 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
           );
         }
       }
+    }
+
+    // 收尾兜底：本轮可能留下别的消息 id 的待写内容（例如中途换行后的旧 id）
+    flushAllStreamingMessageUpdates();
+    // 权威日志的 append 是异步队列；回合结束前等一次 sync_all，
+    // 让「这一轮已经落盘」成为可观察事实，而不是只排进队列。
+    try {
+      await flushSessionLogWrites(sessionId);
+    } catch (e) {
+      reportPersistFailure(
+        "executor.flushTurnLog",
+        e,
+        `会话 ${sessionId} 的回合结束时未能确认权威日志落盘；消息索引可能领先于日志`,
+        {
+          title: "存储：回合结束未能确认日志落盘",
+          consequence: "正常结束的内容可能仍只在内存/索引里；意外退出后可能丢失。",
+        },
+      );
     }
 
     // 如果用户正在查看这个会话，刷新消息列表
@@ -1145,6 +1177,32 @@ export async function executeSessionTurn(params: ExecuteSessionTurnParams): Prom
     };
   } catch (err: any) {
     console.error(`[SessionExecutor] Failed for session ${sessionId}:`, err);
+
+    /**
+     * 异常路径也必须收口：否则已产生的正文留在 buffer，
+     * assistant 行永远停在 status:"streaming"，300ms 后还会迟到写一次。
+     */
+    try {
+      flushAllStreamingMessageUpdates();
+      if (currentAssistantMsgId) {
+        MessageStorage.updateMessage(currentAssistantMsgId, {
+          status: "error",
+          content: assistantContent,
+          reasoning: reasoningContent || undefined,
+        });
+      }
+      await flushSessionLogWrites(sessionId);
+    } catch (settleError) {
+      reportPersistFailure(
+        "executor.exceptionFinalize",
+        settleError,
+        `会话 ${sessionId} 异常结束时未能把已产生的助手内容定稿`,
+        {
+          title: "存储：异常结束时助手内容未定稿",
+          consequence: "这一轮的已产生内容可能只留在内存，且消息状态可能停在 streaming。",
+        },
+      );
+    }
 
     // 通知编排器任务失败
     if (delegationTaskId) {

@@ -183,6 +183,34 @@ describe("写路径覆盖（rust 模式）", () => {
     expect(fts, "rust 引擎下 createMessage 必须把消息写进全文索引").toBeTruthy();
     expect(fts?.params).toMatchObject({ session_id: "s1", message_id: "n1", content: "迁移之后的消息也要能搜" });
   });
+
+  it("PC-4b: 流式中间态不写 FTS，定稿才写一次", async () => {
+    const port = portWithMessages([]);
+    const { createMessage, updateMessage } = await import("../core/storage/message");
+
+    createMessage(
+      { id: "stream-1", role: "assistant", content: "", timestamp: 11, status: "streaming" } as never,
+      "s1",
+    );
+    updateMessage("stream-1", { content: "半截正文" });
+    await settle();
+
+    expect(
+      port.__writes().filter((w) => w.command === "fts.upsert"),
+      "流式中间态写 FTS 只会阻塞单写者，且最终还要重写一遍",
+    ).toHaveLength(0);
+
+    updateMessage("stream-1", { status: "done", content: "最终正文" });
+    await settle();
+
+    const fts = port.__writes().filter((w) => w.command === "fts.upsert");
+    expect(fts, "定稿必须写一次全文索引").toHaveLength(1);
+    expect(fts[0]?.params).toMatchObject({
+      session_id: "s1",
+      message_id: "stream-1",
+      content: "最终正文",
+    });
+  });
 });
 
 describe("读路径覆盖（rust 模式）", () => {

@@ -2872,7 +2872,16 @@ function writeMessageIndex(message: Message, sessionId: string): void {
    * 所以先按两态把索引这件事做掉：端口在 → `fts.upsert`（Rust 侧同一套 bigram 切分）；
    * 端口不在 → 由下面旧库分支末尾那段插行（一个字节不变）。
    */
-  const ftsViaPort = indexFtsForMessageViaPort(sessionId, message);
+  /**
+   * 流式中间态不写全文索引。
+   *
+   * `status:"streaming"` 的消息会在 `text_delta` / `reasoning_delta` 上高频更新；
+   * 此时正文尚未定稿，写 FTS 既搜不到最终内容，又会把单写者队列堵住。
+   * 定稿 `done` / `error` 时 snapshot 已带最终正文，再一次性写入。
+   */
+  const ftsViaPort = message.status === "streaming" || message.content.trim().length === 0
+    ? false
+    : indexFtsForMessageViaPort(sessionId, message);
   /**
    * **附件也要在这里分流**（第 14 轮修正，真机数据缺口）。
    *
@@ -3210,7 +3219,19 @@ export function updateMessage(id: string, update: Partial<Message>): void {
    * `updateMessage(id, { reasoning })` 会被调用很多次 —— 每次都发一次 IPC
    * 去重写索引纯属浪费（P5 第 11 段）。
    */
-  if (sessionId && update.content !== undefined && snapshot) {
+  /**
+   * 流式中间态不写全文索引；定稿必须写。
+   *
+   * 只认 `content` 不够：中途定稿（iteration > 1）可能只传 `status:"done"`，
+   * 正文来自已 flush 的快照。因此 status 进入终态也要索引。
+   */
+  if (
+    sessionId &&
+    snapshot &&
+    snapshot.status !== "streaming" &&
+    snapshot.content.trim().length > 0 &&
+    (update.content !== undefined || update.status === "done" || update.status === "error")
+  ) {
     indexFtsForMessageViaPort(sessionId, snapshot);
   }
 

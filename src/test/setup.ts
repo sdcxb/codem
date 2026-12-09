@@ -3,7 +3,7 @@
  *
  * 第 18 轮起**不再初始化旧引擎（sql.js）** —— 见下面 `beforeEach` 的说明。
  */
-import { beforeEach, beforeAll, afterAll } from "vitest";
+import { beforeEach, beforeAll, afterAll, afterEach } from "vitest";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 
@@ -62,6 +62,16 @@ beforeEach(async () => {
 
   // 清空 localStorage（node 环境下没有它 —— 见文件头的 hasDom 说明）
   if (hasLocalStorage) localStorage.clear();
+});
+
+// 流式写入缓冲是模块级单例；一个用例异常退出时不能把待写内容漏到下一个用例。
+afterEach(async () => {
+  try {
+    const { __resetStreamingMessageBufferForTests } = await import("../core/storage/message-write-buffer");
+    __resetStreamingMessageBufferForTests();
+  } catch {
+    /* 个别 node-only 套件可能没有加载存储模块；清不掉也不该让 teardown 失败 */
+  }
 });
 
 // vitest worker teardown 竞态规避：重度日志测试（refactor-prompt-to-data /

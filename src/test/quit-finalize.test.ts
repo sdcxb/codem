@@ -33,6 +33,9 @@ describe("退出收尾必须真的执行（finalizeBeforeQuit）", () => {
     const end = body.indexOf("\n}\n");
     const fn = body.slice(0, end > 0 ? end : 2000);
     expect(fn, "必须排空权威日志的在途追加").toContain("flushSessionLogWrites()");
+    expect(fn, "必须同时排空流式消息缓冲（否则退出会丢最后一个 300ms 窗口）").toContain(
+      "flushAllStreamingMessageUpdates()",
+    );
     expect(fn, "必须停端口（port.stop() = 排空队列 + checkpoint）").toContain("shutdownRustStoragePort");
   });
 

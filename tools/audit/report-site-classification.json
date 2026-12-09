@@ -2,8 +2,8 @@
   "_note": "上报点分诊登记表（第 90 轮）。每条 = 一个 `report<Kind>` 调用点（key 为 `文件::area::#第几次出现`，由 tools/audit/scan-report-sites.mjs --json 的 `key` 字段给出，**别自己拼**）。`status: triaged` = 逐处看过并写了理由；`status: pending` = 还没逐处分诊（只记当前实际通道）。闸门 tools/audit/scan-report-sites.mjs --check 要求：新站点必须登记、kind 必须与实际一致、登记不许过期、`_counts` 必须与 `sites` 现算一致；pending 数量在用例里做**棘轮（只许降不许升）**。",
   "_how_to_triage": "真失败 ⇒ persist（写盘）/ action（功能没生效）；自检、普查、对账、自愈的**发现** ⇒ advisory —— ★ 但第 50 波起多一步：**先问「用户有没有可介入的动作」**。有（如凭据普查 ⇒ 轮换密钥）⇒ advisory（用户可见）；没有（已自动修好、要我们自己看）⇒ **只进日志**（console.log/warn，别进上报通道）。判完把这行改成 status: triaged + 一句真实理由（写清「为什么它不是另一种」）。★ 补站点后 `_counts` 一律**从 sites 现算**（第 188 波手写漏记 2 条 ⇒ 扫描 247 / 缓存 245 两个数字并存）。",
   "_counts": {
-    "total": 314,
-    "triaged": 314,
+    "total": 317,
+    "triaged": 317,
     "pending": 0
   },
   "sites": [
@@ -2195,6 +2195,27 @@
       "status": "triaged",
       "reason": "反馈写入抛错 ⇒ 未保存",
       "family": "前端 store 的读/写失败：历史读不出来（**本次读失败**）与消息/反馈写不进去（**写盘失败**）"
+    },
+    {
+      "site": "src/core/session/executor.ts::executor.flushTurnLog::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "回合结束等待权威 JSONL 落盘失败 ⇒ persist：正常结束的内容可能只在内存/索引里，意外退出会丢。",
+      "round": 257
+    },
+    {
+      "site": "src/core/session/executor.ts::executor.exceptionFinalize::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "异常结束时把已产生的助手内容定稿失败 ⇒ persist：消息可能停在 streaming 或正文未落盘。",
+      "round": 257
+    },
+    {
+      "site": "src/core/storage/message-write-buffer.ts::message.streamingBuffer::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "流式内容 flush 写盘失败 ⇒ persist：该窗口的正文尚未进入权威日志；下一次 flush/定稿会重试。",
+      "round": 257
     }
   ],
   "_families": {

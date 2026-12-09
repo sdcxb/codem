@@ -309,9 +309,34 @@ export function pendingAppendCount(sessionId?: string): number {
   return n;
 }
 
-/** 等待所有在途的追加写落盘 */
-export async function flushSessionLogWrites(): Promise<void> {
-  const all = [...pendingAppendsBySession.values()].flatMap((s) => [...s]);
+type SessionLogDrainHook = (sessionId?: string) => void;
+const sessionLogDrainHooks: SessionLogDrainHook[] = [];
+
+/** 供消息写入缓冲注册：flushSessionLogWrites 前先把待写内容交给 updateMessage。 */
+export function registerSessionLogDrainHook(hook: SessionLogDrainHook): void {
+  if (!sessionLogDrainHooks.includes(hook)) sessionLogDrainHooks.push(hook);
+}
+
+/**
+ * 等待在途追加写落盘。
+ *
+ * @param sessionId 只等这个会话；省略 = 等所有会话（退出/维护用）。
+ *
+ * 先跑 drain hooks：流式消息 buffer 是上层缓存，不先交给 updateMessage 的话，
+ * 这里只会等旧的 append，最后 300ms 的正文会漏掉。
+ */
+export async function flushSessionLogWrites(sessionId?: string): Promise<void> {
+  for (const hook of sessionLogDrainHooks) {
+    try {
+      hook(sessionId);
+    } catch (e) {
+      console.warn("[SessionJSONL] 日志 drain hook 失败（继续等已入队的 append）:", e);
+    }
+  }
+  const sets = sessionId === undefined
+    ? [...pendingAppendsBySession.values()]
+    : [pendingAppendsBySession.get(sessionId)].filter((s): s is Set<Promise<void>> => !!s);
+  const all = sets.flatMap((s) => [...s]);
   if (all.length === 0) return;
   await Promise.allSettled(all);
 }

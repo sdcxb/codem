@@ -176,7 +176,13 @@ export interface StorageDataPort {
    */
   query<T = unknown>(command: string, params?: Record<string, unknown>, page?: PageRequest): Promise<Page<T>>;
 
-  /** 单写事务内执行一批写命令（顺序保持，全成或全败） */
+  /**
+   * 顺序执行一批写命令。
+   *
+   * ⚠️ 当前宿主对每一步使用**独立事务**，失败即停（`storage.rs` 的 batch 语义），
+   * **不是跨命令的全成全败事务**。不要用它伪装跨库原子性；需要原子性的多步写入
+   * 必须由 Rust 侧单条命令或显式补偿承担。
+   */
   write(commands: Array<{ command: string; params?: Record<string, unknown> }>): Promise<{ written: number }>;
 
   /** 单条写命令（便捷形态） */

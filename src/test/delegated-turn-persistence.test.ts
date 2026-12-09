@@ -162,6 +162,108 @@ describe("后台会话每轮消息的持久化", () => {
     expect(result.success).toBe(true);
   });
 
+  it("EXEC-1b: 工具完成后的权威 JSONL 已带结果，不是只写进索引", async () => {
+    const engine = makeFakeEngine(SCRIPT);
+    await executeSessionTurn({
+      sessionId: SESSION_ID,
+      message: "把课题3 的材料读完并写确认文件",
+      cwd: "D:\\proj",
+      engine,
+    });
+    await flushSessionLogWrites();
+
+    const logPath = [...files.keys()].find((p) => p.endsWith(`${SESSION_ID}.jsonl`));
+    expect(logPath, "必须找到该会话的权威日志").toBeTruthy();
+    const records = (files.get(logPath!) ?? "")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const second = records
+      .filter((r) => (r.content || "").includes("已经拿到三个文件的内容"))
+      .at(-1);
+    expect(second, "第二轮助手消息必须进权威日志").toBeTruthy();
+    const write = (second.toolCalls ?? []).find((tc: any) => tc.tool === "write");
+    expect(write?.result ?? "", "工具结果必须在工具完成边界进入 JSONL，否则崩溃重建会丢").toContain(
+      "Successfully wrote",
+    );
+  });
+
+  it("EXEC-1c: 200 个 text_delta 不应变成 200 次消息索引写", async () => {
+    const deltas = Array.from({ length: 200 }, (_, i) => ({
+      type: "text_delta",
+      text: `片段${i} `,
+    }));
+    const engine = makeFakeEngine([
+      { type: "start", iteration: 1 },
+      ...deltas,
+      { type: "end", result: { reason: "done" } },
+    ]);
+    await executeSessionTurn({
+      sessionId: SESSION_ID,
+      message: "长回复",
+      cwd: "D:\\proj",
+      engine,
+    });
+    await flushSessionLogWrites();
+
+    const port = getStoragePort() as unknown as FakeStoragePort;
+    const upserts = port.__writes().filter((w) => w.command === "messages.upsert_index");
+    expect(upserts.length, `逐 delta 写索引会得到 ~200 次，实际 ${upserts.length}`).toBeLessThan(20);
+    const assistant = listMessages(SESSION_ID).find((m) => m.role === "assistant");
+    expect(assistant?.content, "最终正文必须完整落库").toContain("片段199");
+  });
+
+  it("EXEC-1d: engine 中途抛错也必须排空缓冲并把助手行定稿", async () => {
+    const engine = {
+      process: async function* () {
+        yield { type: "start", iteration: 1 };
+        yield { type: "text_delta", text: "已经产生的内容" };
+        throw new Error("provider down");
+      },
+    } as any;
+
+    const result = await executeSessionTurn({
+      sessionId: SESSION_ID,
+      message: "异常路径",
+      cwd: "D:\\proj",
+      engine,
+    });
+    await flushSessionLogWrites();
+
+    expect(result.success).toBe(false);
+    const { __pendingStreamingMessageCount } = await import("../core/storage/message-write-buffer");
+    expect(__pendingStreamingMessageCount(), "异常路径必须排空缓冲").toBe(0);
+    const assistant = listMessages(SESSION_ID).find((m) => m.role === "assistant");
+    expect(assistant?.content, "已产生的正文必须落盘").toContain("已经产生的内容");
+    expect(assistant?.status, "不许留下永远 streaming 的壳").not.toBe("streaming");
+  });
+
+  it("EXEC-1e: 多轮助手行在定稿时都进入 FTS（中途行不能漏）", async () => {
+    const engine = makeFakeEngine(SCRIPT);
+    await executeSessionTurn({
+      sessionId: SESSION_ID,
+      message: "把课题3 的材料读完并写确认文件",
+      cwd: "D:\\proj",
+      engine,
+    });
+    await flushSessionLogWrites();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const port = getStoragePort() as unknown as FakeStoragePort;
+    const assistants = listMessages(SESSION_ID).filter((m) => m.role === "assistant");
+    expect(assistants.length).toBe(2);
+    for (const message of assistants) {
+      const fts = port
+        .__writes()
+        .filter(
+          (w) =>
+            w.command === "fts.upsert" &&
+            (w.params as Record<string, unknown>)?.message_id === message.id,
+        );
+      expect(fts, `助手行 ${message.id} 必须进入 FTS（中途定稿也不能漏）`).toHaveLength(1);
+    }
+  });
+
   it("EXEC-2: 每一轮都不能出现「更新了不存在的消息」—— 消息 id 必须都在库里", async () => {
     const engine = makeFakeEngine(SCRIPT);
     await executeSessionTurn({

@@ -499,6 +499,8 @@ import { useSessionAutosave } from "./hooks/useSessionAutosave";
  */
 async function finalizeBeforeQuit(): Promise<void> {
   try {
+    const { flushAllStreamingMessageUpdates } = await import("./core/storage/message-write-buffer");
+    flushAllStreamingMessageUpdates();
     await flushSessionLogWrites();
   } catch {
     // `flushSessionLogWrites` 内部已自行上报失败；此处兜底防御（退出路径不能再抛）

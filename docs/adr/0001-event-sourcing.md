@@ -1,7 +1,7 @@
 # ADR-0001: 采用事件溯源作为会话存储架构
 
 **Date**: 2026-08-13
-**Status**: Accepted (Phase 1: Dual-write transition)
+**Status**: Superseded by ADR-0004 (Phase 1 dual-write shipped; Phase 2/3 not adopted)
 **Decision Maker**: Engineering Team
 
 ## Context
