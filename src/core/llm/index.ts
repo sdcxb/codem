@@ -196,7 +196,6 @@ import { getLang } from "../i18n/lang";
 import { getSettingJSON, setSettingJSON } from "../storage/settings";
 // 第 206 波：按模型归属路由（内置免费模型插件提供的模型 ⇒ 走 free-model 供应商）
 import { resolveModelSelection, routeProviderForModel } from "../free-model-plugin/model-index";
-import { getEventLog } from "../storage/event-log";
 import { extractJSON } from "./output-parser";
 import { resolveMaxOutputTokens } from "./model-output-limit";
 
@@ -2269,13 +2268,12 @@ Report earlier as well whenever a partial finding changes what that agent should
       status: "done",
     }, sessionId);
 
-    // C5: EventLog dual-write — user message for subagent session
-    try {
-      getEventLog().append(sessionId, "user_message", {
-        messageId: userMsgId,
-        content: cleanMessage,
-      });
-    } catch (e) { console.warn('[index.ts]', e) }
+    /**
+     * 用户消息事件由 `createMessage` 的唯一写入点
+     * `appendMessageTextEvent` 负责（按正文指纹去重）。
+     * 这里**不再**显式 `getEventLog().append("user_message")`：
+     * 那会让子智能体会话的每条用户消息留下两条事件，污染事件日志与回顾查询。
+     */
 
     /**
      * 冷启动/新建 Bot 会话的竞态：`createMessage` 已经把 user 消息写进权威日志/索引，
