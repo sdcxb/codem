@@ -17,6 +17,11 @@
 //!   codem-db-cli --db <path> batch '<[{"command":"…","params":{…}}]>'
 //!   codem-db-cli --db <path> commands
 //!   codem-db-cli --db <path> serve                     # 常驻：stdin 一行一条请求、stdout 一行一条应答
+//!   codem-db-cli --db <path> --search-db <path> invoke fts.search '{"query":"存储"}'
+//!
+//! `--search-db <path>`（可选）启用**拆分形态**：会话全文索引落在独立的 SQLite 文件里
+//! （`<dataRoot>/search/index.db`），主库的 `session_fts` **冻结不动**（回滚时继续可用）。
+//! 不传它 = 与拆分前逐字一致的单文件行为。详见 `codem_db::search` 模块头。
 //!
 //! `serve` 的请求/响应形状见 `codem_db::serve` 模块头（与 Tauri 的 `StorageReply` 逐字段对齐，
 //! 多带一个 `id`）。它存在的理由是**单写者**：常驻进程里只有一条连接，而 `invoke` 每次
@@ -53,7 +58,7 @@ use codem_db::{capabilities, dispatch, DbError, Engine};
 use serde_json::{json, Value};
 
 fn usage() -> &'static str {
-    "codem-db-cli --db <path> <init|health|integrity|checkpoint|counts|commands|invoke|batch|serve> [args]"
+    "codem-db-cli --db <path> [--search-db <path>] <init|health|integrity|checkpoint|counts|commands|invoke|batch|serve> [args]"
 }
 
 fn print_json(v: &Value) {
@@ -253,6 +258,7 @@ fn run(engine: &Engine, path: &str, rest: &[String]) -> Result<Value, DbError> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut db_path: Option<String> = None;
+    let mut search_db_path: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -265,6 +271,25 @@ fn main() -> ExitCode {
                         print_json(&json!({
                             "ok": false,
                             "error": error_json(&DbError::other("--db 需要一个路径")),
+                        }));
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            /*
+             * `--search-db <path>`：启用拆分形态（全文索引独立文件）。
+             *
+             * 缺省（不传）保持单文件行为 —— 这是**回滚路径**，契约测试与旧脚本
+             * 都依赖它；拆分是显式选择，不是隐式默认。
+             */
+            "--search-db" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => search_db_path = Some(p.clone()),
+                    None => {
+                        print_json(&json!({
+                            "ok": false,
+                            "error": error_json(&DbError::other("--search-db 需要一个路径")),
                         }));
                         return ExitCode::from(1);
                     }
@@ -293,12 +318,24 @@ fn main() -> ExitCode {
     // 第 19 轮：改用 `open_with_recovery` —— 库文件损坏时**先备份坏文件再重建**，
     // 并在响应里报出 `recovered_from`。CLI 与 Tauri 命令层共用这一条路径，
     // 所以契约测试（C28）验证的就是生产行为。
-    let (engine, recovered_from) = match Engine::open_with_recovery(&path) {
-        Ok(pair) => pair,
-        Err(e) => {
-            print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
-            return ExitCode::from(1);
-        }
+    //
+    // `--search-db`：拆分形态。**主库先开、搜索库后开**；搜索库损坏只备份它自己
+    // （`search_recovered_from`），主库不会被替换（见 `search.rs` 锁/生命周期纪律）。
+    let (engine, recovered_from, search_recovered_from) = match &search_db_path {
+        Some(search_path) => match Engine::open_with_search_recovery(&path, search_path) {
+            Ok((engine, recovery)) => (engine, recovery.main, recovery.search),
+            Err(e) => {
+                print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                return ExitCode::from(1);
+            }
+        },
+        None => match Engine::open_with_recovery(&path) {
+            Ok((engine, recovered)) => (engine, recovered, None),
+            Err(e) => {
+                print_json(&json!({ "ok": false, "path": path, "error": error_json(&e) }));
+                return ExitCode::from(1);
+            }
+        },
     };
 
     /*
@@ -374,6 +411,17 @@ fn main() -> ExitCode {
                         Value::String(backup.display().to_string()),
                     );
                     map.insert("recovered".to_string(), Value::Bool(true));
+                }
+                /* 搜索侧车被单独重建时同样必须报出来（它是缓存，但"丢过一次"是事实）。 */
+                if let Some(backup) = &search_recovered_from {
+                    map.insert(
+                        "search_recovered_from".to_string(),
+                        Value::String(backup.display().to_string()),
+                    );
+                    map.insert("search_recovered".to_string(), Value::Bool(true));
+                }
+                if let Some(sp) = &search_db_path {
+                    map.insert("search_db".to_string(), Value::String(sp.clone()));
                 }
             }
             print_json(&v);

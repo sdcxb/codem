@@ -31,6 +31,17 @@ export interface ServeClientOptions {
   bin: string;
   /** 库文件路径 */
   dbPath: string;
+  /**
+   * 可选：会话全文检索侧车路径（`<dataRoot>/search/index.db`）。
+   *
+   * 传了才给 CLI 加 `--search-db`（拆分形态：FTS 落在独立文件，主库 `session_fts`
+   * 冻结留作回滚）。**不传 = 与拆分前逐字一致的单文件行为** —— 纯增量开关，
+   * 现有调用方与测试不需要改。
+   *
+   * ⚠️ 启用它之前必须有一次 `search.backfill`（渲染侧维护流程）：侧车初始为空，
+   * 不回填会表现成"搜索搜不到历史"。这也是宿主默认不传它的原因。
+   */
+  searchDbPath?: string;
   /** 单次调用超时（默认 30s：含 VACUUM/rebuild 这类慢命令的历史读数） */
   timeoutMs?: number;
   /** 额外环境变量（测试用） */
@@ -68,12 +79,22 @@ export class ServeClient {
     if (this.child) return;
     const timeoutMs = this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     void timeoutMs;
-    const child = spawn(this.opts.bin, ["--db", this.opts.dbPath, "serve"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      // 纵深防御：索引进程不需要模型凭据，也不该能把它从 `/proc/<pid>/environ` 里读出来
-      env: withoutLlmEnv({ ...process.env, ...(this.opts.env ?? {}) }),
-    }) as ChildProcessWithoutNullStreams;
+    const child = spawn(
+      this.opts.bin,
+      [
+        "--db",
+        this.opts.dbPath,
+        // 拆分形态是**显式**选择：不传 searchDbPath 时参数列表与拆分前逐字相同
+        ...(this.opts.searchDbPath ? ["--search-db", this.opts.searchDbPath] : []),
+        "serve",
+      ],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        // 纵深防御：索引进程不需要模型凭据，也不该能把它从 `/proc/<pid>/environ` 里读出来
+        env: withoutLlmEnv({ ...process.env, ...(this.opts.env ?? {}) }),
+      },
+    ) as ChildProcessWithoutNullStreams;
     this.child = child;
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });

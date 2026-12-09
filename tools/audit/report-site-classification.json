@@ -2,8 +2,8 @@
   "_note": "上报点分诊登记表（第 90 轮）。每条 = 一个 `report<Kind>` 调用点（key 为 `文件::area::#第几次出现`，由 tools/audit/scan-report-sites.mjs --json 的 `key` 字段给出，**别自己拼**）。`status: triaged` = 逐处看过并写了理由；`status: pending` = 还没逐处分诊（只记当前实际通道）。闸门 tools/audit/scan-report-sites.mjs --check 要求：新站点必须登记、kind 必须与实际一致、登记不许过期、`_counts` 必须与 `sites` 现算一致；pending 数量在用例里做**棘轮（只许降不许升）**。",
   "_how_to_triage": "真失败 ⇒ persist（写盘）/ action（功能没生效）；自检、普查、对账、自愈的**发现** ⇒ advisory —— ★ 但第 50 波起多一步：**先问「用户有没有可介入的动作」**。有（如凭据普查 ⇒ 轮换密钥）⇒ advisory（用户可见）；没有（已自动修好、要我们自己看）⇒ **只进日志**（console.log/warn，别进上报通道）。判完把这行改成 status: triaged + 一句真实理由（写清「为什么它不是另一种」）。★ 补站点后 `_counts` 一律**从 sites 现算**（第 188 波手写漏记 2 条 ⇒ 扫描 247 / 缓存 245 两个数字并存）。",
   "_counts": {
-    "total": 318,
-    "triaged": 318,
+    "total": 319,
+    "triaged": 319,
     "pending": 0
   },
   "sites": [
@@ -1237,17 +1237,19 @@
     },
     {
       "site": "src/core/storage/bootstrap.ts::<动态>::#6",
-      "kind": "advisory",
+      "kind": "action",
       "status": "triaged",
-      "reason": "**发现 + 自愈**：新库关键表为空但旧库有数据 ⇒ 正在从旧库重建一次（第 90 轮从 action 改成 advisory：事实不是「操作没生效」，而是对账发现了不一致并且马上修）",
-      "family": "存储启动链路的失败与**发现**（流读失败、引擎未起、能力缺失、索引重建未完成、旧库迁移未完成）+ 一处已改为 advisory 的对账发现"
+      "reason": "搜索侧车回填失败 ⇒ action：历史搜索暂时不完整，用户可重试/重启；不伪装成“无结果”。",
+      "family": "存储启动链路的失败与**发现**（流读失败、引擎未起、能力缺失、索引重建未完成、旧库迁移未完成）+ 一处已改为 advisory 的对账发现",
+      "round": 259
     },
     {
       "site": "src/core/storage/bootstrap.ts::<动态>::#7",
-      "kind": "action",
+      "kind": "advisory",
       "status": "triaged",
-      "reason": "旧数据自动迁移未完成（旧库未动，下次重试）",
-      "family": "存储启动链路的失败与**发现**（流读失败、引擎未起、能力缺失、索引重建未完成、旧库迁移未完成）+ 一处已改为 advisory 的对账发现"
+      "reason": "新库关键表为空但旧库有数据 ⇒ advisory：自检发现并自动从旧库重建，用户无需操作。",
+      "family": "存储启动链路的失败与**发现**（流读失败、引擎未起、能力缺失、索引重建未完成、旧库迁移未完成）+ 一处已改为 advisory 的对账发现",
+      "round": 259
     },
     {
       "site": "src/core/storage/bootstrap.ts::storage.dataRoot::#1",
@@ -2223,6 +2225,13 @@
       "status": "triaged",
       "reason": "流式正文增量追加失败 ⇒ persist：该窗口的正文尚未进入权威日志；最终全量快照仍会兜底。",
       "round": 258
+    },
+    {
+      "site": "src/core/storage/bootstrap.ts::<动态>::#8",
+      "kind": "action",
+      "status": "triaged",
+      "reason": "旧数据自动迁移失败 ⇒ action：本次仍可用新库，但旧历史未搬入，下次启动重试。",
+      "round": 259
     }
   ],
   "_families": {

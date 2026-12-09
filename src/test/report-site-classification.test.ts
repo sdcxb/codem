@@ -135,7 +135,7 @@ describe("上报点分诊闸门（第 90 轮）", () => {
     const mustBeAdvisory = [
       "src/core/storage/maintenance.ts::maintenance.credentialCensus::#1",
       "src/core/storage/event-log.ts::<动态>::#1",
-      "src/core/storage/bootstrap.ts::<动态>::#6",
+      "src/core/storage/bootstrap.ts::<动态>::#7",
     ];
     for (const key of mustBeAdvisory) {
       const s = reg.sites.find((x) => x.site === key);

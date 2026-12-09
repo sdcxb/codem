@@ -704,6 +704,71 @@ export async function repairSearchIndexOnce(
     return { kind: "failed", error: e };
   }
 }
+
+/**
+ * 搜索侧车回填（拆库后的唯一一次性迁移）。
+ *
+ * - 只在 `search.health.mode === "search"` 时执行；单文件形态直接跳过。
+ * - 不写 `settings` 标记：状态在 `search/index.db` 的 `search_state`，删侧车即回滚。
+ * - `search.backfill` 是分批/可续的；这里循环到 done，失败不伪装成“没有历史”。
+ */
+export async function repairSearchStoreOnce(
+  label = "storage.search-backfill",
+): Promise<
+  | { kind: "skipped"; reason: string }
+  | { kind: "backfilled"; processed: number }
+  | { kind: "failed"; error: unknown }
+> {
+  if (!hasStoragePort()) return { kind: "skipped", reason: "端口未注册" };
+  const port = getStoragePort();
+  const data = port.data as unknown as {
+    command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+  };
+
+  let health: {
+    mode?: string;
+    fts_rows?: number;
+    backfill_done_at?: number | null;
+    backfill_cursor?: string | null;
+  };
+  try {
+    health = await data.command("search.health", {});
+  } catch {
+    // 老二进制没有 search.health：保持单文件行为，不是故障。
+    return { kind: "skipped", reason: "search.health 不可用（单文件引擎）" };
+  }
+  if (health.mode !== "search") {
+    return { kind: "skipped", reason: "单文件形态" };
+  }
+  if (health.backfill_done_at && (health.fts_rows ?? 0) > 0) {
+    return { kind: "skipped", reason: "搜索侧车已回填" };
+  }
+
+  let processed = 0;
+  try {
+    for (let i = 0; i < 40; i++) {
+      const res = await data.command<{
+        processed?: number;
+        done?: boolean;
+        has_more?: boolean;
+        failures?: string[];
+        cursor?: string | null;
+      }>("search.backfill", { limit: 100 });
+      processed += res?.processed ?? 0;
+      if ((res?.failures ?? []).length > 0) {
+        throw new Error(`搜索回填失败：${res.failures!.slice(0, 3).join("; ")}`);
+      }
+      if (res?.done) break;
+      if (!res?.has_more) break;
+    }
+    console.log(`[Storage] 搜索侧车回填完成：${processed} 个会话（分批）`);
+    return { kind: "backfilled", processed };
+  } catch (e) {
+    reportActionFailure(label, e, "搜索侧车回填未完成；搜索可能暂时不完整，下次启动会继续");
+    return { kind: "failed", error: e };
+  }
+}
+
 /**
  * 新库的"关键表"是否**全部为空**（消息 / 会话 / 事件 / 工具调用）。
  *

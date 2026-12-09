@@ -7,7 +7,7 @@
 //! - **安全边界**：见 `authorizer.rs`。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
@@ -16,6 +16,7 @@ use serde::Serialize;
 use crate::authorizer;
 use crate::error::{DbError, DbResult, ErrorCode};
 use crate::schema::{self, SchemaReport};
+use crate::search::{FtsTarget, SearchEngine};
 
 /// 单条语句的行数上限（Rust 侧硬上限；渲染侧分页请求也会被夹住）
 pub const MAX_ROWS_PER_QUERY: usize = 5_000;
@@ -47,6 +48,18 @@ pub struct Health {
     /// 这类失败**不许让打开失败**（库本身可能完全正常），但也**不许沉默**：
     /// 沉默会让调用方以为"这次的 WAL 检查通过了"，而实际它是没做。
     pub warning: Option<String>,
+    /// 全文索引当前落在哪个库：`"main"`（单文件/回滚形态）或 `"search"`（拆分形态）。
+    ///
+    /// 必须由 health 报出来：搜索"为什么搜不到历史"的第一个问题就是
+    /// "这次用的是哪个索引库"，而它由打开方式/环境开关决定，界面看不见。
+    pub fts_engine: &'static str,
+    /// 拆分形态下搜索侧车的路径（单文件形态为 `None`）
+    pub search_path: Option<String>,
+    /// 搜索侧车**损坏后重建**时保留的备份路径（`<库>.corrupt-<ts>`）
+    ///
+    /// 与主库的 `wal_backup_from` 同一纪律：发生过的事必须留下物证并报出来，
+    /// 哪怕它只是可重建的缓存 —— 否则"搜索索引丢过一次"永远查不到。
+    pub search_recovered_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,9 +68,30 @@ pub struct Integrity {
     pub detail: String,
 }
 
+/// 拆分形态下「打开时发生过损坏恢复」的两份物证（各自独立）。
+///
+/// 为什么不是一个 `Option<PathBuf>`：主库与搜索侧车是**两个文件**，它们可以
+/// 各自独立地损坏与被重建。合并成一个字段会让调用方无法回答"坏的是哪一个"，
+/// 而这两件事的处置完全不同（主库要重建索引并提示用户；侧车只是缓存丢了）。
+#[derive(Debug, Clone, Default)]
+pub struct Recovery {
+    /// 主库被备份并重建时的备份路径
+    pub main: Option<PathBuf>,
+    /// 搜索侧车被备份并重建时的备份路径
+    pub search: Option<PathBuf>,
+}
+
 pub struct Engine {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// 独立搜索索引库（`<dataRoot>/search/index.db`）。
+    ///
+    /// `None` = **单文件形态**：全文索引在主库 `session_fts` 里（拆分前的行为，
+    /// 也是 `CODEM_FTS_ENGINE=main` 的回滚形态）。`Some` = 拆分形态：
+    /// 六条 `fts.*` 命令经 [`Engine::fts_target`] 全部路由到它。
+    search: Option<Arc<SearchEngine>>,
+    /// 搜索侧车损坏恢复时保留的备份路径（见 [`Recovery::search`]）
+    search_recovered_from: Option<PathBuf>,
     opened_at: Instant,
     last_error_code: Mutex<Option<String>>,
     schema_report: SchemaReport,
@@ -456,7 +490,11 @@ fn move_as_backup(from: &Path, target: &Path) -> DbResult<PathBuf> {
 /// - **WAL / SHM 一起搬走**：损坏常常出在 WAL 里（半截事务）。只搬主文件会留下
 ///   `-wal`/`-shm`，新库打开时可能又把它当成自己的日志读进去 —— 那就是"重建了还是坏的"。
 /// - 改名失败（被占用/权限）→ 退回 `copy`，仍失败则如实报 IO 错误，**不假装成功**。
-fn backup_corrupt_file(path: &Path) -> DbResult<PathBuf> {
+///
+/// `pub(crate)`：搜索侧车（`search::SearchEngine::open_or_recover`）复用**同一套**
+/// 备份处置 —— 两份索引库的物证纪律不该有两份实现（一处改了另一处没跟上，
+/// 正是这个仓库反复抓到的漂移）。
+pub(crate) fn backup_corrupt_file(path: &Path) -> DbResult<PathBuf> {
     let stamp = backup_timestamp();
     let mut backup: Option<PathBuf> = None;
     for suffix in ["", "-wal", "-shm"] {
@@ -484,9 +522,11 @@ fn backup_corrupt_file(path: &Path) -> DbResult<PathBuf> {
 }
 
 impl Engine {
-    /// 打开（或新建）库：PRAGMA → 装安全边界 → schema/迁移
+    /// 打开（或新建）库：PRAGMA → 装安全边界 → schema/迁移。
+    ///
+    /// **单文件形态**（与拆分前逐字一致）：全文索引在主库 `session_fts` 里。
     pub fn open(path: impl AsRef<Path>) -> DbResult<Self> {
-        Self::open_inner(path.as_ref())
+        Self::open_inner(path.as_ref(), true)
     }
 
     /// **打开失败且属于"库损坏"时：备份坏文件、重建空库**（第 19 轮补的缺口）。
@@ -510,11 +550,81 @@ impl Engine {
     /// **调用方必须把这件事报出去**（渲染侧会据此写"索引需要重建"标记并提示用户），
     /// 悄悄恢复 = 用户永远不会知道自己丢过一次索引。
     pub fn open_with_recovery(path: impl AsRef<Path>) -> DbResult<(Self, Option<PathBuf>)> {
+        Self::open_with_recovery_inner(path.as_ref(), true)
+    }
+
+    /// 打开主库 + **独立搜索库**（拆分形态）；不做损坏恢复。
+    ///
+    /// ## 打开顺序（这是"侧车损坏不能污染主库"的结构性保证）
+    ///
+    /// **主库先开、搜索库后开**；搜索库打开失败时直接返回错误，主库连接随
+    /// `Engine` 一起被丢弃 —— 磁盘上的主库文件**一个字节都没被这个函数改动**。
+    /// 反过来（先开侧车再开主库）在"侧车能开、主库损坏"时会多做一次无用的侧车建库，
+    /// 更糟的是让调用方误以为拆分失败了。
+    ///
+    /// ## schema 开关
+    ///
+    /// 拆分形态下主库**不建也不清理** `session_fts`（`schema::apply(false)`）：
+    /// 老库那张表原样冻结，回滚（`CODEM_FTS_ENGINE=main`）时继续是生产表。
+    /// **绝不 DROP** —— 回滚能力就是这个函数与 `open_with_search_recovery` 存在的理由。
+    pub fn open_with_search(
+        path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+    ) -> DbResult<Self> {
+        let mut engine = Self::open_inner(path.as_ref(), false)?;
+        let search = SearchEngine::open(search_path.as_ref()).map_err(|e| {
+            DbError::new(
+                e.code,
+                format!(
+                    "搜索索引库打开失败（主库未被改动）：{}",
+                    e.message
+                ),
+            )
+        })?;
+        engine.search = Some(Arc::new(search));
+        Ok(engine)
+    }
+
+    /// 打开主库 + 搜索库，**两者各自独立地做损坏恢复**。
+    ///
+    /// 返回 `(engine, Recovery { main, search })`：两份备份路径分别如实回报。
+    /// 主库先恢复；主库恢复失败时不会碰搜索库。
+    pub fn open_with_search_recovery(
+        path: impl AsRef<Path>,
+        search_path: impl AsRef<Path>,
+    ) -> DbResult<(Self, Recovery)> {
         let path = path.as_ref().to_path_buf();
-        match Self::open_inner(&path) {
+        let (mut engine, main) = Self::open_with_recovery_inner(&path, false)?;
+        let (search, search_backup) =
+            SearchEngine::open_or_recover(search_path.as_ref()).map_err(|e| {
+                DbError::new(
+                    e.code,
+                    format!(
+                        "搜索索引库打开失败（主库已正常打开、未被改动）：{}",
+                        e.message
+                    ),
+                )
+            })?;
+        engine.search_recovered_from = search_backup.clone();
+        engine.search = Some(Arc::new(search));
+        Ok((
+            engine,
+            Recovery {
+                main,
+                search: search_backup,
+            },
+        ))
+    }
+
+    /// `open_with_recovery` 的**参数化内核**：`create_session_fts` 见 `schema::apply`。
+    fn open_with_recovery_inner(
+        path: &Path,
+        create_session_fts: bool,
+    ) -> DbResult<(Self, Option<PathBuf>)> {
+        match Self::open_inner(path, create_session_fts) {
             Ok(engine) => Ok((engine, None)),
             Err(e) if e.code == ErrorCode::Corrupt => {
-                let backup = backup_corrupt_file(&path)?;
+                let backup = backup_corrupt_file(path)?;
                 /*
                  * 第 47 轮补：在**建新库之前**抢救"项目 / 会话归属"。
                  *
@@ -522,23 +632,23 @@ impl Engine {
                  * 渲染侧重建索引时读它补 `project_id`（否则所有复活的会话都落到
                  * "全局项目"）。**失败不影响恢复** —— 见函数注释。
                  */
-                let salvaged = salvage_projects_from_corrupt(&backup, &path);
+                let salvaged = salvage_projects_from_corrupt(&backup, path);
                 if salvaged > 0 {
                     // 信息级：这是一件"抢救到了"的**好事**，不是错误
                     eprintln!(
                         "[codem-db] 损坏恢复：已从备份抢救 {salvaged} 个会话的项目归属 → {}",
-                        salvage_sidecar_path(&path).display()
+                        salvage_sidecar_path(path).display()
                     );
                 }
                 // 重建：坏文件已经改名走了，这里拿到的一定是全新库
-                let engine = Self::open_inner(&path)?;
+                let engine = Self::open_inner(path, create_session_fts)?;
                 Ok((engine, Some(backup)))
             }
             Err(e) => Err(e),
         }
     }
 
-    fn open_inner(path: &Path) -> DbResult<Self> {
+    fn open_inner(path: &Path, create_session_fts: bool) -> DbResult<Self> {
         let path = path.to_path_buf();
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -605,7 +715,7 @@ impl Engine {
         // === 安全边界 ===
         authorizer::install(&conn);
 
-        let mut schema_report = schema::apply(&conn)?;
+        let mut schema_report = schema::apply(&conn, create_session_fts)?;
 
         /*
          * 删除审计（第 31 轮事故）。
@@ -634,6 +744,8 @@ impl Engine {
         Ok(Self {
             path,
             conn: Mutex::new(conn),
+            search: None,
+            search_recovered_from: None,
             opened_at: Instant::now(),
             last_error_code: Mutex::new(None),
             schema_report,
@@ -646,6 +758,19 @@ impl Engine {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 独立搜索索引库（拆分形态）；`None` = 单文件形态（全文索引在主库）。
+    pub fn search_engine(&self) -> Option<&SearchEngine> {
+        self.search.as_deref()
+    }
+
+    /// FTS 命令的**唯一路由点**：六条 `fts.*` 命令都经它决定写/读哪个库。
+    pub fn fts_target(&self) -> FtsTarget<'_> {
+        match self.search.as_deref() {
+            Some(search) => FtsTarget::Search(search),
+            None => FtsTarget::Main(self),
+        }
     }
 
     pub fn schema_report(&self) -> &SchemaReport {
@@ -720,7 +845,7 @@ impl Engine {
     }
 
     pub fn health(&self) -> DbResult<Health> {
-        self.with_conn(|conn| {
+        let mut h = self.with_conn(|conn| {
             let page_count: i64 = conn
                 .query_row("PRAGMA page_count", [], |r| r.get(0))
                 .unwrap_or(0);
@@ -765,8 +890,29 @@ impl Engine {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 warning: self.preopen_warning.clone(),
+                // 下面三项在锁外被覆盖（拆分形态要读的是侧车，不能再持主库锁）
+                fts_engine: "main",
+                search_path: None,
+                search_recovered_from: self
+                    .search_recovered_from
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
             })
-        })
+        })?;
+        /*
+         * 拆分形态：`fts_module` 必须报**真正在用的那张表**（侧车的 session_fts），
+         * 否则 health 会恒报 "none"，把"索引到底在哪"这个最基本的诊断事实报错。
+         *
+         * ⚠️ 这里在 `with_conn` **返回之后**才去拿侧车锁：主库锁已经释放，
+         * 不可能出现「主库等侧车、侧车等主库」的环（见 `search.rs` 的锁纪律）。
+         */
+        if let Some(search) = self.search_engine() {
+            h.fts_engine = "search";
+            h.fts_module =
+                search.with_conn(|conn| schema::fts_module(conn)).unwrap_or_else(|_| "unknown".to_string());
+            h.search_path = Some(search.path().to_string_lossy().to_string());
+        }
+        Ok(h)
     }
 
     /// 完整性检查（迁移对账与"要不要重建索引"的判断依据）
@@ -783,12 +929,20 @@ impl Engine {
     }
 
     /// WAL checkpoint（不是整库导出：只把 WAL 里的页并回主库）
+    ///
+    /// 拆分形态下**两个库都做**：只 checkpoint 主库会让搜索侧车的 WAL 在退出后
+    /// 留一堆未合并的页（下次启动要多做一次恢复），而"checkpoint 成功"这句话
+    /// 就成了半句真话。顺序：主库先、侧车后，两次都是先释放前一把锁。
     pub fn checkpoint(&self) -> DbResult<()> {
         self.with_conn(|conn| {
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .map(|_| ())
                 .map_err(DbError::from)
-        })
+        })?;
+        if let Some(search) = self.search_engine() {
+            search.checkpoint()?;
+        }
+        Ok(())
     }
 
     /// 表行数（迁移对账用）

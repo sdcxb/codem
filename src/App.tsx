@@ -2138,6 +2138,7 @@ flushStreamBuffer(); // flush all on unmount
           // 独立于迁移标记：迁移幂等会跳过，这些用户否则永远拿不到修复。
           performance.mark('boot:fts-start');
           await (await import("./core/storage/bootstrap")).repairSearchIndexOnce();
+          await (await import("./core/storage/bootstrap")).repairSearchStoreOnce();
           performance.measure('boot:repairFts','boot:fts-start');
           // 旧库路径在这里解析一次并传入：让该函数的依赖显式可见（也便于测试替身）
           await importSettingsFromLegacyDb("storage.settings-import", await (await import("./core/storage/bootstrap")).legacyDbPath());

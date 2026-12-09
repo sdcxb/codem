@@ -49,6 +49,33 @@ pub fn table_count(conn: &Connection) -> DbResult<usize> {
     Ok(n as usize)
 }
 
+/// 会话全文检索表（`session_fts`）的 FTS5 建表 DDL。
+///
+/// ## 为什么抽成函数（而不是留在 `apply` 里）
+///
+/// 2026 起 FTS 可以落在**两个** SQLite 文件里：主库（单文件回滚形态）或
+/// `<dataRoot>/search/index.db`（拆分形态，见 `search.rs`）。两边必须是
+/// **逐字相同**的表结构，否则「把索引搬过去」与「查询同一张表」会得到两种语义 ——
+/// 而列定义的真源是 `sql/fts.json`（`tools/audit/gen-schema-sql.mjs` 守住列清单）。
+///
+/// 所以 DDL 只有这一份实现：主库的 `apply` 与侧车的 `SearchEngine::apply` 都调它。
+///
+/// `IF NOT EXISTS` 是刻意的：旧库里 `session_fts` 可能是 **FTS4**（sql.js 时代），
+/// 迁移期**不重建**已有表（`MATCH` 语法两边通用，重建会丢掉还能用的索引）。
+pub fn fts5_ddl() -> DbResult<String> {
+    let cols: serde_json::Value =
+        serde_json::from_str(FTS_JSON).map_err(|e| DbError::other(format!("fts.json 解析失败：{e}")))?;
+    let columns = cols
+        .get("columns")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DbError::other("fts.json 缺少 columns"))?;
+    // FTS5 的 UNINDEXED 与 FTS4 语法兼容；tokenize 也要用 fts5 的写法
+    Ok(format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5({});",
+        columns.replace("tokenize=unicode61", "tokenize='unicode61'")
+    ))
+}
+
 /// 当前 `session_fts` 使用的模块（诊断 + 迁移期只读判断）
 pub fn fts_module(conn: &Connection) -> DbResult<String> {
     let sql: Option<String> = conn
@@ -74,27 +101,22 @@ pub fn fts_module(conn: &Connection) -> DbResult<String> {
 }
 
 /// 应用 schema + 迁移（幂等；与渲染侧 `initDatabase()` 的 schema 部分等价）
-pub fn apply(conn: &Connection) -> DbResult<SchemaReport> {
+///
+/// `create_session_fts`：
+/// - `true` = **单文件形态**：主库里建 `session_fts`（与拆分前逐字一致）；
+/// - `false` = **拆分形态**：全文索引在 `<dataRoot>/search/index.db` 里，
+///   主库**不建也不清理** `session_fts` —— 老库那份表原样冻结，作为回滚
+///   （`CODEM_FTS_ENGINE=main`）时继续可用的生产表。**绝不 DROP**。
+pub fn apply(conn: &Connection, create_session_fts: bool) -> DbResult<SchemaReport> {
     let pre_existing_tables = table_count(conn)?;
     let fresh = pre_existing_tables == 0;
 
     conn.execute_batch(SCHEMA_SQL).map_err(DbError::from)?;
 
-    // FTS：只在缺失时创建（迁移期不动老库的 FTS4 表）
+    // FTS：只在缺失时创建（迁移期不动老库的 FTS4 表）；拆分形态下不碰主库这份
     let fts_before = fts_module(conn)?;
-    if fts_before == "none" {
-        let cols: serde_json::Value =
-            serde_json::from_str(FTS_JSON).map_err(|e| DbError::other(format!("fts.json 解析失败：{e}")))?;
-        let columns = cols
-            .get("columns")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| DbError::other("fts.json 缺少 columns"))?;
-        // FTS5 的 UNINDEXED 与 FTS4 语法兼容；tokenize 也要用 fts5 的写法
-        let ddl = format!(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5({});",
-            columns.replace("tokenize=unicode61", "tokenize='unicode61'")
-        );
-        conn.execute_batch(&ddl).map_err(DbError::from)?;
+    if create_session_fts && fts_before == "none" {
+        conn.execute_batch(&fts5_ddl()?).map_err(DbError::from)?;
     }
 
     /*

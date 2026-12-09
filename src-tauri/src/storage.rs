@@ -76,6 +76,46 @@ impl From<DbError> for StorageErrorPayload {
     }
 }
 
+/// 全文索引落点的默认值（第 230 轮）。
+///
+/// ## 为什么默认是 `true`（拆分）
+///
+/// 拆分的正确性依赖一次历史回填：侧车初始是空的，`search.backfill` 会把主库消息
+/// 逐会话重建进去。渲染侧启动已接 `repairSearchStoreOnce()`；回填期间搜索返回
+/// “索引重建中”，不会伪装成“没有结果”。主库 `session_fts` 保留，`CODEM_FTS_ENGINE=main`
+/// 可随时回滚。
+///
+/// - **默认 = 拆分**：升级后搜索走侧车；渲染侧必须先跑 `search.backfill`（App 启动已接）；
+/// - `CODEM_FTS_ENGINE=main` = 显式回滚到主库单文件；
+/// - `CODEM_FTS_ENGINE=search` = 显式启用拆分（与默认相同）。
+///
+/// 主库 `session_fts` 一直保留，所以切换/回滚都不需要迁移数据。
+pub const DEFAULT_SPLIT: bool = true;
+
+/// 环境变量：`CODEM_FTS_ENGINE=main|search`（也接受 single/split/0/1/false/true）。
+pub const FTS_ENGINE_ENV: &str = "CODEM_FTS_ENGINE";
+
+/// 本次进程是否启用拆分形态（全文索引独立文件）。
+///
+/// 未知取值按默认处理并打一行 stderr —— 拼错环境变量名/值不允许变成"静默切了一半"。
+pub fn fts_engine_split_enabled() -> bool {
+    match std::env::var(FTS_ENGINE_ENV) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => DEFAULT_SPLIT,
+            "main" | "single" | "0" | "false" => false,
+            "search" | "split" | "1" | "true" => true,
+            other => {
+                eprintln!(
+                    "[codem-db] 未知的 {FTS_ENGINE_ENV}={other}（可用：main/search），按默认（{}）处理",
+                    if DEFAULT_SPLIT { "search" } else { "main" }
+                );
+                DEFAULT_SPLIT
+            }
+        },
+        Err(_) => DEFAULT_SPLIT,
+    }
+}
+
 pub struct StorageState {
     /// 库文件路径（惰性打开时使用；诊断与迁移工具也要读它）
     path: PathBuf,
@@ -90,6 +130,13 @@ pub struct StorageState {
     /// 渲染侧必须知道这件事（写"索引需要重建"标记 + 提示用户）：
     /// 悄悄恢复等于用户永远不知道自己丢过一次索引。
     recovered_from: Mutex<Option<String>>,
+    /// 搜索侧车（`<dataRoot>/search/index.db`）若被单独重建，这里是它的备份路径。
+    ///
+    /// 与 `recovered_from` **分开记录**：主库恢复与"只是搜索缓存重建"是两件事，
+    /// 前者要提示用户重建索引，后者只需要在诊断里可见。合并会谎报严重程度。
+    search_recovered_from: Mutex<Option<String>>,
+    /// 侧车打开失败时的原因（此时已回落到主库单文件形态；**必须能说出来**）
+    search_open_error: Mutex<Option<String>>,
     /**
      * 库路径**是不是标准位置**（`%APPDATA%\com.codem.app`），以及若不是则为什么。
      *
@@ -109,6 +156,8 @@ impl StorageState {
             engine: Mutex::new(None),
             docs: Mutex::new(None),
             recovered_from: Mutex::new(None),
+            search_recovered_from: Mutex::new(None),
+            search_open_error: Mutex::new(None),
             db_path_standard: true,
             db_path_reason: None,
         }
@@ -147,30 +196,102 @@ impl StorageState {
         Ok(guard)
     }
 
+    /// 搜索侧车库的路径：`<dataRoot>/search/index.db`（与文档库同一层布局）。
+    pub fn search_path(&self) -> PathBuf {
+        self.data_root().join("search").join("index.db")
+    }
+
     /// 惰性打开引擎（幂等；已打开则直接复用）
     ///
     /// 第 19 轮：改用 `Engine::open_with_recovery` —— 库文件损坏时**先备份坏文件再重建**，
     /// 而不是让"本进程没有存储"。备份路径记在 state 里，由 `storage_health` 报给渲染侧。
+    ///
+    /// ## 全文索引落点（`CODEM_FTS_ENGINE`，第 230 轮）
+    ///
+    /// - 默认：**拆分形态**，全文索引写 `<dataRoot>/search/index.db`；
+    /// - `CODEM_FTS_ENGINE=main`：回滚到单文件形态（主库 `session_fts` 一直冻结保留，
+    ///   改回开关即可继续用，不需要迁移数据）。
+    ///
+    /// ⚠️ 拆分依赖**一次历史回填**（`search.backfill`，由渲染侧启动的
+    /// `repairSearchStoreOnce()` 驱动）：侧车初始为空，回填完成前 `search.health`
+    /// 会如实报 `fts_rows`/`backfill_done_at`，界面据此提示"索引重建中"，
+    /// 而不是把"还没回填"伪装成"没有历史"。
+    ///
+    /// 侧车打开失败时**回落**到主库单文件形态（而不是让整个存储不可用）：
+    /// 搜索是能力、不是数据；但失败原因会记进 `search_open_error` 并由 health 报出。
     fn engine(&self) -> Result<std::sync::MutexGuard<'_, Option<Engine>>, DbError> {
         let mut guard = self
             .engine
             .lock()
             .map_err(|_| DbError::new(codem_db::ErrorCode::Unavailable, "存储状态锁已中毒"))?;
         if guard.is_none() {
-            let (engine, recovered) = Engine::open_with_recovery(&self.path)?;
-            if let Some(backup) = recovered {
-                if let Ok(mut slot) = self.recovered_from.lock() {
-                    *slot = Some(backup.to_string_lossy().to_string());
+            let split = fts_engine_split_enabled();
+            let opened: Result<Engine, DbError> = if split {
+                let search_path = self.search_path();
+                match Engine::open_with_search_recovery(&self.path, &search_path) {
+                    Ok((engine, recovery)) => {
+                        self.record_recovery(recovery.main, recovery.search);
+                        Ok(engine)
+                    }
+                    Err(e) => {
+                        /*
+                         * 侧车不可用（权限/磁盘/路径问题）⇒ 回落单文件形态。
+                         *
+                         * 不回落的代价是"整个存储打不开"，而侧车只是缓存 ——
+                         * 那等于让一个可重建的索引把用户数据一起锁上。
+                         * 但**不许沉默**：原因写进 state，health 会报出来。
+                         */
+                        eprintln!(
+                            "[codem-db] 搜索侧车打开失败，已回落主库单文件形态：{}",
+                            e.message
+                        );
+                        if let Ok(mut slot) = self.search_open_error.lock() {
+                            *slot = Some(e.message.clone());
+                        }
+                        Engine::open_with_recovery(&self.path).map(|(engine, recovered)| {
+                            self.record_recovery(recovered, None);
+                            engine
+                        })
+                    }
                 }
-            }
-            *guard = Some(engine);
+            } else {
+                Engine::open_with_recovery(&self.path).map(|(engine, recovered)| {
+                    self.record_recovery(recovered, None);
+                    engine
+                })
+            };
+            *guard = Some(opened?);
         }
         Ok(guard)
+    }
+
+    /// 记住"哪个库被重建过"（主库与搜索侧车**分开**记）。
+    fn record_recovery(&self, main: Option<PathBuf>, search: Option<PathBuf>) {
+        if let Some(backup) = main {
+            if let Ok(mut slot) = self.recovered_from.lock() {
+                *slot = Some(backup.to_string_lossy().to_string());
+            }
+        }
+        if let Some(backup) = search {
+            if let Ok(mut slot) = self.search_recovered_from.lock() {
+                *slot = Some(backup.to_string_lossy().to_string());
+            }
+        }
     }
 
     /// 本次进程是否发生过损坏恢复（诊断/健康检查用）
     pub fn recovered_from(&self) -> Option<String> {
         self.recovered_from.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 搜索侧车是否被单独重建过（与主库恢复分开）
+    pub fn search_recovered_from(&self) -> Option<String> {
+        self.search_recovered_from.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 侧车打开失败的原因（已回落单文件形态时非空）
+    pub fn search_open_error(&self) -> Option<String> {
+        self.search_open_error.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -770,6 +891,20 @@ pub fn storage_health(state: State<'_, StorageState>) -> StorageReply {
                 if let Some(salvaged) = recovered_projects_cached(&backup) {
                     map.insert("recovered_projects".to_string(), salvaged);
                 }
+            }
+        }
+        /* 搜索侧车的两个事实（第 230 轮）：被重建过 / 打开失败已回落。
+         *
+         * 与主库恢复**分开报**：侧车是缓存，用户不需要为它重建索引；
+         * 但排查"搜索为什么不对"时，"这次用的是哪个库、有没有回落到单文件"是第一个问题。
+         * `fts_engine` / `search_path` 由引擎的 health 直接带上。 */
+        if let Value::Object(ref mut map) = v {
+            if let Some(backup) = state.search_recovered_from() {
+                map.insert("search_recovered".to_string(), Value::Bool(true));
+                map.insert("search_recovered_from".to_string(), Value::String(backup));
+            }
+            if let Some(err) = state.search_open_error() {
+                map.insert("search_open_error".to_string(), Value::String(err));
             }
         }
         Ok(v)

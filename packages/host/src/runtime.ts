@@ -154,7 +154,11 @@ export class HostRuntime {
     readonly config: HostConfig,
     private readonly deps: RuntimeDeps,
   ) {
-    this.client = new ServeClient({ bin: config.dbBin, dbPath: config.dbPath });
+    this.client = new ServeClient({
+      bin: config.dbBin,
+      dbPath: config.dbPath,
+      searchDbPath: join(config.dataHome, "search", "index.db"),
+    });
     this.transport = new NodeTransport(this.client, config.dbPath);
     this.llm = deps.llm !== undefined ? deps.llm : takeLlmConfigFromEnv(process.env);
     // hostId 只是"这台机器"的稳定标识（不是密钥）：数据根路径的短哈希足够，

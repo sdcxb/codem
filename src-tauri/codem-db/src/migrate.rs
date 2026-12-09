@@ -32,6 +32,8 @@ use serde_json::{json, Value};
 
 use crate::engine::Engine;
 use crate::error::{DbError, DbResult, ErrorCode};
+// `fts.*` 六条命令经 `FtsTarget` 路由：写到主库（单文件/回滚）还是搜索侧车（拆分）
+use crate::search::{FtsTarget, SearchEngine, IN_CHUNK};
 // `fts.upsert` 需要与仓储命令同一套可选整数解析（时间戳缺失时按 0 处理）
 use crate::repo::opt_i64;
 use crate::repo::{limit_of, opt_text, req_text};
@@ -756,6 +758,15 @@ pub fn digest_rows(p: &Value) -> DbResult<Value> {
 /// 注意 `session_fts` **没有外键级联**（虚拟表），所以消息删除后 FTS 行不会自动消失 ——
 /// 这正是渲染侧要写那套对齐逻辑的原因。
 pub fn fts_rebuild(engine: &Engine, p: &Value) -> DbResult<Value> {
+    match engine.fts_target() {
+        // 单文件/回滚形态：保持原有的「一个写事务里读完写完」（锁本来就只有一把）
+        FtsTarget::Main(_) => fts_rebuild_single_file(engine, p),
+        // 拆分形态：主库读 → 放锁 → 搜索库写（见 `fts_rebuild_split` 的锁纪律）
+        FtsTarget::Search(search) => fts_rebuild_split(engine, search, p),
+    }
+}
+
+fn fts_rebuild_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
     let session_id = req_text(p, "session_id")?;
     // 渲染侧日志里存在、必须保留的 id
     let keep: Vec<String> = match p.get("keep_ids") {
@@ -911,10 +922,216 @@ pub fn fts_rebuild(engine: &Engine, p: &Value) -> DbResult<Value> {
     })
 }
 
+/// 拆分形态的 `fts.rebuild`：**主库读 → 放锁 → 搜索库写**。
+///
+/// ## 为什么不是把单文件版本的事务换成"两个库的事务"
+///
+/// 跨库事务做不到（两个 SQLite 文件、两条连接），而「持着主库锁再去拿搜索库锁」
+/// 会引入锁环：另一条线程可能正在 `fts.search` 里持搜索库锁、等主库锁（读正文），
+/// 于是两边互等 —— 挂死的是整个存储线程。所以这里严格遵守 `search.rs` 的锁纪律：
+/// **每个阶段只持有一把锁，拿下一把之前先放掉上一把**。
+///
+/// ## 代价（如实说明）
+///
+/// 三次加锁之间库可能被别人改动（例如渲染侧同时 `fts.upsert`）。此时结果是
+/// 「按阶段 2 那一刻的 messages 重建，可能覆盖掉阶段 1 之后写进来的一行」——
+/// 这正是 `fts.rebuild` 的语义（"以 messages 为准对齐"），而且它是幂等的：
+/// 下一次 rebuild 会再次对齐。单文件形态保留单事务是刻意的（那里没有第二把锁）。
+fn fts_rebuild_split(
+    engine: &Engine,
+    search: &SearchEngine,
+    p: &Value,
+) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let keep: Vec<String> = match p.get("keep_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| DbError::invalid("keep_ids", "元素必须是字符串"))
+            })
+            .collect::<DbResult<Vec<_>>>()?,
+        Some(_) => return Err(DbError::invalid("keep_ids", "期望字符串数组")),
+    };
+    let keep_set: std::collections::HashSet<&String> = keep.iter().collect();
+
+    // ---- 阶段 1（只持搜索库锁）：现有索引行 + 内容长度快照 ----
+    let (fts_ids, indexed_len) = search.with_conn(|conn| {
+        let mut ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT message_id FROM session_fts WHERE session_id = ?1")
+                .map_err(DbError::from)?;
+            let rows = stmt
+                .query_map(params![session_id], |r| r.get::<_, Option<String>>(0))
+                .map_err(DbError::from)?;
+            for r in rows {
+                if let Some(id) = r.map_err(DbError::from)? {
+                    ids.push(id);
+                }
+            }
+        }
+        let mut lens: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT message_id, length(content) FROM session_fts WHERE session_id = ?1")
+                .map_err(DbError::from)?;
+            let rows = stmt
+                .query_map(params![session_id], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                    ))
+                })
+                .map_err(DbError::from)?;
+            for r in rows {
+                let (id, len) = r.map_err(DbError::from)?;
+                if let Some(id) = id {
+                    lens.insert(id, len.unwrap_or(0));
+                }
+            }
+        }
+        Ok((ids, lens))
+    })?;
+
+    // ---- 阶段 2（只持主库锁）：消息行 + 孤儿判定所需的"是否存在" ----
+    let (messages, existing) = engine.with_conn(|conn| {
+        let mut messages: Vec<(String, Option<String>, Option<String>, Option<i64>)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, content, role, timestamp FROM messages \
+                     WHERE session_id = ?1 AND hidden = 0 ORDER BY timestamp ASC",
+                )
+                .map_err(DbError::from)?;
+            let rows = stmt
+                .query_map(params![session_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })
+                .map_err(DbError::from)?;
+            for r in rows {
+                messages.push(r.map_err(DbError::from)?);
+            }
+        }
+        let existing = existing_message_ids(conn, &fts_ids)?;
+        Ok((messages, existing))
+    })?;
+
+    // ---- 阶段 3（只持搜索库锁）：与单文件版逐条同规则的删/写 ----
+    search.write_tx(|tx| {
+        // 1) 删孤儿：FTS 里有、但既不在 messages 也不在 keep 集合里的
+        let mut removed = 0usize;
+        for id in &fts_ids {
+            if keep_set.contains(id) {
+                continue;
+            }
+            if !existing.contains(id) {
+                tx.execute(
+                    "DELETE FROM session_fts WHERE session_id = ?1 AND message_id = ?2",
+                    params![session_id, id],
+                )
+                .map_err(DbError::from)?;
+                removed += 1;
+            }
+        }
+
+        // 2) 对齐内容（同一套"长度不符就重写"的判据）
+        let mut added = 0usize;
+        let mut refreshed = 0usize;
+        for (id, content, role, timestamp) in &messages {
+            if keep_set.contains(id) {
+                continue;
+            }
+            let tokenized = crate::fts::tokenize(content.as_deref().unwrap_or(""));
+            let want_len = tokenized.chars().count() as i64;
+            match indexed_len.get(id) {
+                Some(len) if *len == want_len => continue,
+                Some(_) => {
+                    tx.execute(
+                        "DELETE FROM session_fts WHERE session_id = ?1 AND message_id = ?2",
+                        params![session_id, id],
+                    )
+                    .map_err(DbError::from)?;
+                    tx.execute(
+                        "INSERT INTO session_fts (session_id, message_id, content, role, timestamp) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            session_id,
+                            id,
+                            tokenized,
+                            role.clone().unwrap_or_default(),
+                            timestamp.unwrap_or(0)
+                        ],
+                    )
+                    .map_err(DbError::from)?;
+                    refreshed += 1;
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO session_fts (session_id, message_id, content, role, timestamp) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            session_id,
+                            id,
+                            tokenized,
+                            role.clone().unwrap_or_default(),
+                            timestamp.unwrap_or(0)
+                        ],
+                    )
+                    .map_err(DbError::from)?;
+                    added += 1;
+                }
+            }
+        }
+
+        Ok(json!({ "removed": removed, "added": added, "refreshed": refreshed, "session_id": session_id }))
+    })
+}
+
+/// 主库里**真实存在**的 message id（分块 `IN` 查询，避免 SQLite 绑定参数上限）。
+///
+/// 与单文件版的 `SELECT COUNT(*) FROM messages WHERE id = ?1` 语义一致：
+/// **不看 hidden**（孤儿判定关心的是"这行还在不在"，不是"它可不可见"；
+/// 可见性由调用方的 `hidden = 0` 查询负责）。
+fn existing_message_ids(
+    conn: &Connection,
+    ids: &[String],
+) -> DbResult<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id FROM messages WHERE id IN ({ph})");
+        let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |r| r.get::<_, Option<String>>(0))
+            .map_err(DbError::from)?;
+        for r in rows {
+            if let Some(id) = r.map_err(DbError::from)? {
+                out.insert(id);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 删除会话的全部全文索引行（消息删除/会话删除时调用；虚拟表没有级联）
 pub fn fts_delete_session(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let target = engine.fts_target();
     let session_id = req_text(p, "session_id")?;
-    engine.write_tx(|tx| {
+    target.write_tx(|tx| {
         let n = tx
             .execute(
                 "DELETE FROM session_fts WHERE session_id = ?1",
@@ -944,6 +1161,7 @@ pub fn fts_delete_session(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// `content` 为空 → 只删不插（空正文没有任何可搜内容，留着空行只会制造
 /// "命中但正文是空"的假结果）。
 pub fn fts_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let target = engine.fts_target();
     let session_id = req_text(p, "session_id")?;
     let message_id = req_text(p, "message_id")?;
     let content = p.get("content").and_then(|x| x.as_str()).unwrap_or("");
@@ -955,7 +1173,7 @@ pub fn fts_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
     let timestamp = opt_i64(p, "timestamp")?.unwrap_or(0);
 
     let tokenized = crate::fts::tokenize(content);
-    engine.write_tx(|tx| {
+    let written = target.write_tx(|tx| {
         tx.execute(
             "DELETE FROM session_fts WHERE session_id = ?1 AND message_id = ?2",
             params![session_id, message_id],
@@ -971,7 +1189,8 @@ pub fn fts_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
         )
         .map_err(DbError::from)?;
         Ok(json!({ "written": 1, "message_id": message_id }))
-    })
+    })?;
+    Ok(written)
 }
 
 /// 从全文索引里移除若干消息（**消息删除/隐藏后调用** —— 虚拟表没有级联）。
@@ -980,6 +1199,7 @@ pub fn fts_upsert(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 按时间范围清理、压缩隐藏都要用它。少了这一步，`session_fts` 会留下
 /// **命中却打不开的孤儿行**（真机实测过 112 条）。
 pub fn fts_remove(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let target = engine.fts_target();
     let session_id = req_text(p, "session_id")?;
     let ids = p
         .get("ids")
@@ -999,7 +1219,7 @@ pub fn fts_remove(engine: &Engine, p: &Value) -> DbResult<Value> {
             "不能为空数组（必须显式给出要移除的目标）",
         ));
     }
-    engine.write_tx(|tx| {
+    target.write_tx(|tx| {
         let mut stmt = tx
             .prepare_cached("DELETE FROM session_fts WHERE session_id = ?1 AND message_id = ?2")
             .map_err(DbError::from)?;
@@ -1044,6 +1264,15 @@ pub const FTS_SEARCH_MAX: usize = 50;
 ///    ② 再用 `repo::cap_by_bytes` 实施 16 MiB 字节预算（与所有分页读共用一份实现）；
 ///    ③ `has_more` 从"硬编码 false"改成**如实**回答"还有没有更多"。
 pub fn fts_search(engine: &Engine, p: &Value) -> DbResult<Value> {
+    match engine.fts_target() {
+        // 单文件/回滚形态：一条 JOIN 查询（索引与正文在同一个库）
+        FtsTarget::Main(_) => fts_search_single_file(engine, p),
+        // 拆分形态：两阶段（搜索库查命中 → 主库补正文/标题），见下方说明
+        FtsTarget::Search(search) => fts_search_split(engine, search, p),
+    }
+}
+
+fn fts_search_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
     let session_id = opt_text(p, "session_id")?;
     let raw_query = req_text(p, "query")?;
     // 空查询 / 全是不可索引字符：明确报参数错误，**不要**退化成"匹配全表"
@@ -1124,6 +1353,170 @@ pub fn fts_search(engine: &Engine, p: &Value) -> DbResult<Value> {
     })
 }
 
+/// 拆分形态的 `fts.search`：**搜索库查命中 → 放锁 → 主库补正文/标题**。
+///
+/// ## 为什么必须两阶段（而不是 `ATTACH` 后一条 JOIN）
+///
+/// `ATTACH` 会把两个文件放进同一个连接/事务语义里：对侧车的写会和主库写共享
+/// 锁与 WAL 生命周期，等于把"拆开"的收益又还回去；而且 `PRAGMA foreign_keys`、
+/// authorizer、损坏恢复都会跨库耦合。两阶段只付一次额外的 id 查询。
+///
+/// ## 输出形状必须与单文件版**逐字段相同**
+///
+/// `items` / `has_more` / `limit` / `max_limit` / `next_cursor` / `scope` 一个不少；
+/// 每条 item 的 `message_id/role/timestamp/session_id/content/session_title` 同名同义。
+/// 关键语义（都与单文件版一致）：
+/// - **重复的 FTS 行分别成条**（不按 message_id 去重 —— 重复行是真实存在的
+///   索引形态，`rebuild_fts` 才有责任把它收敛）；
+/// - 主库里没有对应消息 ⇒ `content` 为 `""`（不是 null）；
+/// - 主库里没有对应会话 ⇒ `session_title` 为 `null`。
+///
+/// ## 排序
+///
+/// 侧车按 `timestamp` 排序后取前 `limit+1` 行（多取一行只为如实回答 `has_more`）。
+/// `timestamp` 相同的行在两阶段下可能换序（SQL 未定义 tie 顺序），这是已知且
+/// 可接受的差别：搜索结果是给人看的列表，不承诺 tie 稳定。
+fn fts_search_split(engine: &Engine, search: &SearchEngine, p: &Value) -> DbResult<Value> {
+    let session_id = opt_text(p, "session_id")?;
+    let raw_query = req_text(p, "query")?;
+    let expr = crate::fts::query_expr(&raw_query)
+        .ok_or_else(|| DbError::invalid("query", "查询词为空或全是不可索引字符"))?;
+    let limit = limit_of(p)?.min(FTS_SEARCH_MAX);
+    let desc = p.get("order").and_then(|x| x.as_str()) != Some("asc");
+
+    // ---- 阶段 1（只持搜索库锁）：命中行 ----
+    type Hit = (Option<String>, Option<String>, Option<i64>, Option<String>);
+    let hits: Vec<Hit> = search.with_conn(|conn| {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let sql = match &session_id {
+            Some(_) => format!(
+                "SELECT message_id, role, timestamp, session_id FROM session_fts \
+                 WHERE session_fts MATCH ?1 AND session_id = ?2 \
+                 ORDER BY timestamp {dir} LIMIT ?3"
+            ),
+            None => format!(
+                "SELECT message_id, role, timestamp, session_id FROM session_fts \
+                 WHERE session_fts MATCH ?1 ORDER BY timestamp {dir} LIMIT ?2"
+            ),
+        };
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Hit> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        };
+        // 多取一行用来**如实**回答 has_more（与单文件版同一策略）
+        let probe = (limit + 1) as i64;
+        let mut out = Vec::new();
+        match &session_id {
+            Some(sid) => {
+                let rows = stmt
+                    .query_map(params![expr, sid, probe], map_row)
+                    .map_err(DbError::from)?;
+                for r in rows {
+                    out.push(r.map_err(DbError::from)?);
+                }
+            }
+            None => {
+                let rows = stmt
+                    .query_map(params![expr, probe], map_row)
+                    .map_err(DbError::from)?;
+                for r in rows {
+                    out.push(r.map_err(DbError::from)?);
+                }
+            }
+        }
+        Ok(out)
+    })?;
+
+    let mut has_more = hits.len() > limit;
+    let hits: Vec<Hit> = if has_more {
+        hits[..limit].to_vec()
+    } else {
+        hits
+    };
+
+    // ---- 阶段 2（只持主库锁）：正文与会话标题 ----
+    let message_ids: Vec<String> = hits.iter().filter_map(|h| h.0.clone()).collect();
+    let session_ids: Vec<String> = hits.iter().filter_map(|h| h.3.clone()).collect();
+    let (contents, titles) = engine.with_conn(|conn| {
+        let contents = id_text_map(conn, "messages", "content", &message_ids)?;
+        let titles = id_text_map(conn, "sessions", "title", &session_ids)?;
+        Ok((contents, titles))
+    })?;
+
+    let mut items: Vec<Value> = hits
+        .iter()
+        .map(|(mid, role, ts, sid)| {
+            let content = mid
+                .as_ref()
+                .and_then(|m| contents.get(m))
+                .cloned()
+                .flatten()
+                .unwrap_or_default();
+            let session_title = sid
+                .as_ref()
+                .and_then(|s| titles.get(s))
+                .cloned()
+                .flatten();
+            json!({
+                "message_id": mid,
+                "role": role,
+                "timestamp": ts,
+                "session_id": sid,
+                "content": content,
+                "session_title": session_title,
+            })
+        })
+        .collect();
+    if crate::repo::cap_by_bytes(&mut items) {
+        has_more = true;
+    }
+    Ok(json!({
+        "items": items,
+        "has_more": has_more,
+        "limit": limit,
+        "max_limit": FTS_SEARCH_MAX,
+        "next_cursor": Value::Null,
+        "scope": session_id.unwrap_or_else(|| "<all>".to_string()),
+    }))
+}
+
+/// 按 id 批量取一张表的**单个文本列**（`id → Option<值>`；分块，避免绑定上限）。
+///
+/// 表名/列名来自本文件的字面量（不是参数），拼接安全；id 一律参数化绑定。
+fn id_text_map(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ids: &[String],
+) -> DbResult<std::collections::HashMap<String, Option<String>>> {
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    // 去重（重复的 FTS 行会让同一个 id 出现多次；分块查询里重复绑定纯属浪费）
+    let mut uniq: Vec<String> = ids.to_vec();
+    uniq.sort();
+    uniq.dedup();
+    for chunk in uniq.chunks(IN_CHUNK) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, \"{column}\" FROM \"{table}\" WHERE id IN ({ph})");
+        let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(DbError::from)?;
+        for r in rows {
+            let (id, value) = r.map_err(DbError::from)?;
+            out.insert(id, value);
+        }
+    }
+    Ok(out)
+}
+
 /// 从 `messages` 重建全文索引（迁移不搬 FTS 影子表，导入后调这个）
 ///
 /// ## 为什么不能 `INSERT ... SELECT content`（第 44 轮修掉的真机缺陷）
@@ -1152,6 +1545,15 @@ pub fn fts_search(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 顺带把"每次全表重写"改成"内容一致就跳过"（切分后的文本逐条比对）：
 /// 每次调用重写 100k 行是白写，而且会长时间占住单写者锁。
 pub fn rebuild_fts(engine: &Engine, p: &Value) -> DbResult<Value> {
+    match engine.fts_target() {
+        // 单文件/回滚形态：保留「整表对齐在一个写事务里」（锁本来就只有一把）
+        FtsTarget::Main(_) => rebuild_fts_single_file(engine, p),
+        // 拆分形态：搜索库快照 → 主库分页读 → 逐页写搜索库（见下方锁纪律）
+        FtsTarget::Search(search) => rebuild_fts_split(engine, search),
+    }
+}
+
+fn rebuild_fts_single_file(engine: &Engine, p: &Value) -> DbResult<Value> {
     let _ = p;
     engine.write_tx(|tx| {
         /*
@@ -1290,6 +1692,214 @@ pub fn rebuild_fts(engine: &Engine, p: &Value) -> DbResult<Value> {
             "skipped_null_id": skipped_null_id,
         }))
     })
+}
+
+/// 拆分形态的全库重建：**搜索库快照 → 主库分页读 → 逐页写搜索库 → 孤儿清理**。
+///
+/// ## 为什么必须分页 + 多次加锁（而不是一个跨库事务）
+///
+/// 跨库事务不存在；而"持主库锁流式读 10 万行、同时写搜索库"会同时持有两把锁，
+/// 与 `fts.search`（持搜索库锁查 FTS，再持主库锁读正文）形成锁环 ⇒ 挂死。
+/// 所以每次只持一把锁，按 `rowid` keyset 分页（不用 OFFSET：那是 O(n²) 的扫描）。
+///
+/// ## 与单文件版的语义对齐
+///
+/// - 「一致就跳过」的判据相同：**恰有一行且切分后内容相同**，否则先按
+///   `message_id` 全删再插一行（顺带把重复行收敛回一行）；
+/// - 孤儿清理相同：FTS 里有、但主库没有**可见** messages 行 ⇒ 删除
+///   （`NOT EXISTS` 的等价实现：先取"可见 id 集合"，再求差集，分块删）；
+/// - `message_id IS NULL` 的行也算孤儿（单文件版靠 `NOT EXISTS` 的三值逻辑删掉它们，
+///   这里显式删，语义一致且更直白）；
+/// - `messages.id IS NULL` 的行跳过并计数（`skipped_null_id`）。
+///
+/// ## 代价（如实说明）
+///
+/// 分页之间库可能被改（新消息写入）。这次重建以"主库当时的样子"为准做对齐，
+/// 之后写入的消息由 `fts.upsert` 正常进索引；重建本身幂等，重跑会再次对齐。
+fn rebuild_fts_split(engine: &Engine, search: &SearchEngine) -> DbResult<Value> {
+    // ---- 阶段 1（只持搜索库锁）：现有索引快照（id → (行数, 内容)）----
+    let existing: std::collections::HashMap<String, (usize, String)> = search.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT message_id, content FROM session_fts")
+            .map_err(DbError::from)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .map_err(DbError::from)?;
+        let mut m: std::collections::HashMap<String, (usize, String)> =
+            std::collections::HashMap::new();
+        for r in rows {
+            let (id, content) = r.map_err(DbError::from)?;
+            if let Some(id) = id {
+                let e = m.entry(id).or_insert((0, String::new()));
+                e.0 += 1;
+                e.1 = content.unwrap_or_default();
+            }
+        }
+        Ok(m)
+    })?;
+
+    // ---- 阶段 2/3：主库分页读 → 放锁 → 搜索库写 ----
+    const PAGE: i64 = 2_000;
+    let mut after_rowid: i64 = 0;
+    let mut indexed = 0usize;
+    let mut unchanged = 0usize;
+    let mut skipped_null_id = 0usize;
+    loop {
+        let page: Vec<(i64, Option<String>, String, Option<String>, Option<String>, Option<i64>)> =
+            engine.with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT rowid, id, session_id, content, role, timestamp FROM messages \
+                         WHERE hidden = 0 AND rowid > ?1 ORDER BY rowid ASC LIMIT ?2",
+                    )
+                    .map_err(DbError::from)?;
+                let rows = stmt
+                    .query_map(params![after_rowid, PAGE], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                        ))
+                    })
+                    .map_err(DbError::from)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(DbError::from)?);
+                }
+                Ok(out)
+            })?;
+        if page.is_empty() {
+            break;
+        }
+        after_rowid = page.last().map(|r| r.0).unwrap_or(after_rowid);
+
+        // 先在内存里按单文件版的判据决定「跳过 / 重写 / 新增」
+        let mut refreshed: Vec<(String, String, String, String, i64)> = Vec::new();
+        let mut added: Vec<(String, String, String, String, i64)> = Vec::new();
+        for (_rowid, id, session_id, content, role, timestamp) in page {
+            let Some(id) = id else {
+                skipped_null_id += 1;
+                continue;
+            };
+            let tokenized = crate::fts::tokenize(content.as_deref().unwrap_or(""));
+            let role = role.unwrap_or_default();
+            let timestamp = timestamp.unwrap_or(0);
+            match existing.get(&id) {
+                Some((1, c)) if c == &tokenized => {
+                    unchanged += 1;
+                    continue;
+                }
+                Some(_) => refreshed.push((id, session_id, tokenized, role, timestamp)),
+                None => added.push((id, session_id, tokenized, role, timestamp)),
+            }
+            indexed += 1;
+        }
+        if refreshed.is_empty() && added.is_empty() {
+            continue;
+        }
+        search.write_tx(|tx| {
+            for (id, session_id, tokenized, role, timestamp) in &refreshed {
+                tx.execute(
+                    "DELETE FROM session_fts WHERE message_id = ?1",
+                    params![id],
+                )
+                .map_err(DbError::from)?;
+                tx.execute(
+                    "INSERT INTO session_fts (message_id, session_id, content, role, timestamp) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, session_id, tokenized, role, timestamp],
+                )
+                .map_err(DbError::from)?;
+            }
+            for (id, session_id, tokenized, role, timestamp) in &added {
+                tx.execute(
+                    "INSERT INTO session_fts (message_id, session_id, content, role, timestamp) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, session_id, tokenized, role, timestamp],
+                )
+                .map_err(DbError::from)?;
+            }
+            Ok(())
+        })?;
+    }
+
+    // ---- 阶段 4：孤儿清理（需要"主库有没有这一行"这个事实，仍然一次只持一把锁）----
+    //
+    // `message_id IS NULL` 的行：单文件版靠 `NOT EXISTS (… m.id = session_fts.message_id …)`
+    // 的三值逻辑删掉它们（NULL 永远不匹配），这里显式删。
+    let mut orphans_removed = search.write_tx(|tx| {
+        tx.execute("DELETE FROM session_fts WHERE message_id IS NULL", [])
+            .map_err(DbError::from)
+    })?;
+    let fts_ids: Vec<String> = existing.keys().cloned().collect();
+    let mut visible: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in fts_ids.chunks(IN_CHUNK) {
+        let found = engine.with_conn(|conn| visible_message_ids(conn, chunk))?;
+        visible.extend(found);
+    }
+    let orphans: Vec<String> = fts_ids
+        .iter()
+        .filter(|id| !visible.contains(*id))
+        .cloned()
+        .collect();
+    for chunk in orphans.chunks(IN_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let removed = search.write_tx(|tx| {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("DELETE FROM session_fts WHERE message_id IN ({ph})");
+            tx.execute(&sql, params_from_iter(chunk.iter()))
+                .map_err(DbError::from)
+        })?;
+        orphans_removed += removed;
+    }
+
+    Ok(json!({
+        "indexed": indexed,
+        "unchanged": unchanged,
+        "orphans_removed": orphans_removed,
+        "skipped_null_id": skipped_null_id,
+    }))
+}
+
+/// 主库里**可见**（`hidden = 0`）的 message id（分块 `IN`，避免绑定参数上限）。
+fn visible_message_ids(
+    conn: &Connection,
+    ids: &[String],
+) -> DbResult<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id FROM messages WHERE hidden = 0 AND id IN ({ph})");
+        let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |r| r.get::<_, Option<String>>(0))
+            .map_err(DbError::from)?;
+        for r in rows {
+            if let Some(id) = r.map_err(DbError::from)? {
+                out.insert(id);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 库内实际存在、且允许导入的表（供迁移工具决定搬哪些）

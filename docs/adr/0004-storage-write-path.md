@@ -171,12 +171,17 @@ index / FTS / event = best-effort / async
 
 ## Physical split decision（2026-12-09）
 
-Phase 3 的搜索库拆分已做设计评审，但**本轮不实现**：
+搜索库拆分已实现并**默认启用**：
 
-- 结论是独立 `search/index.db` + 第二个 `Engine`，不是 ATTACH（ATTACH 共用同一把写锁，且 authorizer 禁止）。
-- 它必须和 log-first/projector 的目标迁移一起做，不能先拆库再迁日志（本 ADR 第 4 条）。
-- 预计 1,200–1,600 LOC + 一个版本 soak，且需要真实语料做中英文搜索 parity。
-- 触发条件仍是实测单写者争用；没有指标前只做接口预留，不动物理文件。
+- 独立 `<dataRoot>/search/index.db`，独立 `SearchEngine` 与写锁；主库 `session_fts` 保留冻结，供 `CODEM_FTS_ENGINE=main` 回滚。
+- 历史消息不靠拷贝旧 FTS：`search.backfill` 按 `messages` 逐会话重建；启动由 `repairSearchStoreOnce()` 分批调用，`search_state` 记录 cursor，删侧车即重置。
+- `search.health` 暴露路径、FTS 行数、backfill 进度；`fts.search` 两阶段查询保持输出形状与重复行语义。
+- 宿主 `codem-host` 也传 `search/index.db`；旧版 CLI 不传该参数时仍是单文件形态。
+- **meta/content 仍未物理拆分**。它们和消息/事件/设置强耦合，按 ADR 第 3 条要等 projector 目标迁移；本轮只拆派生搜索库。
+- **历史会话兼容**：主库 `messages`/`sessions` 原样保留，搜索侧车只从它们重建；JSONL 日志仍按 v1 快照 + v1 兼容 delta 读取。`CODEM_FTS_ENGINE=main` 立即回到主库 `session_fts`（冻结副本），不需要迁移/回滚数据库。
+- 旧日志中的纯 v1 快照无需迁移；含 delta 的日志可用 `migrateSessionLogToSnapshots()` 折叠成 v1 快照，但搜索拆库本身不依赖日志迁移。
+
+Phase 3 的搜索库拆分设计评审结论仍是：独立 `search/index.db` + 第二个 `Engine`，不是 ATTACH（共享同一把写锁且 authorizer 禁止）。
 
 ## Open decisions before Phase 2
 

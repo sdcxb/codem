@@ -24,6 +24,8 @@ pub mod migrate;
 pub mod memories;
 pub mod repo;
 pub mod schema;
+/// 会话全文检索侧车库（独立 SQLite，**可重建**）+ FTS 路由目标（见模块头）。
+pub mod search;
 /// 常驻 stdio 行协议（`codem-db serve`）：给 `codem-host` 这类长驻进程用。
 ///
 /// 与 `codem-db-cli` 的**一次一进程**相对：serve 里只有一条连接、一个 Engine，
@@ -136,6 +138,11 @@ pub const COMMANDS: &[&str] = &[
     "fts.search",
     "fts.upsert",
     "fts.remove",
+    // ===== 搜索侧车（拆分形态；独立库 `<dataRoot>/search/index.db`）=====
+    // `health` 回答：这次 FTS 落在哪个库（单文件形态也合法，报 mode=main）；
+    // `backfill` 逐会话 `fts.rebuild` 把历史消息补进侧车（可续跑、幂等）。
+    "search.health",
+    "search.backfill",
     // ===== 项目级文档索引（独立库 `documents/index.db`）=====
     // 登记在这里是为了让渲染侧命令字面量与白名单**双向可对账**（`check-command-parity`）；
     // 执行在宿主的文档引擎里（`StorageState::docs_engine()`），不在主库 dispatch。
@@ -293,6 +300,9 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "fts.search" => migrate::fts_search(engine, params),
         "fts.upsert" => migrate::fts_upsert(engine, params),
         "fts.remove" => migrate::fts_remove(engine, params),
+        // ===== 搜索侧车（拆分形态；单文件形态下两者都如实报 mode=main）=====
+        "search.health" => search::health_command(engine, params),
+        "search.backfill" => search::backfill(engine, params),
         // ===== 项目级文档索引（独立库；由宿主进程的 `docs::invoke` 执行）=====
         // 这些名字登记在白名单里是为了让渲染侧命令与 `COMMANDS` **双向可对账**
         // （`check-command-parity`），实际执行不经过这里 —— 它们走
