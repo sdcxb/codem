@@ -96,6 +96,22 @@ describe("GOAL-1 多阶段自动建目标 / 单阶段与问答不建", () => {
     expect(looksMultiPhaseRequest("解释一下这个函数为什么这么写？")).toBe(false);
     expect(looksMultiPhaseRequest("帮我看看这个报错怎么修")).toBe(false);
     expect(looksMultiPhaseRequest("重构一下这个文件")).toBe(false);
+    expect(
+      looksMultiPhaseRequest(
+        [
+          "请针对这份文档做以下修改：",
+          "1. 把开头改得更简洁",
+          "2. 第二段补充背景",
+          "3. 统一术语",
+          "4. 调整标题层级",
+          "5. 修正错别字",
+          "6. 精简重复句",
+          "7. 补一段结论",
+          "8. 最后通读一遍",
+        ].join("\n"),
+      ),
+      "单文档的 8 条编号修改意见不是多阶段工程任务，不能触发目标模式",
+    ).toBe(false);
   });
 
   it("规划器判 multi-phase ⇒ 建目标 + 里程碑计划 + 自动开始执行", async () => {

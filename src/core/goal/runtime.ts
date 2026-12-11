@@ -68,12 +68,19 @@ const FORCE_PATTERNS = [/按目标做/, /目标模式/, /里程碑/, /分阶段�
 const DISABLE_PATTERNS = [/不要目标/, /别拆目标/, /普通模式/, /单轮做/, /one-shot/i];
 /** 多交付物/跨模块任务的信号（保守；宁可漏判走单轮自主，也不要把问答拆成微步） */
 const MULTI_SIGNALS = [
-  /\b1[.、)]\s*[\s\S]{2,40}?\b2[.、)]/, // 用户自己列了编号清单
   /首先[\s\S]{0,200}?然后[\s\S]{0,200}?最后/,
   /分[两三四五六七八九十]*步/,
   /(迁移|重构|端到端|全链路|前后端|跨模块|多个模块|多阶段|里程碑)/,
   /(实现|新增|补上)[\s\S]{0,40}?(并且|同时|以及)[\s\S]{0,60}?(实现|新增|补上|改)/,
   /\bstep\s*1\b[\s\S]{0,200}\bstep\s*2\b/i,
+];
+/** 文档类修改：编号清单通常只是“逐条改措辞”，不是多阶段工程任务 */
+const DOC_EDIT_PATTERNS = [
+  /(文档|文章|稿件|稿子|润色|校对|修改意见|措辞|段落|章节|报告|README|说明书)/i,
+];
+/** 出现这些词才说明编号清单可能落在代码/系统改造上，而不是文档编辑 */
+const CODE_SCOPE_PATTERNS = [
+  /(代码|实现|接口|模块|测试|数据库|迁移|重构|前端|后端|编译|运行|部署|协议|链路)/i,
 ];
 /** 明显的纯问答（不问就不规划） */
 const QUESTION_PATTERNS = [/^(为什么|为什么\?|怎么|如何|什么是|解释|说明|讲讲|介绍|what|why|how|explain)/i];
@@ -92,13 +99,20 @@ export function looksMultiPhaseRequest(text: string): boolean {
   if (FORCE_PATTERNS.some((re) => re.test(value))) return true;
   if (QUESTION_PATTERNS.some((re) => re.test(value)) && value.length < 300) return false;
   /**
-   * 用户自己列了 3 条以上编号清单 ⇒ 这是**强信号**（比长度阈值可靠）：
-   * 它已经是被用户拆好的交付物列表，不需要我们猜。
+   * 用户列了 3 条以上编号清单**不再是充分条件**：
+   * “针对文档的 8 条修改意见”是单文档批量编辑，不是多阶段工程任务。
+   * 编号清单只有在同时出现真正的多阶段/代码范围信号时才进入规划。
    */
   const numberedItems = (value.match(/(?:^|[\s：:；;，,])\d[.、)]/g) ?? []).length;
-  if (numberedItems >= 3) return true;
-  const multi = MULTI_SIGNALS.some((re) => re.test(value));
-  if (!multi) return false;
+  const hasExplicitMulti = MULTI_SIGNALS.some((re) => re.test(value));
+  if (numberedItems >= 3) {
+    const docEdit = DOC_EDIT_PATTERNS.some((re) => re.test(value));
+    const codeScope = CODE_SCOPE_PATTERNS.some((re) => re.test(value));
+    if (docEdit && !codeScope && !hasExplicitMulti) return false;
+    if (!hasExplicitMulti) return false;
+    return true;
+  }
+  if (!hasExplicitMulti) return false;
   // 有信号才进入规划；短消息即使命中信号也再要一个长度下限，
   // 防「重构一下这个函数」被当成多阶段。
   return value.length >= 40 || FORCE_PATTERNS.some((re) => re.test(value));
