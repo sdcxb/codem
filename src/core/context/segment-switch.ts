@@ -279,13 +279,21 @@ export function buildSwitchHandoff(
    * 不阻断换段）。
    */
   notesDigest?: string,
+  /**
+   * 2026-12（P3 分页）：时间线过大时调用方只传**有界窗口**（最近 N 条），
+   * 这里显式接住两件"必须说真话"的读数：
+   * - `totalCount`：完整时间线条数（默认 = 传入窗口长度，小会话逐字不变）；
+   * - `paths`：完整时间线里**最早**的 8 条路径（调用方分页收集；默认从窗口抽）。
+   */
+  options?: { totalCount?: number; paths?: readonly string[] },
 ): string {
+  const totalCount = Number.isFinite(options?.totalCount) ? Math.max(0, Math.floor(Number(options?.totalCount))) : timeline.length;
   const userLines = timeline
     .filter((m) => m.role === "user")
     .slice(-HANDOFF_SECTION_MAX_ITEMS)
     .map((m) => `- ${clip(textOf(m))}`)
     .filter((line) => line !== "- ");
-  const paths = extractPathsFrom(timeline).slice(0, 8);
+  const paths = (options?.paths ?? extractPathsFrom(timeline)).slice(0, 8);
   const lastTs = timeline.length > 0 ? Number(timeline[timeline.length - 1].timestamp ?? 0) : 0;
 
   return [
@@ -298,7 +306,7 @@ export function buildSwitchHandoff(
     "- （无自动摘录：本段没有结构化的偏好记录）",
     "",
     "## Progress（Done / In progress / Blocked）",
-    `- 本段共 ${timeline.length} 条消息；换段后模型可见最近 ${keep.length} 条`,
+    `- 本段共 ${totalCount} 条消息；换段后模型可见最近 ${keep.length} 条`,
     "",
     "## Decisions（含 rejected）",
     "- （无自动摘录）",
@@ -310,7 +318,7 @@ export function buildSwitchHandoff(
     "- （无自动摘录：完成态判断不在本片）",
     "",
     "## Next step",
-    `- 继续当前任务；需要旧细节时用 thread_history_search / thread_history_read 回读（时间线共 ${timeline.length} 条）`,
+    `- 继续当前任务；需要旧细节时用 thread_history_search / thread_history_read 回读（时间线共 ${totalCount} 条）`,
     "",
     "## Where to look（锚点 + 关键词）",
     ...(paths.length > 0 ? paths.map((p) => `- ${p}`) : ["- （无自动摘录）"]),

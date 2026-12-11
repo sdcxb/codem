@@ -8,19 +8,25 @@
  * （`agentic-loop.ts` 的 P4 分支，用来决定要不要暴露 `read_attachment`）**又做了一次全量读**。
  * 一轮两次，且每个迭代都发生 —— 纯重复工作。
  *
- * ## 判据（驱动真实循环，数**真实存储调用次数**）
+ * ## 2026-12 根因修复后的口径
+ *
+ * `buildMessages` 不再全量读：它走 `listMessagesPage` 的**有界上下文窗口**。
+ * 本判据因此改成：全量 `listMessages` **0 次**，分页读每轮至少 1 次；
+ * 附件判定继续复用同一轮的窗口（PERF-2 的结果语义不变）。
+ *
+ * ## 判据
  *
  * | # | 判据 |
  * | --- | --- |
- * | PERF-1 | 一个迭代里 `listMessages` 只被调一次（修复前是 2 次） |
+ * | PERF-1 | 一个迭代里**全量** `listMessages` 0 次（分页读 > 0） |
  * | PERF-2 | 反向对照：`read_attachment` 的暴露判定**结果不许变**（文档附件 ⇒ true；图片/无 ⇒ false） |
  * | PERF-3 | 复用只在**同一轮**生效：下一轮必须重新读（不许拿陈旧消息） |
  *
  * ## 手法说明
  *
  * **不 mock 整个 `storage/message` 模块**（它的具名导出很多，mock 少一个就报
- * `No "xxx" export is defined on the mock`，越补越偏）。这里只 `vi.spyOn` **那一个单例方法**，
- * 计数 + 控制返回值 —— 其余模块行为保持真实。
+ * `No "xxx" export is defined on the mock`，越补越偏）。这里只 `vi.spyOn`
+ * **两个读方法**，计数 + 控制返回值 —— 其余模块行为保持真实。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
@@ -33,8 +39,33 @@ const SESSION = "test-perf-dedupe";
 const CWD = "C:\\perf-dedupe";
 
 const listMessagesCalls: string[] = [];
+const pageCalls: string[] = [];
 let storedMessages: any[] = [];
-let spy: ReturnType<typeof vi.spyOn> | null = null;
+let fullSpy: ReturnType<typeof vi.spyOn> | null = null;
+let pageSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+/** 与 `listMessagesPage` 同契约的最小分页实现（keyset + 升序 + hasMore/total） */
+function pageOf(
+  rows: any[],
+  opts: { limit: number; beforeTimestamp?: number; beforeId?: string },
+) {
+  const visible = rows.filter((r) => Number(r.hidden ?? 0) !== 1);
+  const candidates =
+    opts.beforeTimestamp === undefined
+      ? visible
+      : visible.filter((r) => {
+          const ts = Number(r.timestamp ?? 0);
+          const id = String(r.id ?? "");
+          return ts < opts.beforeTimestamp! || (ts === opts.beforeTimestamp && id < opts.beforeId!);
+        });
+  const items = candidates.slice(-Math.max(1, Math.floor(opts.limit)));
+  return {
+    items,
+    hasMore: candidates.length > items.length,
+    oldestTimestamp: items.length > 0 ? Number(items[0].timestamp ?? 0) : null,
+    total: visible.length,
+  };
+}
 
 class ScriptedProvider {
   id = "perf-provider";
@@ -54,6 +85,7 @@ class ScriptedProvider {
 async function driveOneTurn(sessionId: string, messages: any[]) {
   storedMessages = messages;
   listMessagesCalls.length = 0;
+  pageCalls.length = 0;
   const loop = new AgenticLoop(new ScriptedProvider() as any, createDefaultToolRegistry(), {
     maxIterations: 1,
     model: "perf-model",
@@ -67,29 +99,39 @@ async function driveOneTurn(sessionId: string, messages: any[]) {
 describe("第 184 波 · 每轮消息读取去重（G7）", () => {
   beforeEach(() => {
     listMessagesCalls.length = 0;
+    pageCalls.length = 0;
     const storage: any = MessageStorage;
-    spy = vi.spyOn(storage, "listMessages").mockImplementation((sid: string) => {
+    fullSpy = vi.spyOn(storage, "listMessages").mockImplementation((sid: string) => {
       listMessagesCalls.push(sid);
       return storedMessages;
     });
+    pageSpy = vi.spyOn(storage, "listMessagesPage").mockImplementation(
+      async (sid: string, opts: any) => {
+        pageCalls.push(sid);
+        return pageOf(storedMessages, opts);
+      },
+    );
   });
 
   afterEach(() => {
-    spy?.mockRestore();
-    spy = null;
+    fullSpy?.mockRestore();
+    pageSpy?.mockRestore();
+    fullSpy = null;
+    pageSpy = null;
   });
 
-  it("PERF-1: 一个迭代里消息列表只被全量读一次（修复前是两次）", async () => {
+  it("PERF-1: 一个迭代里**全量**读 0 次（buildMessages 只走有界分页）", async () => {
     await driveOneTurn(SESSION, [{ id: "m1", role: "user", content: "你好", timestamp: 1, hidden: false }]);
-    const forSession = listMessagesCalls.filter((s) => s === SESSION);
+    const full = listMessagesCalls.filter((s) => s === SESSION);
+    const paged = pageCalls.filter((s) => s === SESSION);
     expect(
-      forSession.length,
-      `同一轮里全量 listMessages 调了 ${forSession.length} 次 —— ` +
-        `buildMessages 与 checkHasDocumentAttachment 各读一次是重复工作（本波修的就是它）`,
-    ).toBe(1);
+      full.length,
+      `同一轮里全量 listMessages 调了 ${full.length} 次 —— buildMessages 必须只走分页读`,
+    ).toBe(0);
+    expect(paged.length, "每轮至少要从存读取一次有界窗口").toBeGreaterThan(0);
   });
 
-  it("PERF-2 反向对照：附件判定结果不变（文档附件 ⇒ true；图片/无 ⇒ false）", () => {
+  it("PERF-2 反向对照：附件判定结果不变（文档附件 ⇒ true；图片/无 ⇒ false）", async () => {
     const loop: any = new AgenticLoop(new ScriptedProvider() as any, createDefaultToolRegistry(), {
       maxIterations: 1,
       model: "perf-model",
@@ -97,7 +139,7 @@ describe("第 184 波 · 每轮消息读取去重（G7）", () => {
     });
 
     storedMessages = [{ id: "m1", role: "user", content: "你好", timestamp: 1, hidden: false }];
-    expect(loop.checkHasDocumentAttachment(SESSION), "没有附件 ⇒ false（read_attachment 被隐藏）").toBe(false);
+    expect(await loop.checkHasDocumentAttachment(SESSION), "没有附件 ⇒ false（read_attachment 被隐藏）").toBe(false);
 
     storedMessages = [
       {
@@ -109,7 +151,7 @@ describe("第 184 波 · 每轮消息读取去重（G7）", () => {
         attachments: [{ type: "file", name: "a.ts" }],
       },
     ];
-    expect(loop.checkHasDocumentAttachment(SESSION), "有文档附件 ⇒ true（read_attachment 暴露）").toBe(true);
+    expect(await loop.checkHasDocumentAttachment(SESSION), "有文档附件 ⇒ true（read_attachment 暴露）").toBe(true);
 
     storedMessages = [
       {
@@ -121,18 +163,22 @@ describe("第 184 波 · 每轮消息读取去重（G7）", () => {
         attachments: [{ type: "image", name: "a.png" }],
       },
     ];
-    expect(loop.checkHasDocumentAttachment(SESSION), "图片不算文档附件（既有语义不许变）").toBe(false);
+    expect(await loop.checkHasDocumentAttachment(SESSION), "图片不算文档附件（既有语义不许变）").toBe(false);
   });
 
   it("PERF-3: 复用只在**同一轮**生效 —— 下一轮必须重新读（不许吃陈旧消息）", async () => {
     await driveOneTurn(SESSION, [{ id: "m1", role: "user", content: "第一轮", timestamp: 1, hidden: false }]);
-    const first = listMessagesCalls.filter((s) => s === SESSION).length;
+    const firstFull = listMessagesCalls.filter((s) => s === SESSION).length;
+    const firstPaged = pageCalls.filter((s) => s === SESSION).length;
     await driveOneTurn(SESSION, [
       { id: "m1", role: "user", content: "第一轮", timestamp: 1, hidden: false },
       { id: "m2", role: "assistant", content: "新消息", timestamp: 2, hidden: false },
     ]);
-    const second = listMessagesCalls.filter((s) => s === SESSION).length;
-    expect(first, "第一轮读一次").toBe(1);
-    expect(second, "第二轮也必须读一次（缓存不许跨轮存活）").toBe(1);
+    const secondFull = listMessagesCalls.filter((s) => s === SESSION).length;
+    const secondPaged = pageCalls.filter((s) => s === SESSION).length;
+    expect(firstFull, "第一轮不许全量读").toBe(0);
+    expect(secondFull, "第二轮同样不许全量读").toBe(0);
+    expect(firstPaged, "第一轮读一次有界窗口").toBeGreaterThan(0);
+    expect(secondPaged, "第二轮也必须重新读（缓存不许跨轮存活）").toBeGreaterThan(0);
   });
 });

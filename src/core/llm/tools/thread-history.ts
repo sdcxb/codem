@@ -178,7 +178,7 @@ function resultTextOfCall(call: ToolCallLike): string {
 }
 
 /** 检索命中的标签（模型据此判断命中在哪一段） */
-function hitTag(hit: ReturnType<typeof searchHistoryFor>[number]): string {
+function hitTag(hit: Awaited<ReturnType<typeof searchHistoryFor>>[number]): string {
   if (hit.matchField === "content") return "content";
   return hit.toolName ? `${hit.matchField}:${hit.toolName}` : hit.matchField;
 }
@@ -239,11 +239,11 @@ Use thread_history_read with an id (or a segment number) to read the original.`,
         segmentFilter = Math.floor(raw);
       }
 
-      let hits: ReturnType<typeof searchHistoryFor>;
-      let diagnostics: ReturnType<typeof segmentDiagnostics>;
+      let hits: Awaited<ReturnType<typeof searchHistoryFor>>;
+      let diagnostics: Awaited<ReturnType<typeof segmentDiagnostics>>;
       try {
-        hits = searchHistoryFor(ctx.sessionId, query, limit, segmentFilter);
-        diagnostics = segmentDiagnostics(ctx.sessionId);
+        hits = await searchHistoryFor(ctx.sessionId, query, limit, segmentFilter);
+        diagnostics = await segmentDiagnostics(ctx.sessionId);
       } catch (e) {
         return {
           title: "thread_history_search",
@@ -374,11 +374,13 @@ if a result was spilled to a file, the full text is read back from that locator.
         ? Math.min(Math.max(Math.floor(rawMaxChars), 200), READ_MAX_CHARS)
         : READ_DEFAULT_MAX_CHARS;
 
-      let window: ReturnType<typeof readHistoryFor>;
-      let diagnostics: ReturnType<typeof segmentDiagnostics>;
+      let window: Awaited<ReturnType<typeof readHistoryFor>>;
+      let diagnostics: Awaited<ReturnType<typeof segmentDiagnostics>>;
       try {
-        window = id ? readHistoryFor(ctx.sessionId, id, before, after) : readSegmentFor(ctx.sessionId, segmentSeq, READ_SEGMENT_MAX_MESSAGES);
-        diagnostics = segmentDiagnostics(ctx.sessionId);
+        window = id
+          ? await readHistoryFor(ctx.sessionId, id, before, after)
+          : await readSegmentFor(ctx.sessionId, segmentSeq, READ_SEGMENT_MAX_MESSAGES);
+        diagnostics = await segmentDiagnostics(ctx.sessionId);
       } catch (e) {
         return {
           title: "thread_history_read",
@@ -516,9 +518,9 @@ how many tool results each segment holds.`,
     async execute(_args, ctx: ToolContext): Promise<ToolExecuteResult> {
       if (!ctx.sessionId) return noSession("thread_segment_list");
 
-      let result: ReturnType<typeof segmentsFor>;
+      let result: Awaited<ReturnType<typeof segmentsFor>>;
       try {
-        result = segmentsFor(ctx.sessionId);
+        result = await segmentsFor(ctx.sessionId);
       } catch (e) {
         return {
           title: "thread_segment_list",

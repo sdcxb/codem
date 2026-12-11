@@ -227,7 +227,7 @@ describe("CACHE-1：换段不破坏系统提示的稳定前缀", () => {
     const before = stablePrefix(engine.buildSystemPrompt(sessionId, undefined, "C:\\work"));
     expect(before).toContain("CACHE1_STABLE_PLATFORM");
 
-    const switched = performSegmentSwitch(sessionId, { keepCount: 20, now: 9_999 });
+    const switched = await performSegmentSwitch(sessionId, { keepCount: 20, now: 9_999 });
     expect(switched.switched, "前提：真的发生了一次换段").toBe(true);
 
     const after = stablePrefix(engine.buildSystemPrompt(sessionId, undefined, "C:\\work"));
@@ -356,7 +356,7 @@ describe("CMP-P-1：首轮压力含 system + tools（拿不到工具表要如实
     } as never);
   }
 
-  it("CMP-P-1：固定夹具下首轮压力含 system + tools；去掉工具定义 ⇒ 明显偏低", () => {
+  it("CMP-P-1：固定夹具下首轮压力含 system + tools；去掉工具定义 ⇒ 明显偏低", async () => {
     const tracker = getTokenTracker();
     tracker.reset();
     tracker.setContextWindow(WINDOW);
@@ -457,7 +457,7 @@ describe("CMP-P-1：首轮压力含 system + tools（拿不到工具表要如实
     expect(basis!.toolCount, "toolCount 必须是本轮实际发送的那张表（不是 0）").toBeGreaterThan(0);
   });
 
-  it("CMP-P-1（缺工具表）：拿不到工具时显式标 toolsIncluded=false 并打一次性日志（不许静默）", () => {    const tracker = getTokenTracker();
+  it("CMP-P-1（缺工具表）：拿不到工具时显式标 toolsIncluded=false 并打一次性日志（不许静默）", async () => {    const tracker = getTokenTracker();
     tracker.reset();
     tracker.setContextWindow(WINDOW);
     const loop = pressureLoop() as unknown as {
@@ -517,7 +517,7 @@ describe("PERF-1：5000 条记忆的检索/索引有界", () => {
     }
   }
 
-  it("PERF-1a：5000 条（各不同 key）⇒ search 扫 ≤n、索引生成 ≤3n，宽松墙钟 <2s", () => {
+  it("PERF-1a：5000 条（各不同 key）⇒ search 扫 ≤n、索引生成 ≤3n，宽松墙钟 <2s", async () => {
     const svc = new MemoryService();
     seedPerfEntries(svc, 5_000, false);
     const ctx = injectionScopeContext(PROJ, SESSION_PERF);
@@ -548,7 +548,7 @@ describe("PERF-1：5000 条记忆的检索/索引有界", () => {
     expect(promptMs, "宽松墙钟（同上）").toBeLessThan(2_000);
   });
 
-  it("PERF-1b：800 条同 key（旧实现 O(n²)=11 万+ 对）⇒ 冲突比较 ≤n，且仍能报出冲突", () => {
+  it("PERF-1b：800 条同 key（旧实现 O(n²)=11 万+ 对）⇒ 冲突比较 ≤n，且仍能报出冲突", async () => {
     const svc = new MemoryService();
     seedPerfEntries(svc, 800, true);
     const ctx = injectionScopeContext(PROJ, SESSION_PERF);

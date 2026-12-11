@@ -1,0 +1,525 @@
+/**
+ * 亮色 v4 · 暖纸工作台（light-only）
+ *
+ * ## 为什么单独一个文件
+ *
+ * 亮色这一档要换的不只是颜色：画布/侧栏/内容面/卡片是**四张纸**，各自有圆角、发丝线与留白，
+ * 而 `unslop-v2.css` 的几何是暗色与亮色共用的。把几何写进覆盖层会同时改到暗色；
+ * 写进令牌文件又会被 Batch 0 的「令牌文件不许出现 radius/space/fs」判据拦下。
+ * 所以：**令牌文件只放颜色，本文件只放亮色几何与结构覆盖**，并在 `main.tsx` 最后加载。
+ *
+ * ## 作用域（硬约束，判据 `light-v2-visual-contract.test.ts` 守）
+ *
+ * 本文件每条选择器都必须以 `:root[data-ui="v2"][data-theme="light"]` 开头：
+ *   · 暗色档（`[data-theme="dark"]` 或没有 `data-theme`）**一个声明都不会命中**；
+ *   · 关闭 v2（`?ui=v1`）时同样零命中 —— 回退档与未引入本文件逐像素一致。
+ *
+ * ## 颜色纪律
+ *
+ * 本文件**不写任何颜色字面量**：只用 `var(--ui-*)` 与 `color-mix(… var(--ui-*) …)`。
+ * 颜色真相源是 `src/core/theme/unslop-tokens.css` 的亮色块（暖纸四档）。
+ *
+ * ## 几何口径
+ *
+ * 壳层 16px（`--light-shell-radius`）、内容大纸 22px（`--light-sheet-radius`）、
+ * 右栏卡片 12px（`--light-card-radius`）、输入卡 16px（沿用 `calc(var(--radius-lg) + 2px)`，
+ * 与 `styles.css` 里已有的一档同源）。都写成 calc 表达式而不是新刻度，`radius-raw` 门禁才放行。
+ *
+ * ## 索引
+ *
+ *   1. 亮色几何令牌 + 排版刻度
+ *   2. 画布与四张纸（外壳 / 侧栏 / 内容大纸 / 右栏）
+ *   3. 聊天头（52px / 15px 标题 / 紧凑 pill）
+ *   4. 正文阅读列（828 / 14px / 1.7）
+ *   5. Composer（16px / 白面 / 32px 主控件 / 底部留白）
+ *   6. 右栏：分段页签 + 「当前会话」卡 + 变更卡 + 紧凑空态
+ *   7. 左栏：32px 行 / 淡紫选中 / 大写字距小节标签 / 工具行卡片
+ */
+
+/* ========== 1. 亮色几何令牌 + 排版刻度 ========== */
+
+/*
+ * 只定义**亮色专用**的几何取值。不用 `--radius-*` 命名是为了不跟全局刻度抢名字：
+ * 这里量的是「这张纸多大圆角」，不是「控件圆角刻度」。
+ *
+ * `--fs-2xs` 从 v2 覆盖层的 12px 收到 11px：亮色档的 meta（时间、计数、路径、kicker）
+ * 需要更紧的刻度；仍乘 `--ui-font-scale`，设置里的字号缩放照常生效。
+ */
+:root[data-ui="v2"][data-theme="light"] {
+  --light-shell-radius: calc(var(--radius-lg) + 2px);
+  --light-sheet-radius: calc(var(--radius-xl) + 2px);
+  --light-card-radius: calc(var(--radius-md) + 2px);
+  --light-reading-max: calc(var(--reading-column) + var(--space-4));
+  --fs-2xs: calc(11px * var(--ui-font-scale));
+}
+
+/* ========== 2. 画布与四张纸 ========== */
+
+/* 画布：暖灰，露在四张纸之间。标题栏同一层色，让窗口顶部与画布连成一片。 */
+:root[data-ui="v2"][data-theme="light"] .app-content {
+  gap: var(--space-4);
+  padding: var(--space-4);
+  background: var(--ui-bg);
+}
+
+:root[data-ui="v2"][data-theme="light"] .titlebar {
+  background: var(--ui-bg);
+  /* 保留 1px 边框占位（否则标题栏高度会变 1px），只把颜色让给画布 */
+  border-bottom-color: transparent;
+}
+
+/* 左栏：微暖的纸，独立圆角与发丝线（不是贴着窗口边的整条带子）。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-shell-radius);
+  background: var(--ui-sidebar);
+  overflow: hidden;
+}
+
+/* 右栏：与左栏同构的纸；卡片在它里面再抬一档。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-shell-radius);
+  background: var(--ui-sidebar);
+  overflow: hidden;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-collapsed {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-shell-radius);
+  background: var(--ui-sidebar);
+}
+
+/* 内容大纸：整块对话区是一张 22px 圆角的白纸，层次靠明度 + 一条发丝线，不靠重阴影。 */
+:root[data-ui="v2"][data-theme="light"] .main-area {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-sheet-radius);
+  background: var(--ui-surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ui-text) 4%, transparent);
+  overflow: hidden;
+}
+
+:root[data-ui="v2"][data-theme="light"] .panel-right,
+:root[data-ui="v2"][data-theme="light"] .panel-content,
+:root[data-ui="v2"][data-theme="light"] .chat-panel,
+:root[data-ui="v2"][data-theme="light"] .messages-container {
+  background: var(--ui-surface);
+}
+
+/* ========== 3. 聊天头 ========== */
+
+:root[data-ui="v2"][data-theme="light"] .chat-header {
+  height: 52px;
+  padding: 0 var(--space-8);
+  border-bottom: 1px solid var(--ui-line-weak);
+  background: var(--ui-surface);
+}
+
+:root[data-ui="v2"][data-theme="light"] .chat-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* 头部 pill：比正文小一档、比 v2 的 22px 略高（24px），与 32px 图标按钮同一视线。 */
+:root[data-ui="v2"][data-theme="light"] .model-badge {
+  height: 24px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+}
+
+:root[data-ui="v2"][data-theme="light"] .chat-history-btn {
+  height: 24px;
+  font-size: var(--fs-2xs);
+  border-radius: var(--radius-sm);
+}
+
+/* ========== 4. 正文阅读列 ========== */
+
+/* 828：`--reading-column`(820) + 两侧各 4px，与设计稿的正文列一致；窄窗口自动缩。 */
+:root[data-ui="v2"][data-theme="light"] .messages-container {
+  width: 100%;
+  max-width: var(--light-reading-max);
+  margin: 0 auto;
+  padding: 30px 36px 26px;
+}
+
+/* 正文 14px / 1.7：v2 的 15px 在 1440 宽的窗口里偏大，段间距被压扁后反而更难读。 */
+:root[data-ui="v2"][data-theme="light"] .message-content {
+  font-size: var(--fs-base);
+  line-height: var(--lh-reading);
+}
+
+/* 标题收紧：字距 -0.015em、上留白 1.05em、下留白 0.4em（与正文同源的层级，不靠字号拉开）。 */
+:root[data-ui="v2"][data-theme="light"] .message-content :is(h1, h2, h3) {
+  margin: 1.05em 0 0.4em;
+  letter-spacing: -0.015em;
+  font-weight: 600;
+}
+
+:root[data-ui="v2"][data-theme="light"] .message-content h1 {
+  font-size: var(--fs-xl);
+}
+
+:root[data-ui="v2"][data-theme="light"] .message-content h2 {
+  font-size: var(--fs-lg);
+}
+
+:root[data-ui="v2"][data-theme="light"] .message-content h3 {
+  font-size: var(--fs-base);
+}
+
+/* 用户气泡：白面 + 弱线（不再是一块没有边界的灰），与内容纸之间靠一条线分开。 */
+:root[data-ui="v2"][data-theme="light"] .user .message-content {
+  background: var(--ui-surface-raised);
+  border: 1px solid var(--ui-line-weak);
+  border-radius: var(--light-card-radius);
+}
+
+:root[data-ui="v2"][data-theme="light"] .ai-msg-header {
+  font-size: var(--fs-2xs);
+}
+
+/* ========== 5. Composer ========== */
+
+/*
+ * `.input-area` 与 `.input-card-container` 是**同一个元素**（见 ChatPanel 的类名），
+ * 所以圆角/白面/内边距都落在这一层，外层只负责与内容纸的底部留白。
+ */
+:root[data-ui="v2"][data-theme="light"] .input-area.input-card-container {
+  width: min(100%, var(--light-reading-max));
+  max-width: var(--light-reading-max);
+  margin: 0 auto var(--space-6);
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  background: var(--ui-surface-raised);
+  border: 1px solid var(--ui-line);
+  border-radius: calc(var(--radius-lg) + 2px);
+  box-shadow: 0 10px 30px -24px color-mix(in srgb, var(--ui-text) 30%, transparent);
+}
+
+:root[data-ui="v2"][data-theme="light"] .input-area.input-card-container:has(.message-input:focus-visible) {
+  border-color: color-mix(in srgb, var(--ui-accent) 38%, var(--ui-line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 10%, transparent);
+}
+
+:root[data-ui="v2"][data-theme="light"] .message-input {
+  font-size: var(--fs-base);
+}
+
+/*
+ * 主控件 32px：v2 把发送键放大到 36，与工具栏 24px 的 pill 不成比例。
+ * ⚠️ 这里必须用 `!important`：v2 覆盖层末尾（`§19 收口`）把 `height` 与 `border-radius`
+ *    用 `!important` 锁在 36px —— 那是暗色/亮色共用的规则，改它就会动到暗色。
+ *    只在亮色档用同权重、更高特异度覆盖这两条；`width`/`min-width` 不是 important，正常覆盖。
+ */
+:root[data-ui="v2"][data-theme="light"] .send-btn {
+  width: 32px;
+  min-width: 32px;
+  height: 32px !important;
+  border-radius: var(--radius-md) 0 0 var(--radius-md) !important;
+}
+
+:root[data-ui="v2"][data-theme="light"] .send-more-btn {
+  height: 32px;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+}
+
+:root[data-ui="v2"][data-theme="light"] .composer-effort,
+:root[data-ui="v2"][data-theme="light"] .security-mode-btn,
+:root[data-ui="v2"][data-theme="light"] .context-badge,
+:root[data-ui="v2"][data-theme="light"] .composer-badge {
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+}
+
+/* ========== 6. 右栏：分段页签 + 卡片 ========== */
+
+/* 页签条：与聊天头同高（52），内层是 4 等分的分段控件；右侧 38px 留给收起按钮。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+  height: 52px;
+  padding: 8px 38px 8px var(--space-5);
+  background: var(--ui-bg);
+  border-bottom: 1px solid var(--ui-line-weak);
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-tab {
+  align-self: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+  height: 32px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ui-text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-tab svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-tab:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--ui-surface-raised) 72%, transparent);
+  color: var(--ui-text);
+}
+
+/* 选中段：淡紫底 + 紫文字（当前项语言与左栏一致），不是一条下划线。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar-tab.active {
+  border-bottom: 0;
+  background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface-raised));
+  color: var(--ui-accent-text);
+  font-weight: 600;
+}
+
+/*
+ * 「当前会话」与变更列表：一列带间距的卡片，不再是一整条通栏空带。
+ *
+ * ⚠️ 这里同时认**两种结构**：
+ *   · 源码结构（本轮起）：`<div .rail-changes>` 包住 overview + FileChangesList；
+ *   · 运行中的安装版：还没有 `.rail-changes`（组件是编译产物），overview 与列表是
+ *     `.right-sidebar-content` 的直系子节点。
+ * 只认前者的话，往旧版注入本文件会看到"卡片全没了"——那是结构差异，不是样式失效。
+ * 用 `:has(> .rail-overview)` 只认"changes 页签"这一种内容，files/browser 页签不加内边距。
+ * 重建安装版后 `.rail-changes` 分支接管，`has` 分支自然不再命中（不是死代码，是兼容窗）。
+ */
+:root[data-ui="v2"][data-theme="light"] :is(.rail-changes, .right-sidebar-content:has(> .rail-overview)) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-height: 0;
+  padding: var(--space-6);
+  overflow: hidden;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .rail-overview {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: var(--space-7);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-card-radius);
+  background: var(--ui-surface-raised);
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-kicker {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-live {
+  color: var(--ui-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--fs-2xs);
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--ui-success);
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-title {
+  margin-top: var(--space-2);
+  font-size: var(--fs-base);
+  font-weight: 600;
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-context {
+  margin-top: var(--space-6);
+  font-size: var(--fs-2xs);
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-track {
+  height: 4px;
+  margin-top: var(--space-1);
+}
+
+:root[data-ui="v2"][data-theme="light"] .rail-overview-meta {
+  margin-top: var(--space-2);
+  font-family: var(--font-ui);
+  font-size: var(--fs-2xs);
+}
+
+/* 变更列表内部：直接子节点各自成卡（最新一轮 / 最近检查 / 空态）。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: var(--space-5);
+  padding: 0;
+  background: transparent;
+  overflow: auto;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-list > .inspector-latest,
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-list > .inspector-checks {
+  padding: var(--space-6) var(--space-7);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--light-card-radius);
+  background: var(--ui-surface-raised);
+}
+
+/* 空态：虚线卡 + 左对齐（图标与两行字是一个整体，不是页面中央的一句提示）。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-list > .file-changes-empty {
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-7);
+  border: 1px dashed var(--ui-line-strong);
+  border-radius: var(--light-card-radius);
+  background: color-mix(in srgb, var(--ui-surface-raised) 55%, transparent);
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-sm);
+  text-align: left;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-empty-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ui-text-dim);
+  opacity: 1;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .file-changes-empty-detail {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-base);
+  opacity: 1;
+}
+
+/* 「最近检查」的空提示曾经被 `.empty-hint` 居中并撑出 24px 内边距 —— 在 274px 宽的卡片里
+   就是一大块空白。改成左对齐的一行说明。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .inspector-checks .inspector-checks-empty {
+  padding: 0;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-base);
+  text-align: left;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .inspector-checks-title {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* 没有会话时的右栏空态：同样的虚线条目，但带图标与两行层级。 */
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .rail-empty-summary {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-7);
+  border: 1px dashed var(--ui-line-strong);
+  border-radius: var(--light-card-radius);
+  background: color-mix(in srgb, var(--ui-surface-raised) 55%, transparent);
+  color: var(--ui-text-muted);
+  text-align: left;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .rail-fallback-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ui-text-dim);
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .rail-fallback-title {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+:root[data-ui="v2"][data-theme="light"] .right-sidebar .rail-fallback-detail {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-base);
+}
+
+/* ========== 7. 左栏 ========== */
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-nav {
+  padding: var(--space-2) var(--space-3);
+}
+
+/* 行高 32：与右栏页签、输入区控件同一档密度。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar-nav-item,
+:root[data-ui="v2"][data-theme="light"] .sidebar-session {
+  height: 32px;
+  border-radius: var(--radius);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-nav-item:is(:hover, :focus-visible),
+:root[data-ui="v2"][data-theme="light"] .sidebar-session:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--ui-text) 5%, transparent);
+}
+
+/* 当前项：淡紫整行 + 2px 紫条（条本身由 v2 的 `::before` 画，这里只换色）。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar-session.active,
+:root[data-ui="v2"][data-theme="light"] .sidebar-nav-item.active {
+  background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface-raised));
+  color: var(--ui-accent-text);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-session.active::before,
+:root[data-ui="v2"][data-theme="light"] .sidebar-nav-item.active::before {
+  background: var(--ui-accent);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-project.active > .sidebar-project-header {
+  background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface-raised));
+  color: var(--ui-accent-text);
+}
+
+/* 小节标签：11px 大写 + 字距。中文不受 uppercase 影响，字距由 0.06em 给"标签感"。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar-section-header span,
+:root[data-ui="v2"][data-theme="light"] .sidebar .sidebar-session-group-label {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* 工具行：从"通栏分隔带"收成一张小卡片（四个入口是一个整体）。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar-tool-row {
+  margin: var(--space-3) 0 var(--space-4);
+  padding: var(--space-1);
+  border: 1px solid var(--ui-line-weak);
+  border-radius: var(--light-card-radius);
+  background: color-mix(in srgb, var(--ui-surface-raised) 55%, transparent);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-tool-row:is(:hover, :focus-within) {
+  background: color-mix(in srgb, var(--ui-surface-raised) 80%, transparent);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-tool-item {
+  height: 40px;
+  border-radius: var(--radius);
+}
+
+:root[data-ui="v2"][data-theme="light"] .sidebar-tool-item-label {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-2xs);
+}
+
+/* 侧栏底部的账号区：与卡片同一条发丝线，不再压一条更深的横线。 */
+:root[data-ui="v2"][data-theme="light"] .sidebar-user-area,
+:root[data-ui="v2"][data-theme="light"] .sidebar-user-me {
+  border-top-color: var(--ui-line-weak);
+}

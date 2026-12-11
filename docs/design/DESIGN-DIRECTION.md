@@ -60,34 +60,34 @@
 - 禁止彩色渐变/glow；surface 深度用中性 step + hairline。
 - 数据可视化、用户内容、PPT 主题、代码高亮不受此限制。
 
-## 颜色（亮色 v3）
+## 颜色（亮色 v4：暖纸工作台）
 
 ```css
---ui-bg: #f3f3f5;
---ui-sidebar: #f1f1f4;
---ui-surface: #fafafa;
---ui-surface-raised: #ffffff;
---ui-surface-active: #e6e5f3;
---ui-line: rgba(24, 24, 32, .09);
---ui-line-strong: rgba(24, 24, 32, .16);
---ui-text: #18181f;
---ui-text-secondary: #5b5b66;
---ui-text-muted: #62626e;
---ui-text-dim: #9a9aa4;
---ui-accent: #6049d8;          /* 品牌/当前/主操作；不是大面积卡片底色 */
---ui-accent-hover: #705cf0;
+--ui-bg: #f2efe8;              /* 画布：暖灰，露在四张纸之间 */
+--ui-sidebar: #f7f3eb;         /* 左栏/右栏：微暖的纸 */
+--ui-surface: #fffdf8;         /* 内容大纸（22px 圆角 + 发丝线） */
+--ui-surface-raised: #ffffff;  /* 卡片：白 */
+--ui-surface-active: #ece7fb;  /* 选中/悬停：淡紫 */
+--ui-line: rgba(33, 30, 24, .10);
+--ui-line-strong: rgba(33, 30, 24, .18);
+--ui-text: #17151c;
+--ui-text-secondary: #56515c;
+--ui-text-muted: #6a646d;
+--ui-text-dim: #9b948b;
+--ui-accent: #5a46d6;          /* 品牌/当前/主操作；不是大面积卡片底色 */
+--ui-accent-hover: #6a56ea;
 --ui-accent-ink: #ffffff;
---ui-accent-text: #4f3fc4;     /* 文字/图标/链接 */
+--ui-accent-text: #4d3ac4;     /* 文字/图标/链接 */
 --ui-accent-text-hover: #3f31b8;
---ui-primary: #6049d8;
---ui-primary-hover: #705cf0;
+--ui-primary: #5a46d6;
+--ui-primary-hover: #6a56ea;
 --ui-primary-ink: #ffffff;
 --ui-success: #246345;
 --ui-danger: #963732;
 --ui-info: #3a5b7c;
 ```
 
-执行时用对比度测试校准；正文 ≥ 4.5:1。亮色采用冷中性工作台 + 紫罗兰语义焦点：紫色只负担品牌、当前会话、模型 chip、发送键和 focus；不做紫色卡片、渐变或 glow。`--ui-primary` 与 `--ui-accent` 的填充值相同，但语义不同：前者只给真正的主操作，后者只做当前项/标记。
+执行时用对比度测试校准；正文 ≥ 4.5:1。亮色采用**暖纸四档**（画布 → 侧栏 → 内容面 → 卡片）+ 紫罗兰语义焦点：紫色只负担品牌、当前会话、模型 chip、发送键和 focus；不做紫色卡片、渐变或 glow。壳层几何在 `src/styles/light-refresh.css`（亮色专属，暗色档零命中）：左/右栏 16px、内容大纸 22px、右栏卡片 12px、输入卡 16px；正文 14px / 1.7，meta 11px 大写标签。`--ui-primary` 与 `--ui-accent` 的填充值相同，但语义不同：前者只给真正的主操作，后者只做当前项/标记。
 
 ## 字体
 
@@ -100,8 +100,9 @@
 
 - 不引入网络字体；不依赖用户安装 IBM Plex。
 - 字重 400/500；页面标题最多 600。
-- 字号：meta 11–12、正文 13–14、页标题 24–28、对话标题 22–24。
-- 不用 uppercase 宽字距标签；代码/缩写除外。
+- 字号：meta 11（`--fs-2xs`，亮色 v4 收到 11px）、正文 13.5–14、页标题 24–28、对话标题 15。
+- meta 标签 / 小节标签 / kicker 用 11px 大写 + 0.06–0.08em 字距（只在亮色 v4）；
+  正文、按钮、会话标题不加大写字距。代码/缩写除外。
 - 数字用 `font-variant-numeric: tabular-nums`。
 
 ## 整页缩放 / 高分辨率

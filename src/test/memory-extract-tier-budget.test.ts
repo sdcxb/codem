@@ -12,6 +12,7 @@
  * | MEM-EXTRACT-BUDGET-3（接线） | 真实提取请求里也有摘要与截断标记 | 把 `sourceMessages: sample.messages` 改回 `extractionSource` ⇒ 摘要不生效 ⇒ 红 |
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import {
   EXTRACTION_HEAD_KEEP,
   EXTRACTION_MAX_INPUT_BYTES,
@@ -276,7 +277,7 @@ describe("MEM-EXTRACT-BUDGET-3（接线）：真实提取请求用取样结果�
     messages.push(filler("big-user", "user", longUserText));
     messages.push(filler("last", "assistant", "最后一条"));
 
-    vi.spyOn(MessageStorage, "listMessages").mockReturnValue(messages as never);
+    mockPagedMessageStorage(() => messages);
     const engine = new LLMEngine();
     (engine as unknown as { memory: MemoryService }).memory = svc;
     const provider = {

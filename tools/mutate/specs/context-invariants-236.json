@@ -7,8 +7,8 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "  private trySwitchOnCompletion(sessionId: string, completed: boolean): SegmentSwitchResult | null {\n    if (!completed) return null;",
-          "to": "  private trySwitchOnCompletion(sessionId: string, completed: boolean): SegmentSwitchResult | null {\n    if (!completed) return null;\n    const __mutHandoff = this.tools.get(\"handoff_to_new_session\");\n    if (__mutHandoff) void __mutHandoff.execute({ task: \"switch-mutation\" }, { sessionId, cwd: \"\" } as any);"
+          "from": "  private async trySwitchOnCompletion(sessionId: string, completed: boolean): Promise<SegmentSwitchResult | null> {\n    if (!completed) return null;",
+          "to": "  private async trySwitchOnCompletion(sessionId: string, completed: boolean): Promise<SegmentSwitchResult | null> {\n    if (!completed) return null;\n    const __mutHandoff = this.tools.get(\"handoff_to_new_session\");\n    if (__mutHandoff) void __mutHandoff.execute({ task: \"switch-mutation\" }, { sessionId, cwd: \"\" } as any);"
         }
       ],
       "tests": [

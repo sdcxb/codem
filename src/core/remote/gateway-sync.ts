@@ -247,6 +247,24 @@ interface GatewaySyncSnapshotInput {
   projectIds?: string[];
 }
 
+/** 快照消息页的请求参数（索引游标与外部 `snapshot` 协议一致）。 */
+export interface HostSyncMessagePageOptions {
+  /** 排他上界（时间线索引；缺省 = 最新一页）。 */
+  before?: number;
+  limit: number;
+  /** 只取 `timestamp >= sinceTimestamp` 的消息（缺省 = 全部）。 */
+  sinceTimestamp?: number;
+}
+
+/** 快照消息页（端口契约；只含一页，`total` 是过滤后的总条数）。 */
+export interface HostSyncMessagePage {
+  messages: GatewaySyncSnapshotMessage[];
+  /** 本页最旧一条在过滤后视图里的下标；`null` = 本页已经到 0（没有更早的了）。 */
+  nextBefore: number | null;
+  hasMore: boolean;
+  total: number;
+}
+
 export interface GatewaySyncSnapshotResult {
   sessionId: string;
   messages: GatewaySyncSnapshotMessage[];
@@ -328,8 +346,23 @@ export interface HostSyncPorts {
    * 因为"不知道归属"不能证明它在允许范围里（fail-closed）。
    */
   projectIdOfSession(sessionId: string): string | null;
-  /** 读某会话的**完整时间线消息**（快照用；含工具调用/结果，按时间线顺序）。 */
-  readSessionMessages(sessionId: string): Promise<GatewaySyncSnapshotMessage[]>;
+  /**
+   * 读某会话的**一页时间线消息**（快照用；含工具调用/结果，按时间线顺序）。
+   *
+   * ## 契约（2026-12 去物化）
+   *
+   * 旧契约返回**整份数组**，`snapshot()` 再在内存里按索引切片 —— 20 万条会话上
+   * 每次翻页都要把整份时间线读进渲染进程（O(会话) 内存），与本轮"任意大小会话"
+   * 的目标直接冲突。现在端口只返回**请求的那一页**，并且：
+   *
+   * - `nextBefore` / `hasMore` / `total` 都如实回报（不许静默截断）；
+   * - 端口内部可以用 keyset 分页扫描（内存 O(page)），但**不得**把整份数组交出来；
+   * - `sinceTimestamp` 先过滤再分页，`total` 是过滤后的条数。
+   */
+  readSessionMessagesPage(
+    sessionId: string,
+    opts: HostSyncMessagePageOptions,
+  ): Promise<HostSyncMessagePage>;
   readMemoryPayload(): Promise<string | null>;
   mergeMemory(payload: string, deviceId: string): Promise<GatewaySyncMemoryOutcome>;
 }
@@ -1196,40 +1229,58 @@ export function createHostSyncApi(ports: HostSyncPorts): GatewaySyncApi {
        * 回一个空快照会被客户端当成「这个会话没有消息」，那是比失败更糟的假成功。
        * （生产端口的读失败在上报与措辞上见 `gateway-sync-host.ts::sync.hostReadMessages`。）
        */
-      const messages = await ports.readSessionMessages(sessionId);
       const sinceRaw = Number(input?.sinceTimestamp);
       const sinceTimestamp = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
-      const scoped = sinceTimestamp > 0 ? messages.filter((m) => m.timestamp >= sinceTimestamp) : messages;
-      const total = scoped.length;
       const limitRaw = Number(input?.limit);
       const limit = Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(SYNC_SNAPSHOT_MAX_MESSAGES, Math.floor(limitRaw))
         : SYNC_SNAPSHOT_MAX_MESSAGES;
       const beforeRaw = Number(input?.before);
-      const end = Number.isFinite(beforeRaw) && beforeRaw >= 0
-        ? Math.min(total, Math.floor(beforeRaw))
-        : total;
-      const start = Math.max(0, end - limit);
+      const before = Number.isFinite(beforeRaw) && beforeRaw >= 0 ? Math.floor(beforeRaw) : undefined;
+      /*
+       * 端口只交**一页**（去物化）：不再 `readSessionMessages` 拿整份时间线。
+       * 内存上界 = 端口页 + 本页字节预算，与会话大小无关。
+       */
+      const page = await ports.readSessionMessagesPage(sessionId, {
+        limit,
+        ...(before !== undefined ? { before } : {}),
+        ...(sinceTimestamp > 0 ? { sinceTimestamp } : {}),
+      });
+      const total = Math.max(0, Number(page?.total) || 0);
+      const rows = Array.isArray(page?.messages) ? page.messages : [];
       /*
        * 字节预算：从**最新**一条往前装，装不下就少给几条老的（下次用 `nextBefore` 继续）。
        * 至少给一条 —— 单条消息超过页预算时宁可这一页超一点，也不截断内容（截断等于伪造
        * 「完整可读」）。Rust 出站通道有 4 MB 上限，这是已知的硬边界（见 25 号文）。
        */
-      let from = end;
+      let from = rows.length;
       let bytes = 0;
-      for (let i = end - 1; i >= start; i -= 1) {
-        const size = estimateSyncBytes(JSON.stringify(scoped[i])) + 32;
-        if (from < end && bytes + size > SYNC_SNAPSHOT_MAX_BYTES) break;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const size = estimateSyncBytes(JSON.stringify(rows[i])) + 32;
+        if (from < rows.length && bytes + size > SYNC_SNAPSHOT_MAX_BYTES) break;
         bytes += size;
         from = i;
       }
-      const page = scoped.slice(from, end);
-      const nextBefore = from > 0 ? from : null;
+      const kept = rows.slice(from);
+      /*
+       * `nextBefore` 是**过滤后视图的绝对下标**：端口给的是本页最旧一条的下标
+       * （`null` = 0）；本页再从头部丢掉 `from` 条后，下一页上界要相应后移。
+       */
+      const baseStart = page?.nextBefore === null || page?.nextBefore === undefined
+        ? 0
+        : Math.max(0, Math.floor(Number(page.nextBefore) || 0));
+      const startIndex = baseStart + from;
+      const nextBefore = startIndex > 0 ? startIndex : null;
       return {
         sessionId,
-        messages: page,
+        messages: kept,
         nextBefore,
-        hasMore: from > 0,
+        /*
+         * 如实：`hasMore` 只由**绝对下标**决定。端口说还有更早的、或本页因字节预算
+         * 丢掉了头部（`from > 0`），都必须报 `true`；反过来端口说没有更早的、且没丢
+         * 头部，才是 `false`。不看 `page.hasMore` 的某个布尔位（避免两处口径漂移）。
+         */
+        hasMore: startIndex > 0,
         total,
         hostSeq,
         filteredSessions: 0,

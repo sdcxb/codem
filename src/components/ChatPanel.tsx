@@ -1116,27 +1116,52 @@ setStepTooltipLocked(false);
    * 不用消息自己的 metadata：渲染列表是 ContextView，只保留**最新**一个 epoch marker；
    * "换段之后又压缩过一次"时 switch marker 不在视图里 ⇒ 那种写法会让分隔卡静默消失。
    */
-  const segmentAnchorSeq = useMemo(() => {
-    const map = new Map<string, number>();
-    try {
-      for (const anchor of segmentDividerAnchors(sessionId || currentSession?.id || "")) {
-        map.set(anchor.anchorMessageId, anchor.segmentSeq);
-      }
-    } catch {
-      /* 读不到就不画分隔：界面不许凭空多一条假边界 */
+  const [segmentAnchorSeq, setSegmentAnchorSeq] = useState<Map<string, number>>(() => new Map());
+  useEffect(() => {
+    const sid = sessionId || currentSession?.id || "";
+    if (!sid) {
+      setSegmentAnchorSeq(new Map());
+      return;
     }
-    return map;
+    let cancelled = false;
+    void (async () => {
+      const map = new Map<string, number>();
+      try {
+        for (const anchor of await segmentDividerAnchors(sid)) {
+          map.set(anchor.anchorMessageId, anchor.segmentSeq);
+        }
+      } catch {
+        /* 读不到就不画分隔：界面不许凭空多一条假边界 */
+      }
+      if (!cancelled) setSegmentAnchorSeq(map);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [sessionId, currentSession?.id, messages.length]);
   /**
    * C13：用户可见的**只有"整理"状态**（不暴露"压缩/换段/水位"术语）。
    * 数据来自数据层的段诊断；开关关着时不显示（默认安静）。
    */
-  const segmentCount = useMemo(() => {
-    try {
-      return segmentDiagnostics(sessionId || currentSession?.id || "").segments;
-    } catch {
-      return 0;
+  const [segmentCount, setSegmentCount] = useState(0);
+  useEffect(() => {
+    const sid = sessionId || currentSession?.id || "";
+    if (!sid) {
+      setSegmentCount(0);
+      return;
     }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const diagnostics = await segmentDiagnostics(sid);
+        if (!cancelled) setSegmentCount(diagnostics.segments);
+      } catch {
+        if (!cancelled) setSegmentCount(0);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [sessionId, currentSession?.id, messages.length]);
   const getDeleteFilesHandler = useStableMessageHandlers<string[]>(
     useCallback((messageId: string, files: string[]) => {

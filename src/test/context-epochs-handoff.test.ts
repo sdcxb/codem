@@ -63,7 +63,7 @@ describe("switch → context_epochs.handoff_json", () => {
   it("CE-12: 真实 performSegmentSwitch 后投影，handoff_json 含 marker 正文且可解析", async () => {
     seedHistory(30);
 
-    const switched = performSegmentSwitch(S, { keepCount: 20, now: 9_999 });
+    const switched = await performSegmentSwitch(S, { keepCount: 20, now: 9_999 });
     expect(switched.switched).toBe(true);
     expect(switched.epochId).toBeTruthy();
 

@@ -8,10 +8,20 @@
  * 这两件事都属于数据层；决策规则（`decideEpochAction`）与 handoff 文本
  * （`buildSwitchHandoff`）是**纯函数**，留在 `core/context/segment-switch.ts`。
  *
- * 拆开的直接收益：`no-sync-mirror-reads` 门禁的"数据层以外不许整会话同步读"
- * 不需要为这个文件开口子 —— 它现在**就是**数据层。
+ * ## 2026-12（P3 分页）：整份时间线 → keyset 流
+ *
+ * 旧实现 `listTimelineMessages(sessionId)` 把整条时间线读成数组，只为算三个数：
+ * 总条数、最大段号、最近 keepCount 条。超大会话上这就是 OOM 根因。
+ * 现在逐页（≤500）倒序扫描，只保留有界状态：
+ * - 最近 `keepCount` 条（cutoff 与 handoff 需要）；
+ * - 最近 `HANDOFF_RECENT_MAX` 条非 marker 消息（handoff 的"用户最近原话"）；
+ * - 最早 8 条路径（handoff 的 Facts；分页前插，保持时间顺序）。
+ *
+ * 大会话上 handoff 的「本段共 N 条」仍用**真实总数**（`buildSwitchHandoff` 新增
+ * `totalCount`），不把窗口长度冒充总数。
  */
-import { createMessage, listTimelineMessages } from "./message";
+import { createMessage } from "./message";
+import * as MessageStorage from "./message";
 import { getEventLog } from "./event-log";
 import { nextCompactionMarkerId } from "../llm/compaction-budget";
 import {
@@ -19,7 +29,7 @@ import {
   readContextEpochOf,
   type ContextEpochMessageLike,
 } from "../context/context-view";
-import { buildSwitchHandoff } from "../context/segment-switch";
+import { buildSwitchHandoff, extractPathsFrom } from "../context/segment-switch";
 import { buildThreadNotesDigest, latestThreadNoteId } from "../context/thread-notes";
 
 export interface SegmentSwitchResult {
@@ -40,69 +50,96 @@ export interface SegmentSwitchOptions {
   recordEvent?: boolean;
 }
 
+/** 分页读的页大小（与 `messages.page` 硬上限一致） */
+const TIMELINE_PAGE_LIMIT = 500;
+/** handoff 只需要"用户最近原话"与少量路径：保留的最近消息窗口（有界） */
+const HANDOFF_RECENT_MAX = 200;
+
+type TimelineMessage = {
+  id: string;
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  metadata?: unknown;
+};
+const readEpoch = (m: TimelineMessage) => readContextEpochOf(m as unknown as ContextEpochMessageLike);
+
 /**
  * 写入一个 `kind="switch"` 的 epoch（**不新建 Session、不删任何消息**）。
  *
- * 单飞：整段是同步的（无 await），JS 单线程下不存在并发窗口 —— 这是刻意的，
- * 也是它能不引入锁/超时的原因。调用方（loop）在压力触发点串行调用。
+ * 分页读是 async 的，因此本函数也是 async。调用方（loop）在压力触发点串行
+ * `await`，仍然是"一次只切一个段"。
  */
-export function performSegmentSwitch(
+export async function performSegmentSwitch(
   sessionId: string,
   options: SegmentSwitchOptions = {},
-): SegmentSwitchResult {
+): Promise<SegmentSwitchResult> {
   const now = Number.isFinite(options.now) ? Number(options.now) : Date.now();
-  const timeline = listTimelineMessages(sessionId);
-  if (timeline.length === 0) return { switched: false, reason: "empty session" };
+  const requestedKeep = Math.max(Math.floor(Number(options.keepCount) || 20), 1);
 
-  /**
-   * 段号 = **已有最大段号 + 1**，从**整条时间线**扫最大值，而不是只取
-   * `readLatestContextEpoch` 那一条。
-   *
-   * ## 为什么不能只取"最新那条"的段号（2026-11 P0）
-   *
-   * 选最新那条本身依赖排序口径；一旦排序被老数据的 `seq` 影响（重启后计数器归零，
-   * 新 epoch 的 seq 比老的小），"最新"就会指回旧段 ⇒ 新段号 = 旧段号 + 1 ⇒ 段号停滞
-   * 甚至回退。取整个时间线的最大值对排序口径免疫：只要历史里出现过第 9 段，
-   * 新段就一定是 10。
-   *
-   * ## 为什么显式把 `seq` 也传下去
-   *
-   * marker 主键仍由 `nextCompactionMarkerId()` 生成（它保证**跨会话**主键唯一），
-   * 但它尾号是**进程内计数器**：重启归零。让 id 尾号决定 epoch 的排序序号 =
-   * 把"重启"变成"版本回退"（本缺陷的根因之一）。epoch 的 `seq` / `segmentSeq`
-   * 都从时间线算出来，id 只负责唯一性。
-   */
-  const maxSegmentSeq = timeline.reduce((max, m) => {
-    const epoch = readContextEpochOf(m as unknown as ContextEpochMessageLike);
-    return epoch ? Math.max(max, epoch.segmentSeq) : max;
-  }, 1);
-  const segmentSeq = Math.max(1, maxSegmentSeq) + 1;
+  let total = 0;
+  let pages = 0;
+  let maxSegmentSeq = 1;
+  /** 最近 keepCount 条（倒序扫描 → 收集到的是新→旧，最后 reverse） */
+  let keep: TimelineMessage[] = [];
+  /** 最近非 marker 消息（handoff 用；有界窗口） */
+  const humanRecent: TimelineMessage[] = [];
+  /** 完整时间线里最早的 8 条路径（倒序扫描时逐页前插） */
+  let paths: string[] = [];
+  let keepNeed = requestedKeep;
 
-  const keepCount = Math.min(
-    Math.max(Math.floor(Number(options.keepCount) || 20), 1),
-    timeline.length,
-  );
-  /**
-   * 没有可切的内容就不该写 marker：`timeline.length <= keepCount` 时"移出视图"是 0 条 ——
-   * 写出来只是凭空多一条 handoff，还让 loop 走"成功"收尾（清缓存 + 计连压），视图一条没少。
-   * 回退压缩是正确处置（D3 的段边界必须真的切开）。
-   */
-  if (timeline.length <= keepCount) {
-    return { switched: false, reason: "nothing to cut" };
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  for (;;) {
+    const page = await MessageStorage.listTimelinePage(sessionId, {
+      limit: TIMELINE_PAGE_LIMIT,
+      ...cursor,
+    });
+    if (pages === 0) {
+      total = page.total;
+      if (total === 0) return { switched: false, reason: "empty session" };
+      keepNeed = Math.min(requestedKeep, total);
+      /**
+       * 没有可切的内容就不该写 marker：`timeline.length <= keepCount` 时"移出视图"是 0 条。
+       * 回退压缩是正确处置（D3 的段边界必须真的切开）。
+       */
+      if (total <= keepNeed) return { switched: false, reason: "nothing to cut" };
+    }
+    pages += 1;
+    const items = page.items as unknown as TimelineMessage[];
+    /* 页内从新到旧：keep 只要最近 keepNeed 条 */
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const m = items[i];
+      if (keep.length < keepNeed) keep.push(m);
+      const epoch = readEpoch(m);
+      if (epoch) {
+        if (epoch.segmentSeq > maxSegmentSeq) maxSegmentSeq = epoch.segmentSeq;
+        /* handoff 的"用户最近原话"要排除 marker 自己（见旧注释） */
+        continue;
+      }
+      if (humanRecent.length < HANDOFF_RECENT_MAX) humanRecent.push(m);
+    }
+    /* 路径：本页时间升序抽，前插到更早页面之前（最终 = 最早 8 条） */
+    if (paths.length < 8) {
+      const pagePaths = extractPathsFrom(items as unknown as Array<{ content?: unknown }>);
+      paths = [...pagePaths, ...paths].slice(0, 8);
+    }
+    if (!page.hasMore || items.length === 0) break;
+    const first = items[0];
+    const next = { beforeTimestamp: Number(first.timestamp ?? 0), beforeId: String(first.id) };
+    if (cursor && cursor.beforeTimestamp === next.beforeTimestamp && cursor.beforeId === next.beforeId) {
+      throw new Error("segment-switch: 时间线分页游标没有前进（分页契约异常）");
+    }
+    cursor = next;
   }
-  const keep = timeline.slice(-keepCount);
+
+  keep = keep.slice().reverse();
+  humanRecent.reverse();
   const cutoffMessageId = keep[0]?.id;
   if (!cutoffMessageId) return { switched: false, reason: "no cutoff message" };
 
+  const segmentSeq = Math.max(1, maxSegmentSeq) + 1;
+
   const epochId = nextCompactionMarkerId("auto");
-  /**
-   * handoff 的 "用户最近原话" 必须**排除 marker 自己**：compact/switch marker 都是
-   * `role:"user"`，不过滤会把「[已切换到新段]」「[上下文已自动压缩]」甚至**上一份 handoff 正文**
-   * 当成用户说过的话抄进 Goals（第二次换段起必然发生）。
-   */
-  const humanTimeline = timeline.filter(
-    (m) => !readContextEpochOf(m as unknown as ContextEpochMessageLike),
-  );
   /**
    * P1-1：把会话笔记摘要拼进 handoff **尾部**（untrusted）。
    *
@@ -116,16 +153,17 @@ export function performSegmentSwitch(
     console.warn("[segment-switch] 会话笔记摘要读取失败（handoff 回退为旧版内容）:", e);
   }
   const handoff = buildSwitchHandoff(
-    humanTimeline as unknown as Array<{ id: string; role?: string; content?: unknown; timestamp?: number }>,
+    humanRecent as unknown as Array<{ id: string; role?: string; content?: unknown; timestamp?: number }>,
     keep as unknown as Array<{ id: string; content?: unknown }>,
     segmentSeq,
     notesDigest,
+    { totalCount: total, paths },
   );
   const metadata = buildContextEpochMetadata({
     epochId,
     cutoffMessageId,
     createdAt: now,
-    removedCount: timeline.length - keep.length,
+    removedCount: total - keep.length,
     keptCount: keep.length,
     trigger: "switch",
     kind: "switch",
@@ -135,10 +173,9 @@ export function performSegmentSwitch(
     /**
      * P1-2（24 §P1-2）：`handoffRef` / `notesRef` 只在**真的有对应内容**时写。
      *
-     * - `handoffRef`：handoff 正文就写在这条 marker 里 ⇒ 指向它自己的 id（读侧/面板据此
-     *   知道「这条 epoch 有交接正文可读」）；
-     * - `notesRef`：本会话最新一条笔记的 id（`notes_read id=<id>` 可回读全文）。没有笔记
-     *   ⇒ 不写（契约是「缺省 = 没有这个引用」，不是空串占位）。
+     * - `handoffRef`：handoff 正文就写在这条 marker 里 ⇒ 指向它自己的 id；
+     * - `notesRef`：本会话最新一条笔记的 id（`notes_read id=<id>` 可回读全文）。
+     *   没有笔记 ⇒ 不写（契约是「缺省 = 没有这个引用」，不是空串占位）。
      */
     handoffRef: epochId,
     notesRef: latestThreadNoteId(sessionId),
@@ -157,7 +194,7 @@ export function performSegmentSwitch(
         epochId,
         segmentSeq,
         cutoffMessageId,
-        removedCount: timeline.length - keep.length,
+        removedCount: total - keep.length,
         keptCount: keep.length,
         at: now,
       });
@@ -171,7 +208,7 @@ export function performSegmentSwitch(
     switched: true,
     epochId,
     segmentSeq,
-    removed: timeline.length - keep.length,
+    removed: total - keep.length,
     kept: keep.length,
   };
 }

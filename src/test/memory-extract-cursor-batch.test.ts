@@ -16,6 +16,7 @@
  * | MEM-EXTRACT-BATCH-4 | 两回合只 1 个批次（单飞仍生效） | 每次触发都重置/新建计时器 ⇒ provider 调用 2 次 ⇒ 红 |
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 
 const { memFs } = vi.hoisted(() => ({ memFs: new Map<string, string>() }));
 vi.mock("../core/file-api", () => ({
@@ -130,7 +131,7 @@ function makeEngine(list: Msg[], opts: { delayMs?: number } = {}): Harness {
     resolveSlot: () => ({ provider: "cursor-batch-provider", model: "cursor-batch-model" }),
   };
   if (opts.delayMs !== undefined) engine.setMemoryExtractionIdleDelay(opts.delayMs);
-  vi.spyOn(MessageStorage, "listMessages").mockReturnValue(list as never);
+  mockPagedMessageStorage(() => list);
   const calls: Array<Array<Record<string, unknown>>> = [];
   vi.spyOn(engine, "spawnForked").mockImplementation((async (
     _sid: string,
@@ -303,7 +304,7 @@ describe("MEM-EXTRACT-BATCH：空闲批次（30s 才跑、无新消息不跑、�
     await vi.waitFor(() => expect(calls, "两个回合合起来只跑 1 次").toHaveLength(1));
   });
 
-  it("MEM-EXTRACT-BATCH-5（单元）：注入时钟/计时器 —— 到点回调只调用一次，取消后回调空转", () => {
+  it("MEM-EXTRACT-BATCH-5（单元）：注入时钟/计时器 —— 到点回调只调用一次，取消后回调空转", async () => {
     let now = 1_000_000;
     let pending: (() => void) | null = null;
     const run = vi.fn();
@@ -328,6 +329,7 @@ describe("MEM-EXTRACT-BATCH：空闲批次（30s 才跑、无新消息不跑、�
     expect(batcher.schedule("s1")).toBe(false);
     now += EXTRACTION_IDLE_DELAY_MIN_MS;
     pending!();
+    await Promise.resolve();
     expect(run).toHaveBeenCalledTimes(1);
     expect(hasNew).toHaveBeenCalledTimes(1);
 

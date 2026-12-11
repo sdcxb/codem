@@ -25,7 +25,7 @@ import {
 } from "../core/context/context-view";
 
 describe("decideEpochAction — 规则版决策", () => {
-  it("DS-1: 低于考虑线 ⇒ none（什么都不做）", () => {
+  it("DS-1: 低于考虑线 ⇒ none（什么都不做）", async () => {
     expect(decideEpochAction({ pressure: 0.5 }).action).toBe("none");
   });
 
@@ -46,7 +46,7 @@ describe("decideEpochAction — 规则版决策", () => {
    * - 去掉完成态的水位判断（退回「完成即边界」）⇒ DS-9b 红、ICM-1 段数 ≫3 红；
    * - 让水位判断恒 true（例如写成 `threshold = 0`）⇒ DS-9b 红（低压力也 switch）。
    */
-  it("DS-9a: 已完成 + 压力达到考虑线 ⇒ switch（同一 water-level 口径，含等于）", () => {
+  it("DS-9a: 已完成 + 压力达到考虑线 ⇒ switch（同一 water-level 口径，含等于）", async () => {
     for (const pressure of [0.8, 0.79, 0.7]) {
       const d = decideEpochAction({ pressure, turnCompleted: true, threshold: 0.7 });
       expect(d.action, `完成态在水位达标时必须换段（pressure=${pressure}）`).toBe("switch");
@@ -56,7 +56,7 @@ describe("decideEpochAction — 规则版决策", () => {
     expect(decideEpochAction({ pressure: 0.7, turnCompleted: true, threshold: 0.7 }).action).toBe("switch");
   });
 
-  it("DS-9b: 已完成 + 压力低于考虑线 ⇒ none（继续当前段，不再每回合切）", () => {
+  it("DS-9b: 已完成 + 压力低于考虑线 ⇒ none（继续当前段，不再每回合切）", async () => {
     for (const pressure of [0, 0.01, 0.2, 0.69]) {
       const d = decideEpochAction({ pressure, turnCompleted: true, threshold: 0.7 });
       expect(d.action, `完成态不许无视水位（pressure=${pressure}）`).toBe("none");
@@ -69,7 +69,7 @@ describe("decideEpochAction — 规则版决策", () => {
     ).toBe("switch");
   });
 
-  it("DS-10: 未完成 + 压力远低于阈值 ⇒ none（压力线仍然管中途）", () => {
+  it("DS-10: 未完成 + 压力远低于阈值 ⇒ none（压力线仍然管中途）", async () => {
     for (const pressure of [0, 0.01, 0.2, 0.79]) {
       expect(
         decideEpochAction({ pressure, turnCompleted: false, threshold: 0.8 }).action,
@@ -78,25 +78,25 @@ describe("decideEpochAction — 规则版决策", () => {
     }
   });
 
-  it("DS-2: 中途过线 ⇒ compact（不许把任务切走）", () => {
+  it("DS-2: 中途过线 ⇒ compact（不许把任务切走）", async () => {
     const d = decideEpochAction({ pressure: 0.75, turnCompleted: false });
     expect(d.action).toBe("compact");
     expect(d.reason).toContain("mid-turn");
   });
 
-  it("DS-3: 已完成 + 压力过考虑线 ⇒ switch（任务边界 + 水位达标）", () => {
+  it("DS-3: 已完成 + 压力过考虑线 ⇒ switch（任务边界 + 水位达标）", async () => {
     expect(decideEpochAction({ pressure: 0.75, turnCompleted: true }).action).toBe("switch");
     /* 反向对照：同一个人「完成」但压力在考虑线之下 ⇒ 不许切（DS-9b 的同一事实） */
     expect(decideEpochAction({ pressure: 0.5, turnCompleted: true }).action).toBe("none");
   });
 
-  it("DS-4: 接近 hard 线 ⇒ switch，理由要写出来", () => {
+  it("DS-4: 接近 hard 线 ⇒ switch，理由要写出来", async () => {
     const d = decideEpochAction({ pressure: 0.93, turnCompleted: true });
     expect(d.action).toBe("switch");
     expect(d.reason).toContain("hard");
   });
 
-  it("DS-5: 连续压缩 ≥2 ⇒ 倾向 switch（同样要写明理由）", () => {
+  it("DS-5: 连续压缩 ≥2 ⇒ 倾向 switch（同样要写明理由）", async () => {
     const d = decideEpochAction({ pressure: 0.75, turnCompleted: true, consecutiveCompactions: 2 });
     expect(d.action).toBe("switch");
     expect(d.reason).toContain("consecutive");
@@ -112,7 +112,7 @@ describe("decideEpochAction — 规则版决策", () => {
    * 这条判据守的是函数自身的 fail-closed 契约：显式 false 或调用方没合并默认值（undefined）
    * 时都必须 none —— 不是「默认关」。
    */
-  it("DS-6: 显式关闭 / 字段缺省 ⇒ 永远 none，pressure 再高也不换段", () => {
+  it("DS-6: 显式关闭 / 字段缺省 ⇒ 永远 none，pressure 再高也不换段", async () => {
     for (const pressure of [0.75, 0.95, 1]) {
       expect(
         epochActionForLoop({ segmentEpochs: false, compactionThreshold: 0.7 }, {
@@ -128,7 +128,7 @@ describe("decideEpochAction — 规则版决策", () => {
     }
   });
 
-  it("DS-7: 开关打开 + 接近 hard ⇒ switch", () => {
+  it("DS-7: 开关打开 + 接近 hard ⇒ switch", async () => {
     expect(
       epochActionForLoop({ segmentEpochs: true, compactionThreshold: 0.7 }, {
         contextPressure: 0.95,
@@ -137,7 +137,7 @@ describe("decideEpochAction — 规则版决策", () => {
     ).toBe("switch");
   });
 
-  it("DS-8: 开关打开 + 中途一般压力 ⇒ compact（不是 switch）", () => {
+  it("DS-8: 开关打开 + 中途一般压力 ⇒ compact（不是 switch）", async () => {
     expect(
       epochActionForLoop({ segmentEpochs: true, compactionThreshold: 0.7 }, {
         contextPressure: 0.75,
@@ -174,11 +174,11 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
     }
   }
 
-  it("SS-1: 写一条 kind=switch 的 epoch；旧消息一条不少", () => {
+  it("SS-1: 写一条 kind=switch 的 epoch；旧消息一条不少", async () => {
     seed(6);
     const before = listTimelineMessages(S).length;
 
-    const result = performSegmentSwitch(S, { keepCount: 2, now: 1000 });
+    const result = await performSegmentSwitch(S, { keepCount: 2, now: 1000 });
 
     expect(result.switched).toBe(true);
     expect(result.segmentSeq).toBe(2);
@@ -193,9 +193,9 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
     expect(epoch.cutoffMessageId, "cutoff = 最近 keep 条的第一条").toBe("m5");
   });
 
-  it("SS-7: 没有可切的内容（keep ≥ 时间线）不写空段", () => {
+  it("SS-7: 没有可切的内容（keep ≥ 时间线）不写空段", async () => {
     seed(3);
-    const result = performSegmentSwitch(S, { keepCount: 10, now: 1000 });
+    const result = await performSegmentSwitch(S, { keepCount: 10, now: 1000 });
     expect(result.switched, "切不出东西就不许写 marker").toBe(false);
     expect(result.reason).toContain("nothing to cut");
     expect(
@@ -204,13 +204,13 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
     ).toHaveLength(0);
   });
 
-  it("SS-2: 模型视图 = [marker, ...最近 keep 条]（与 compact 同形）", () => {
+  it("SS-2: 模型视图 = [marker, ...最近 keep 条]（与 compact 同形）", async () => {
     seed(6);
-    const result = performSegmentSwitch(S, { keepCount: 2, now: 1000 });
+    const result = await performSegmentSwitch(S, { keepCount: 2, now: 1000 });
     expect(listMessages(S).map((m) => m.id)).toEqual([result.epochId, "m5", "m6"]);
   });
 
-  it("SS-3: handoff 8 段齐全，且带上最近用户原话与路径", () => {
+  it("SS-3: handoff 8 段齐全，且带上最近用户原话与路径", async () => {
     createMessage({ id: "u1", role: "user", content: "请在 C:\\repo\\src\\a.ts 里修掉这个 bug", timestamp: 1, status: "done" }, S);
     createMessage({ id: "u2", role: "user", content: "别动 public API", timestamp: 2, status: "done" }, S);
 
@@ -237,15 +237,15 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
     expect(handoff).toContain("C:\\repo\\src\\a.ts");
   });
 
-  it("SS-4: 空会话不写（如实返回原因）", () => {
-    const result = performSegmentSwitch(S, { now: 1 });
+  it("SS-4: 空会话不写（如实返回原因）", async () => {
+    const result = await performSegmentSwitch(S, { now: 1 });
     expect(result.switched).toBe(false);
     expect(result.reason).toContain("empty");
   });
 
-  it("SS-5: 决策写进 context_steward_decision 事件（诊断面，不混进用户消息）", () => {
+  it("SS-5: 决策写进 context_steward_decision 事件（诊断面，不混进用户消息）", async () => {
     seed(6);
-    const result = performSegmentSwitch(S, { keepCount: 2, now: 1000 });
+    const result = await performSegmentSwitch(S, { keepCount: 2, now: 1000 });
     const events = getEventLog().readRange(S, 1, 50);
     const decision = events.find((e) => e.type === "context_steward_decision");
     expect(decision, "决策事件必须落库").toBeTruthy();
@@ -255,7 +255,7 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
     expect(listMessages(S).some((m) => String(m.content).includes("steward_decision"))).toBe(false);
   });
 
-  it("SS-6: extractPathsFrom 去重保序、只取像路径的串", () => {
+  it("SS-6: extractPathsFrom 去重保序、只取像路径的串", async () => {
     const paths = extractPathsFrom([
       { content: "看 C:\\repo\\a.ts 和 /var/log/app.log，再看 C:\\repo\\a.ts" },
       { content: "没有路径" },
@@ -275,7 +275,7 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
    * `readLatestContextEpoch(timeline).segmentSeq + 1`，或去掉 `seq: segmentSeq`
    * 让 metadata 从 id 尾号取序号 ⇒ 本条红。
    */
-  it("SS-8: 已有第 9 段 ⇒ 新 switch 是第 10 段；seq 与段号都从时间线算，id 尾号不作数", () => {
+  it("SS-8: 已有第 9 段 ⇒ 新 switch 是第 10 段；seq 与段号都从时间线算，id 尾号不作数", async () => {
     seed(6);
     /* 老会话：时间线里已有第 9 段（seq=9），cutoff 在第一段 */
     createMessage({
@@ -315,7 +315,7 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
       }) ?? undefined,
     }, S);
 
-    const result = performSegmentSwitch(S, { keepCount: 2, now: 1000 });
+    const result = await performSegmentSwitch(S, { keepCount: 2, now: 1000 });
     expect(result.switched).toBe(true);
     expect(result.segmentSeq, "已有最大段号 9 ⇒ 新段必须是 10（不是最新那条的 1+1=2）").toBe(10);
 
@@ -344,7 +344,7 @@ describe("performSegmentSwitch — 写入 switch epoch", () => {
    * 变红方式：`selectLatestContextEpoch` 改回 `seq` 优先 ⇒ 本条红（选到老 cutoff，
    * 模型视图露出 m2–m6 而不是只剩 m6）。
    */
-  it("SS-9: 重启后新 epoch 的 seq 更小但 createdAt 更新 ⇒ 模型视图切到新 cutoff", () => {
+  it("SS-9: 重启后新 epoch 的 seq 更小但 createdAt 更新 ⇒ 模型视图切到新 cutoff", async () => {
     seed(6);
     /* 老 epoch：序号大、创建得早（cutoff = m2）；时间戳放在历史之前，免得它落在新 cutoff 之后 */
     createMessage({

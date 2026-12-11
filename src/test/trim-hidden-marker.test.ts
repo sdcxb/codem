@@ -149,17 +149,27 @@ describe("索引裁剪的持久标记（hidden vs trimmed）", () => {
     resetReadCaches();
   });
 
-  it("TRIM-1: 裁剪发出的是 `trim: true`（不是普通软删除）", async () => {
+  it("TRIM-1: 裁剪发出的是专用命令 `messages.trim`（不是普通软删除、也不是 messages.delete）", async () => {
     seed(6);
     await flushSessionLogWrites();
     await trimIndexedMessages({ keepPerSession: 3 });
 
-    const writes = port
+    /*
+     * 2026-12：裁剪的写路径从 `messages.delete { trim: true }` 改成专用命令
+     * `messages.trim { session_id, ids }`。专用命令**只**表达"标记为已裁剪"，
+     * 不会顺带拥有删除命令的其它语义（闸门、计数、跨会话 id），也就不会漂移。
+     */
+    const trimWrites = port
       .__writes()
-      .filter((w) => w.command === "messages.delete")
+      .filter((w) => w.command === "messages.trim")
       .map((w) => w.params ?? {});
-    expect(writes.length, "裁剪应当发出一条 messages.delete").toBeGreaterThan(0);
-    expect(writes[0].trim, "必须带 trim 标记，否则读路径无法与压缩区分").toBe(true);
+    expect(trimWrites.length, "裁剪应当发出 messages.trim").toBeGreaterThan(0);
+    expect(trimWrites[0].session_id, "裁剪必须带会话作用域").toBe(SESSION);
+    expect(trimWrites[0].ids, "只裁最早那批（保留最新 3 条）").toEqual(["m0", "m1", "m2"]);
+    expect(
+      port.__writes().some((w) => w.command === "messages.delete"),
+      "裁剪不该退化成 messages.delete（尤其不能是硬删除）",
+    ).toBe(false);
   });
 
   it("TRIM-2: 库里那一行变成 hidden=1 **且** trimmed=1；压缩隐藏则是 trimmed=0", async () => {

@@ -21,7 +21,7 @@
  */
 
 import { getEventLog } from "../storage/event-log";
-import { listMessages } from "../storage/message";
+import * as MessageStorage from "../storage/message";
 import { localTimeParts, offsetLabel } from "../time/local-time";
 
 // ========== Configuration ==========
@@ -41,13 +41,26 @@ export interface TimeContextConfig {
    * ★ 第 184 波（G7）：**调用方已经读到的消息列表**（可选）。
    *
    * 为什么需要它：本模块回退到"读消息表"来算"距上一条模型可见消息过了多久"，
-   * 而调用方（`AgenticLoop`）在**同一轮**里已经全量读过一次消息表（`buildMessages`）。
-   * 不传的话就是一轮两次全量读（内存镜像 merge + 全量排序 + map）—— 实测就是这么读的。
+   * 而调用方（`AgenticLoop`）在**同一轮**里已经读过一次消息窗口（`buildMessages`）。
+   * 不传的话就是第二轮消息读。
    *
-   * 语义边界：**只是省一次读**。给了就用、没给就自己读（行为与结果都不变）。
+   * 语义边界：**只是省一次读**。给了就用、没给就自己读一页（见下）。
    */
   preloadedMessages?: Array<{ timestamp?: unknown }>;
+  /**
+   * ★ 2026-12（P3）：回退原因回调（诊断用）。
+   *
+   * 回退**只读一页**（最新 N 条）而不是整份会话；读不到/页为空时把原因交给调用方，
+   * 不把"读不到"静默渲染成 `unavailable`。
+   */
+  onFallbackReason?: (reason: string) => void;
 }
+
+/** 回退读消息表时只取**最新一页**（有界；不再整会话读） */
+const TIME_CONTEXT_FALLBACK_PAGE = 200;
+
+/** 最近一次回退原因（按会话；诊断/判据可读，不静默） */
+const lastFallbackReasons = new Map<string, string>();
 
 // ========== State ==========
 
@@ -130,13 +143,30 @@ function formatDuration(ms: number): string {
  * `unavailable`，而不是真实时长。这不是数据缺陷，是**读不到被当成了没有**。
  * （同一根因在维护审计里闹出过更大的数字：同一份数据两次维护报 934 与 749。）
  *
- * 回退顺序：事件（最准，含工具结果时间）→ 消息表（`MessageStorage.listMessages`，
- * 索引 + 权威日志的合并视图）→ 都没有才返回 null（那才是真的"没有可依据的时间"）。
+ * 回退顺序：事件（最准，含工具结果时间）→ 消息表（**只取最新一页**，见
+ * `TIME_CONTEXT_FALLBACK_PAGE`）→ 都没有才返回 null（那才是真的"没有可依据的时间"）。
+ *
+ * ## 2026-12（P3）：回退从"整会话读"改成"一页有界读"
+ *
+ * 旧实现 `listMessages(sessionId)` 一次读整份会话（镜像 merge + 全量排序）只为拿
+ * 最后一条时间戳。大会话上这是每轮一次的无界读。现在：
+ * - 调用方传了 `preloadedMessages`（本轮的有界窗口）⇒ 直接用它；
+ * - 否则用 `listMessagesPage` 取**最新一页**，页内取最大时间戳；
+ * - 读失败/页为空 ⇒ 返回 null，并通过 `onFallbackReason` 给出**显式原因**。
  */
-function findLastVisibleMessageTime(
+async function findLastVisibleMessageTime(
   sessionId: string,
   preloadedMessages?: Array<{ timestamp?: unknown }>,
-): number | null {
+  onFallbackReason?: (reason: string) => void,
+): Promise<number | null> {
+  const report = (reason: string): void => {
+    lastFallbackReasons.set(sessionId, reason);
+    try {
+      onFallbackReason?.(reason);
+    } catch {
+      /* 诊断回调不许影响提示词拼装 */
+    }
+  };
   try {
     const events = getEventLog().readAll(sessionId);
     for (let i = events.length - 1; i >= 0; i--) {
@@ -146,6 +176,7 @@ function findLastVisibleMessageTime(
         evt.type === "assistant_text" ||
         evt.type === "tool_result"
       ) {
+        lastFallbackReasons.delete(sessionId);
         return evt.timestamp;
       }
     }
@@ -153,25 +184,49 @@ function findLastVisibleMessageTime(
     // 事件日志可能不存在（新会话）
   }
   /*
-   * 回退：消息表（索引 + 权威日志的合并视图）。
-   *
-   * ⚠️ 必须是**同步**回退：提示词拼装是同步的，需要"这一次就要拿到值"——
-   * 任何"后台算好、下次再用"的写法都救不了它要救的那个场景（启动后第一轮）。
-   * `message.ts` 不 import `time-context`，所以这里是单向依赖，没有环。
+   * 回退：消息表（**最新一页**）。`message.ts` 不 import `time-context`，
+   * 所以这里是单向依赖，没有环。
    */
   try {
-    // 第 184 波（G7）：调用方在同一轮里已读过就用它，省掉这一轮第二次全量读
-    const list = preloadedMessages ?? listMessages(sessionId);
-    let last: number | null = null;
-    for (const m of list) {
-      const ts = Number((m as { timestamp?: unknown }).timestamp);
-      if (Number.isFinite(ts) && ts > 0 && (last === null || ts > last)) last = ts;
+    /* 第 184 波（G7）：调用方在同一轮里已读过窗口就用它，省掉这一轮第二次读 */
+    if (preloadedMessages) {
+      const last = maxTimestampOf(preloadedMessages);
+      if (last !== null) {
+        lastFallbackReasons.delete(sessionId);
+        return last;
+      }
+      report("preloaded-window-empty");
+      return null;
     }
-    if (last !== null) return last;
-  } catch {
-    // 消息表也不可用：下面返回 null（那才是真的"没有可依据的时间"）
+    const page = await MessageStorage.listMessagesPage(sessionId, {
+      limit: TIME_CONTEXT_FALLBACK_PAGE,
+    });
+    const last = maxTimestampOf(page.items);
+    if (last !== null) {
+      lastFallbackReasons.delete(sessionId);
+      return last;
+    }
+    report(page.total === 0 ? "message-table-empty" : "latest-page-has-no-timestamp");
+  } catch (e) {
+    /* 消息表也不可用：如实记原因，下面返回 null（那才是真的"没有可依据的时间"） */
+    report(`message-page-unavailable: ${e instanceof Error ? e.message : String(e)}`);
   }
   return null;
+}
+
+/** 窗口内最大时间戳（无效值跳过；空窗口 → null） */
+function maxTimestampOf(list: ReadonlyArray<{ timestamp?: unknown }>): number | null {
+  let last: number | null = null;
+  for (const m of list) {
+    const ts = Number((m as { timestamp?: unknown }).timestamp);
+    if (Number.isFinite(ts) && ts > 0 && (last === null || ts > last)) last = ts;
+  }
+  return last;
+}
+
+/** 最近一次回退到消息页的**显式原因**（没有回退/成功读到 → undefined） */
+export function lastTimeContextFallbackReason(sessionId: string): string | undefined {
+  return lastFallbackReasons.get(sessionId);
 }
 
 // ========== Public API ==========
@@ -185,12 +240,12 @@ function findLastVisibleMessageTime(
  * @param config 配置
  * @returns 时间上下文文本，空字符串表示无需注入
  */
-export function buildTimeContext(
+export async function buildTimeContext(
   sessionId: string,
   turn: number,
   step: number,
   config: TimeContextConfig = {},
-): string {
+): Promise<string> {
   const now = Date.now();
   const timeZone = config.timeZone || getProcessTimeZone();
   const refreshIntervalMs = config.refreshIntervalMs ?? 0;
@@ -214,7 +269,11 @@ export function buildTimeContext(
   const timestampStr = formatTimestamp(new Date(now), timeZone);
 
   // 计算经过时间
-  const lastVisibleTime = findLastVisibleMessageTime(sessionId, config.preloadedMessages);
+  const lastVisibleTime = await findLastVisibleMessageTime(
+    sessionId,
+    config.preloadedMessages,
+    config.onFallbackReason,
+  );
   const elapsedStr = lastVisibleTime
     ? formatDuration(now - lastVisibleTime)
     : "unavailable";
@@ -236,4 +295,5 @@ export function buildTimeContext(
  */
 export function clearTimeContext(sessionId: string): void {
   injectionHistory.delete(sessionId);
+  lastFallbackReasons.delete(sessionId);
 }

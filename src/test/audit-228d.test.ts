@@ -7,6 +7,7 @@
  * ⚠️ 本文件里不许出现反引号；中文引号一律「」。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -126,17 +127,14 @@ describe("MA（第三批）：记忆侧", () => {
     const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: "[]" }) };
     (engine as unknown as { providers: unknown }).providers = { get: () => provider };
     (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-    vi.spyOn(MessageStorage, "listMessages").mockImplementation(
-      () =>
-        [
+    mockPagedMessageStorage(() => [
           ...Array.from({ length: messageCount }, (_, i) => ({
             id: "m" + i,
             role: i % 2 ? "assistant" : "user",
             content: i % 2 ? "x" : userText,
           })),
           ...extraMessages,
-        ] as never,
-    );
+        ]);
     let call = 0;
     vi.spyOn(engine, "spawnForked").mockImplementation((async () => {
       const payload = payloads[Math.min(call, payloads.length - 1)];

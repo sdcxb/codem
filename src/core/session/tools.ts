@@ -408,22 +408,77 @@ export function createQuerySessionResultTool(): ToolDef {
       const sessionId = args.session_id as string;
       const count = Math.min((args.message_count as number) || 1, 5);
 
-      // 从 DB 读取目标会话的消息
-      const messages = MessageStorage.listMessages(sessionId);
-      const assistantMessages = messages.filter((m) => m.role === "assistant" && m.content);
-
-      if (assistantMessages.length === 0) {
+      /**
+       * ★ 2026-12 超大会话（P3）：**从最新往回分页**找最近 N 条 assistant 输出，
+       * 不再 `listMessages(sessionId)` 整会话读。
+       *
+       * 预算：最多扫 `QUERY_RESULT_SCAN_BUDGET` 条 / 每次一页 `QUERY_RESULT_PAGE_SIZE`。
+       * 到预算还没有输出 ⇒ **如实说"最近 N 条里没有"**（这不是"该会话没有输出"）。
+       */
+      const QUERY_RESULT_PAGE_SIZE = 100;
+      const QUERY_RESULT_SCAN_BUDGET = 1000;
+      const recent: Array<{ id: string; content: string; timestamp: number; toolCalls?: Array<{ tool: string }> }> = [];
+      let scanned = 0;
+      let hasOlder = false;
+      let cursor: { beforeTimestamp: number; beforeId: string } | null = null;
+      try {
+        while (recent.length < count && scanned < QUERY_RESULT_SCAN_BUDGET) {
+          const page = await MessageStorage.listMessagesPage(sessionId, {
+            limit: QUERY_RESULT_PAGE_SIZE,
+            includeToolCalls: true,
+            ...(cursor ? { beforeTimestamp: cursor.beforeTimestamp, beforeId: cursor.beforeId } : {}),
+          });
+          if (page.items.length === 0) {
+            hasOlder = page.hasMore === true;
+            break;
+          }
+          for (let i = page.items.length - 1; i >= 0 && recent.length < count; i -= 1) {
+            const m = page.items[i];
+            if (m.role === "assistant" && typeof m.content === "string" && m.content) {
+              recent.push({
+                id: m.id,
+                content: m.content,
+                timestamp: m.timestamp,
+                ...(m.toolCalls ? { toolCalls: m.toolCalls.map((tc) => ({ tool: tc.tool })) } : {}),
+              });
+            }
+          }
+          scanned += page.items.length;
+          hasOlder = page.hasMore === true;
+          if (!hasOlder) break;
+          const oldest = page.items[0];
+          if (!oldest || typeof oldest.id !== "string" || !Number.isFinite(oldest.timestamp)) break;
+          cursor = { beforeTimestamp: oldest.timestamp, beforeId: oldest.id };
+        }
+      } catch (e) {
+        const text = e instanceof Error ? e.message : String(e);
         return {
           title: `query_session_result: ${sessionId.substring(0, 12)}...`,
-          output: zh ? "该会话暂无 assistant 输出。" : "No assistant output in this session yet.", isError: false,
+          output: (zh ? "读取目标会话失败（不代表没有输出）：" : "Failed to read the target session (this does NOT mean there is no output): ") + text,
+          isError: true,
         };
       }
 
-      // 获取最近 N 条 assistant 消息
-      const recent = assistantMessages.slice(-count);
-      const output = recent
+      // 分页是"从新到旧"收集的，输出保持时间顺序（最新的在最后）
+      const assistantMessages = recent.reverse();
+
+      if (assistantMessages.length === 0) {
+        const partial = hasOlder
+          ? zh
+            ? `（已扫描最近 ${scanned} 条消息，会话更早的部分没有读完。）`
+            : ` (scanned the newest ${scanned} messages; older history was not read.)`
+          : "";
+        return {
+          title: `query_session_result: ${sessionId.substring(0, 12)}...`,
+          output:
+            (zh ? "该会话暂无 assistant 输出。" : "No assistant output in this session yet.") + partial,
+          isError: false,
+        };
+      }
+
+      const output = assistantMessages
         .map((m, i) => {
-          const header = `[${i + 1}/${recent.length}] ${zh ? "时间" : "Time"}: ${new Date(m.timestamp).toLocaleString()}`;
+          const header = `[${i + 1}/${assistantMessages.length}] ${zh ? "时间" : "Time"}: ${new Date(m.timestamp).toLocaleString()}`;
           const content = m.content.substring(0, 2000); // 限制单条 2000 字符
           const tools = m.toolCalls && m.toolCalls.length > 0
             ? `\n${zh ? "工具调用" : "Tool calls"}: ${m.toolCalls.map((tc) => tc.tool).join(", ")}`

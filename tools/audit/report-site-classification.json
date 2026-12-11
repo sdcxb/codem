@@ -2,8 +2,8 @@
   "_note": "上报点分诊登记表（第 90 轮）。每条 = 一个 `report<Kind>` 调用点（key 为 `文件::area::#第几次出现`，由 tools/audit/scan-report-sites.mjs --json 的 `key` 字段给出，**别自己拼**）。`status: triaged` = 逐处看过并写了理由；`status: pending` = 还没逐处分诊（只记当前实际通道）。闸门 tools/audit/scan-report-sites.mjs --check 要求：新站点必须登记、kind 必须与实际一致、登记不许过期、`_counts` 必须与 `sites` 现算一致；pending 数量在用例里做**棘轮（只许降不许升）**。",
   "_how_to_triage": "真失败 ⇒ persist（写盘）/ action（功能没生效）；自检、普查、对账、自愈的**发现** ⇒ advisory —— ★ 但第 50 波起多一步：**先问「用户有没有可介入的动作」**。有（如凭据普查 ⇒ 轮换密钥）⇒ advisory（用户可见）；没有（已自动修好、要我们自己看）⇒ **只进日志**（console.log/warn，别进上报通道）。判完把这行改成 status: triaged + 一句真实理由（写清「为什么它不是另一种」）。★ 补站点后 `_counts` 一律**从 sites 现算**（第 188 波手写漏记 2 条 ⇒ 扫描 247 / 缓存 245 两个数字并存）。",
   "_counts": {
-    "total": 320,
-    "triaged": 320,
+    "total": 322,
+    "triaged": 322,
     "pending": 0
   },
   "sites": [
@@ -1665,6 +1665,13 @@
       "family": "消息与索引写入/读取失败（权威日志已写但索引没跟上、索引裁剪跳过、FTS 未更新、计数未重算）—— **写盘失败**；索引可由日志重建，但仍属失败"
     },
     {
+      "site": "src/core/storage/message.ts::message.trimIndexedMessages::#2",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "引擎 messages.trim 写失败 ⇒ 本批未裁剪；只推迟，不会按会话大小跳过",
+      "family": "消息与索引写入/读取失败（权威日志已写但索引没跟上、索引裁剪跳过、FTS 未更新、计数未重算）—— **写盘失败**；索引可由日志重建，但仍属失败"
+    },
+    {
       "site": "src/core/storage/message.ts::message.updateMessage.index::#1",
       "kind": "persist",
       "status": "triaged",
@@ -2239,6 +2246,13 @@
       "status": "triaged",
       "reason": "旧数据自动迁移失败 ⇒ action：本次仍可用新库，但旧历史未搬入，下次启动重试。",
       "round": 259
+    },
+    {
+      "site": "src/core/storage/session-jsonl.ts::sessionLog.backfillBatch::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "回填的一批消息没有写进权威日志（分页回填的批量写盘失败）⇒ persist：权威副本缺行，索引损坏后这些会话无法完整重建；调用方据此把本次回填计为『没做完』并在下次维护重试。",
+      "round": 309
     }
   ],
   "_families": {

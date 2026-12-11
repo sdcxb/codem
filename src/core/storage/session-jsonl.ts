@@ -416,6 +416,77 @@ function attachmentsForLog(message: Message): Array<Record<string, unknown>> | u
 }
 
 /**
+ * 一条消息 → 一行日志记录（**写侧唯一序列化入口**）。
+ *
+ * 抽出来是为了让「逐条追加」与「回填批量追加」共用同一份字段白名单：
+ * 两个写入器各写一份字面量，就是"某天修好了单条路径、批量路径仍然丢字段"的开始
+ * （这个文件里 `hidden` / `retrievedSources` / `metadata` 都因为分叉丢过一次）。
+ */
+function logRecordForMessage(sessionId: string, message: Message): JsonlMessageRecord {
+  /** 附件进日志的形态（正文过滤掉，见 `attachmentsForLog`）：**算一次**，别在字面量里调两遍 */
+  const logAttachments = attachmentsForLog(message);
+  return {
+    v: LINE_VERSION,
+    id: message.id,
+    sessionId,
+    role: message.role,
+    content: typeof message.content === "string" ? message.content : "",
+    ...(message.reasoning ? { reasoning: message.reasoning } : {}),
+    timestamp: message.timestamp ?? Date.now(),
+    ...(message.model ? { model: message.model } : {}),
+    ...(message.status ? { status: message.status } : {}),
+    ...((message as any).toolCalls ? { toolCalls: (message as any).toolCalls } : {}),
+    ...((message as any).generatedFiles ? { generatedFiles: (message as any).generatedFiles } : {}),
+    /**
+     * B-3：引用来源必须进权威日志。
+     *
+     * 之前这里没有它 —— 于是"索引可从日志重建"在这一个字段上不成立：
+     * 索引裁剪 / 索引损坏重建之后，消息的 `retrievedSources` 永久消失
+     * （`MessageBubble` 的引用块跟着消失，用户看到的是"引用来源没了"）。
+     */
+    ...((message as any).retrievedSources ? { retrievedSources: (message as any).retrievedSources } : {}),
+    /**
+     * ## 第 47 轮补（数据面审计 P1-1）：**压缩状态必须进权威日志**
+     *
+     * 缺陷形态：`hidden` / `trimmed` 只存在于索引里，日志没有它们。
+     * 于是"索引可从日志重建"这条不变量在这两列上**不成立** —— 重建之后
+     * （裁剪后的 `hidden=1` 变成 `?? 0` = 可见）**所有被压缩掉的消息原地复活**：
+     * 用户列表里凭空多出几百条旧消息，模型上下文跟着涨回去
+     * （正是本项目打过的那场"压缩 840 条、token 一点没降"的仗）。
+     *
+     * 触发路径是真实的、而且和损坏恢复是同一条：
+     * 库文件损坏 → `open_with_recovery` 建**空库** → 写"索引需要重建"标记 →
+     * 维护从日志重建 → 每一行都是新 INSERT（`hidden` 取不到"库里的原值"，
+     * 因为库里根本没有那一行）→ 全部按 `hidden = 0` 落库。
+     *
+     * 所以这两列必须由**权威副本**承载。只写非 0 值（`hidden=0` / `trimmed` 不写）
+     * 是为了让日志体积与既有格式尽量不变 —— 读侧一律 `?? 0`，语义等价。
+     *
+     * ⚠️ 第 184 波存储审计 S2：写侧 / 读侧（`logMirrorMessage`）/ 重建侧
+     * （`session-log-bridge.ts`）/ 合并防线（`listMessagesMerged`）**共用**
+     * `hiddenFlagOf` / `trimmedFlagOf` / `isRecordHidden` —— 这四处曾经各写一份，
+     * 其中一份把数字与布尔比（恒不成立），那道防线因此**从未生效**。
+     */
+    ...(hiddenFlagOf(message as { hidden?: unknown }) ? { hidden: hiddenFlagOf(message as { hidden?: unknown }) } : {}),
+    ...(trimmedFlagOf(message as { trimmed?: unknown }) ? { trimmed: trimmedFlagOf(message as { trimmed?: unknown }) } : {}),
+    /**
+     * ## 附件与 metadata 也必须进权威日志（第 103+ 轮）
+     *
+     * 理由与 `hidden` / `retrievedSources` 同一句话：**日志是权威、索引可重建** ——
+     * 一个字段只要不在日志里，"重建之后它还在不在"就取决于索引有没有被裁/重建过，
+     * 而那正是这条架构要防的事。
+     *
+     * 另外这两条还有一条**写路径**上的必要性：`updateMessage` 是"取现存快照 + 本次改动"
+     * 再追加一行（后写者胜）。快照里没有的字段，新写的那一行就没有 ——
+     * 于是"更新一次正文"这件事会顺带把这些字段从权威副本里抹掉。
+     * 写侧与读侧（`logMirrorMessage`）必须**共用同一份字段定义**，这个缺陷才不会从另一头回来。
+     */
+    ...((message as any).metadata ? { metadata: (message as any).metadata } : {}),
+    ...(logAttachments ? { attachments: logAttachments } : {}),
+  };
+}
+
+/**
  * 追加一条消息（**追加即持久**，不做任何整库导出）。
  *
  * 失败只记日志、不抛：调用方（消息写入路径）已经有 SQLite 索引兜底，
@@ -439,71 +510,8 @@ export function appendSessionMessage(sessionId: string, message: Message): Promi
        */
       const mine = pendingAppendsBySession.get(sessionId);
       if (mine && mine.size > 0) await Promise.allSettled([...mine]);
-
-      /** 附件进日志的形态（正文过滤掉，见 `attachmentsForLog`）：**算一次**，别在字面量里调两遍 */
-      const logAttachments = attachmentsForLog(message);
-
-      const record: JsonlMessageRecord = {
-        v: LINE_VERSION,
-        id: message.id,
-        sessionId,
-        role: message.role,
-        content: typeof message.content === "string" ? message.content : "",
-        ...(message.reasoning ? { reasoning: message.reasoning } : {}),
-        timestamp: message.timestamp ?? Date.now(),
-        ...(message.model ? { model: message.model } : {}),
-        ...(message.status ? { status: message.status } : {}),
-        ...((message as any).toolCalls ? { toolCalls: (message as any).toolCalls } : {}),
-        ...((message as any).generatedFiles ? { generatedFiles: (message as any).generatedFiles } : {}),
-        /**
-         * B-3：引用来源必须进权威日志。
-         *
-         * 之前这里没有它 —— 于是"索引可从日志重建"在这一个字段上不成立：
-         * 索引裁剪 / 索引损坏重建之后，消息的 `retrievedSources` 永久消失
-         * （`MessageBubble` 的引用块跟着消失，用户看到的是"引用来源没了"）。
-         */
-        ...((message as any).retrievedSources ? { retrievedSources: (message as any).retrievedSources } : {}),
-        /**
-         * ## 第 47 轮补（数据面审计 P1-1）：**压缩状态必须进权威日志**
-         *
-         * 缺陷形态：`hidden` / `trimmed` 只存在于索引里，日志没有它们。
-         * 于是"索引可从日志重建"这条不变量在这两列上**不成立** —— 重建之后
-         * （裁剪后的 `hidden=1` 变成 `?? 0` = 可见）**所有被压缩掉的消息原地复活**：
-         * 用户列表里凭空多出几百条旧消息，模型上下文跟着涨回去
-         * （正是本项目打过的那场"压缩 840 条、token 一点没降"的仗）。
-         *
-         * 触发路径是真实的、而且和损坏恢复是同一条：
-         * 库文件损坏 → `open_with_recovery` 建**空库** → 写"索引需要重建"标记 →
-         * 维护从日志重建 → 每一行都是新 INSERT（`hidden` 取不到"库里的原值"，
-         * 因为库里根本没有那一行）→ 全部按 `hidden = 0` 落库。
-         *
-         * 所以这两列必须由**权威副本**承载。只写非 0 值（`hidden=0` / `trimmed` 不写）
-         * 是为了让日志体积与既有格式尽量不变 —— 读侧一律 `?? 0`，语义等价。
-         *
-         * ⚠️ 第 184 波存储审计 S2：写侧 / 读侧（`logMirrorMessage`）/ 重建侧
-         * （`session-log-bridge.ts`）/ 合并防线（`listMessagesMerged`）**共用**
-         * `hiddenFlagOf` / `trimmedFlagOf` / `isRecordHidden` —— 这四处曾经各写一份，
-         * 其中一份把数字与布尔比（恒不成立），那道防线因此**从未生效**。
-         */
-        ...(hiddenFlagOf(message as { hidden?: unknown }) ? { hidden: hiddenFlagOf(message as { hidden?: unknown }) } : {}),
-        ...(trimmedFlagOf(message as { trimmed?: unknown }) ? { trimmed: trimmedFlagOf(message as { trimmed?: unknown }) } : {}),
-        /**
-         * ## 附件与 metadata 也必须进权威日志（第 103+ 轮）
-         *
-         * 理由与 `hidden` / `retrievedSources` 同一句话：**日志是权威、索引可重建** ——
-         * 一个字段只要不在日志里，"重建之后它还在不在"就取决于索引有没有被裁/重建过，
-         * 而那正是这条架构要防的事。
-         *
-         * 另外这两条还有一条**写路径**上的必要性：`updateMessage` 是"取现存快照 + 本次改动"
-         * 再追加一行（后写者胜）。快照里没有的字段，新写的那一行就没有 ——
-         * 于是"更新一次正文"这件事会顺带把这些字段从权威副本里抹掉。
-         * 写侧与读侧（`logMirrorMessage`）必须**共用同一份字段定义**，这个缺陷才不会从另一头回来。
-         */
-        ...((message as any).metadata ? { metadata: (message as any).metadata } : {}),
-        ...(logAttachments ? { attachments: logAttachments } : {}),
-      };
       // Rust 侧 append_file 会补一个换行 —— 正好是 JSONL 需要的行分隔
-      await appendFile(await sessionLogPath(sessionId), JSON.stringify(record));
+      await appendFile(await sessionLogPath(sessionId), JSON.stringify(logRecordForMessage(sessionId, message)));
     } catch (e) {
       /**
        * ★ 第 233 轮审计：**权威副本写失败必须对用户可见**。
@@ -521,6 +529,60 @@ export function appendSessionMessage(sessionId: string, message: Message): Promi
     }
   })();
   trackPendingAppend(sessionId, task);
+  return task;
+}
+
+/**
+ * **批量**追加（回填专用，2026-12：把回填从"整份载入"改成"分页流式"）。
+ *
+ * ## 为什么要单独一条写路径（而不是循环 `appendSessionMessage`）
+ *
+ * 20k 条消息逐条 `appendFile` = 20k 次 IPC + 20k 次 `sync_all`：
+ * 回填会从"几秒"变成"几分钟"，而启动维护**不许**占着窗口那么久。
+ * 这里把一整批（≤ 页大小，默认 200、硬上限 500）序列化成一个字符串，
+ * 一次 `append_file` 落盘 —— Rust 侧 `append_file_impl` 会原样写入内嵌换行，
+ * 末尾再补一个，正好是 JSONL 的行分隔。
+ *
+ * ## 与单条追加的契约差异（刻意）
+ *
+ * - **失败会抛**：单条追加在消息写入路径上，抛会打断对话（那边有索引兜底）；
+ *   回填是维护动作，调用方必须知道"这一批到底落没落"—— 否则"回填了 N 条"
+ *   可能把写失败也算进去（本仓库反复消灭的"假成功"）。
+ * - 仍然先等本会话在途的压缩/追加落定（与单条追加同一窗口、同一理由）。
+ * - 仍然走 `trackPendingAppend`（登记的是**不会 reject 的视图**，供
+ *   `flushSessionLogWrites` / 压缩的"有没有别的写在途"判断使用）。
+ *
+ * @returns 实际写进去的条数（= 有效条数）
+ */
+export function appendSessionMessages(sessionId: string, messages: readonly Message[]): Promise<number> {
+  const list = messages.filter((m) => m && typeof m.id === "string" && m.id.length > 0);
+  if (list.length === 0) return Promise.resolve(0);
+  const task = (async () => {
+    const mine = pendingAppendsBySession.get(sessionId);
+    if (mine && mine.size > 0) await Promise.allSettled([...mine]);
+    const lines = list.map((m) => JSON.stringify(logRecordForMessage(sessionId, m)));
+    try {
+      await appendFile(await sessionLogPath(sessionId), lines.join("\n"));
+    } catch (e) {
+      reportPersistFailure(
+        "sessionLog.backfillBatch",
+        e,
+        `会话 ${sessionId} 的**一批 ${list.length} 条**回填消息没有写进权威日志（索引仍在，下次维护会重试）。` +
+          `权威副本缺行意味着这份会话在索引损坏后无法完整重建。`,
+      );
+      throw e;
+    }
+    return list.length;
+  })();
+  // 登记"不会 reject 的视图"：`flushSessionLogWrites` 用的是 allSettled，但
+  // `trackPendingAppend` 里 `void task.finally(...)` 在 reject 时会产生未处理的拒绝。
+  trackPendingAppend(
+    sessionId,
+    task.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
   return task;
 }
 
@@ -1016,7 +1078,16 @@ function fastHeaderDeleted(line: string): boolean {
 }
 
 interface SessionLogIdScan {
+  /** 活着的消息 id（最后一次记录不是墓碑） */
   ids: Set<string>;
+  /**
+   * 最新一条记录是**墓碑**的消息 id（2026-12：回填必须能分辨"日志里没有"与"日志里已删"）。
+   *
+   * 为什么必须单独带出来：回填的去重判据原来只看 `ids`（活 id 集合），而墓碑会把 id 从
+   * `ids` 里删掉 —— 于是"索引里还有、日志里已删"的 id 会被判定为"日志里没有"，
+   * 回填再追加一条快照 = **把用户删掉的消息复活**（后写者胜）。墓碑必须也是"已经有结论"。
+   */
+  deleted: Set<string>;
   readable: boolean;
   error: Error | null;
   lines: number;
@@ -1029,7 +1100,8 @@ interface SessionLogIdScan {
  * 分窗扫描日志，只收集**活消息 id**（不保留任何正文）。
  *
  * 去重 / 墓碑语义与 `readSessionMessages` 完全一致：
- * - 快照行：`deleted` 为真值 ⇒ 从集合删掉该 id；否则加入（后写者胜 = Set 天然幂等）；
+ * - 快照行：`deleted` 为真值 ⇒ 从活集合删掉该 id、记进 `deleted`；否则加入活集合并从
+ *   `deleted` 里移除（后写者胜 = Set 天然幂等；"删除后又出现"的那条确实是活的）；
  * - delta 行：不产生 id（它的作用是在**已有快照**上追加正文，不改变集合），忽略；
  * - 坏行：跳过并计数；残尾后面的合法记录按 `salvageGluedRecord` 抢救回来。
  *
@@ -1038,6 +1110,8 @@ interface SessionLogIdScan {
  */
 async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdScan> {
   const ids = new Set<string>();
+  /** 最新一条记录是墓碑的 id（见 `SessionLogIdScan.deleted`） */
+  const deleted = new Set<string>();
   let lines = 0;
   let skippedLines = 0;
   let tornTailLines = 0;
@@ -1045,8 +1119,13 @@ async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdSca
   const applySnapshot = (record: { id?: unknown; deleted?: unknown }): void => {
     if (typeof record.id !== "string") return;
     // 与 `readSessionMessages` 同一判据：真值即墓碑（那里写的是 `if (record.deleted)`）
-    if (record.deleted) ids.delete(record.id);
-    else ids.add(record.id);
+    if (record.deleted) {
+      ids.delete(record.id);
+      deleted.add(record.id);
+    } else {
+      ids.add(record.id);
+      deleted.delete(record.id);
+    }
   };
   const path = await sessionLogPath(sessionId);
   try {
@@ -1072,8 +1151,13 @@ async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdSca
       if (header) {
         if (header.version > LINE_VERSION) throw new SessionLogVersionError(header.version);
         if (header.delta || header.id === null) return;
-        if (fastHeaderDeleted(line)) ids.delete(header.id);
-        else ids.add(header.id);
+        if (fastHeaderDeleted(line)) {
+          ids.delete(header.id);
+          deleted.add(header.id);
+        } else {
+          ids.add(header.id);
+          deleted.delete(header.id);
+        }
         return;
       }
 
@@ -1108,6 +1192,7 @@ async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdSca
     if (!isFileMissingError(e)) {
       return {
         ids,
+        deleted,
         readable: false,
         error: e instanceof Error ? e : new Error(String(e)),
         lines,
@@ -1118,7 +1203,7 @@ async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdSca
     }
     // 文件不存在 = 这个会话还没有日志（新会话 / 老会话未回填）⇒ 0 条是**定论**
   }
-  return { ids, readable: true, error: null, lines, skippedLines, tornTailLines, salvagedLines };
+  return { ids, deleted, readable: true, error: null, lines, skippedLines, tornTailLines, salvagedLines };
 }
 
 /**
@@ -1200,20 +1285,82 @@ export async function durableMessageIds(sessionId: string): Promise<Set<string>>
 }
 
 /**
- * 一次性回填：把 SQLite 里已有的消息导出成 JSONL（迁移用，幂等）。
+ * 日志里"哪些 id 已经有结论"的**流式快照**（只留 id，正文一进即弃）。
  *
- * 幂等性靠"已有日志里的 id 集合"判断：只补缺失的消息，不重写整个文件
- * （重写会丢并发追加的窗口）。
+ * 回填的去重必须同时看两份集合，缺一不可：
+ * - `live`：日志里已有这条消息 ⇒ 不再追加（后写者胜，旧行已经代表它）；
+ * - `deleted`：日志里最新一条是**墓碑** ⇒ **绝不**再追加（追加会把删除复活）。
+ *
+ * 读失败**照原样抛出**（"耐久性未知"绝不当成"日志里没有"——否则回填会把整份索引
+ * 再写一遍，或者把删掉的消息写回来）。
+ */
+export interface SessionLogIdState {
+  live: Set<string>;
+  deleted: Set<string>;
+}
+
+export async function sessionLogIdState(sessionId: string): Promise<SessionLogIdState> {
+  const scan = await scanSessionLogLiveIds(sessionId);
+  if (!scan.readable) throw scan.error ?? new Error("会话日志读取失败（无法判断哪些消息已经耐久）");
+  return { live: scan.ids, deleted: scan.deleted };
+}
+
+/**
+ * 回填**一批**消息（分页回填的最小写入单元，2026-12）。
+ *
+ * ## 去重 / 语义
+ *
+ * - 已经在日志里的（`state.live`）⇒ 跳过（后写者胜：日志里的那份已经是结论）；
+ * - 日志里最新是墓碑的（`state.deleted`）⇒ **跳过**（否则回填会复活用户删掉的消息）；
+ * - 其余 → 一次 `appendSessionMessages` 批量落盘，成功后把 id 记进 `state.live`，
+ *   于是同一个批次集合重复调用（重试/幂等）不会写第二遍。
+ *
+ * `state` 由调用方在**一次回填开始时**用 `sessionLogIdState` 取一次，然后逐页传回来 ——
+ * 这样"已有 id"只扫一遍日志，而不是每页扫一遍（20k 条 = 100 页 × 全量扫描会变成 O(n²)）。
+ *
+ * @returns `appended` = 本次真正写进日志的条数；`skipped` = 已有结论（含墓碑）的条数
+ */
+export async function backfillSessionLogBatch(
+  sessionId: string,
+  messages: readonly Message[],
+  state: SessionLogIdState,
+): Promise<{ appended: number; skipped: number }> {
+  /**
+   * 用 `Map` 而不是数组：同一批里出现重复 id 时**后写者胜**（与日志的读语义一致），
+   * 并且不会把同一条消息写成两行。分页路径上不会出现重复（引擎按主键给行），
+   * 这是给 `backfillSessionLog` 那个"手上有一份数组"的入口兜的。
+   */
+  const pending = new Map<string, Message>();
+  let skipped = 0;
+  for (const message of messages) {
+    if (!message || typeof message.id !== "string" || message.id.length === 0) {
+      skipped += 1;
+      continue;
+    }
+    if (state.live.has(message.id) || state.deleted.has(message.id)) {
+      skipped += 1;
+      continue;
+    }
+    pending.set(message.id, message);
+  }
+  const missing = [...pending.values()];
+  if (missing.length === 0) return { appended: 0, skipped };
+  await appendSessionMessages(sessionId, missing);
+  for (const message of missing) state.live.add(message.id);
+  return { appended: missing.length, skipped };
+}
+
+/**
+ * 一次性回填（小数组便利入口；启动维护走 `backfillSessionLogFromIndex` 的分页路径）。
+ *
+ * 幂等性靠"已有日志里的活 id 集合 + 墓碑集合"判断：只补缺失的消息，不重写整个文件
+ * （重写会丢并发追加的窗口）。超过一页的量请用分页回填 —— 这个入口会把整个数组
+ * 放在调用方内存里（它本来就是为"手上已经有一小份消息"的迁移/工具路径留的）。
  */
 export async function backfillSessionLog(sessionId: string, messages: Message[]): Promise<number> {
   if (messages.length === 0) return 0;
-  const existing = await durableMessageIds(sessionId);
-  let appended = 0;
-  for (const message of messages) {
-    if (existing.has(message.id)) continue;
-    await appendSessionMessage(sessionId, message);
-    appended++;
-  }
+  const state = await sessionLogIdState(sessionId);
+  const { appended } = await backfillSessionLogBatch(sessionId, messages, state);
   if (appended > 0) {
     console.log(`[SessionJSONL] 会话 ${sessionId} 回填 ${appended} 条消息到追加日志`);
   }

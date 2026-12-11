@@ -522,7 +522,7 @@ describe("ICM-1：真实 200 回合 / 3 段（真实 loop + 真实 thread histor
     expect(seg2Request, "第 2 段里的请求不许出现第 3 段 marker").not.toContain("[段切换 handoff] segment 3");
 
     /* ⑧ 每段旧事实都能由 thread history 找回（数据源必须是完整时间线，不是当前视图） */
-    const segments = segmentsFor(sessionId).segments;
+    const segments = (await segmentsFor(sessionId)).segments;
     const segmentOfIndex = (index: number) =>
       segments.find((s) => index >= s.startIndex && index <= s.endIndex)?.segmentSeq;
     const search = createThreadHistorySearchTool();
@@ -854,7 +854,7 @@ describe("ICM-5：换段期间的用户消息", () => {
     expect(view.filter((m) => (m.metadata as any)?.midTurnGuidance === true).length, "模型视图恰好一次").toBe(1);
 
     /* 落在新段（第 2 段），不是旧段 */
-    const info = segmentsFor(sessionId);
+    const info = await segmentsFor(sessionId);
     const index = timeline.findIndex((m) => m.id === guidanceMessages[0].id);
     const segment = info.segments.find((s) => index >= s.startIndex && index <= s.endIndex);
     expect(segment?.segmentSeq, "切换期间的消息必须进新段").toBe(2);
@@ -1034,7 +1034,7 @@ describe("MEM-T2：自动提取旧段事实", () => {
 
     /* 3 次真实换段（段 2/3/4），段与段之间继续积累消息 —— 旧段事实必须留在时间线里 */
     for (let segment = 0; segment < 3; segment += 1) {
-      const switched = performSegmentSwitch(sessionId, { keepCount: KEEP });
+      const switched = await performSegmentSwitch(sessionId, { keepCount: KEEP });
       expect(switched.switched, `第 ${segment + 1} 次换段必须真的切开`).toBe(true);
       expect(switched.segmentSeq, "段号必须 2/3/4").toBe(segment + 2);
       tick(10);

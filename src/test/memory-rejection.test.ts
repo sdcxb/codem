@@ -23,6 +23,7 @@
  * - `REJ-7`（退路）：`clearRejections()` 之后同类又能被写入（误点拒绝不能变成永久锁死）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { saveMemory, setSetting, setSettingJSON } from "../core/storage/settings";
@@ -65,14 +66,11 @@ function engineForExtraction(
   const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: "[]" }) };
   (engine as unknown as { providers: unknown }).providers = { get: () => provider };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockImplementation(
-    () =>
-      Array.from({ length: messageCount }, (_, i) => ({
+  mockPagedMessageStorage(() => Array.from({ length: messageCount }, (_, i) => ({
         id: `m${i}`,
         role: i % 2 ? "assistant" : "user",
         content: i % 2 ? "x" : opts?.userMessageText ?? "x",
-      })) as never,
-  );
+      })));
   let call = 0;
   vi.spyOn(engine, "spawnForked").mockImplementation((async () => {
     const payload = payloads[Math.min(call, payloads.length - 1)];
@@ -84,14 +82,11 @@ function engineForExtraction(
 
 /** 让"下一轮"真的被允许跑（水位按消息条数走，涨够 4 条才重开） */
 function growSession(extra: number, base = 12): void {
-  vi.spyOn(MessageStorage, "listMessages").mockImplementation(
-    () =>
-      Array.from({ length: base + extra }, (_, i) => ({
+  mockPagedMessageStorage(() => Array.from({ length: base + extra }, (_, i) => ({
         id: `n${i}`,
         role: i % 2 ? "assistant" : "user",
         content: "x",
-      })) as never,
-  );
+      })));
 }
 
 beforeEach(() => {

@@ -9,6 +9,7 @@
  * - `MA-5`：查重**双向**（项目级候选要能比到本会话的对话级条目，否则用户被问第二次）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { saveMemory, setSetting, setSettingJSON } from "../core/storage/settings";
@@ -26,14 +27,11 @@ function engineFor(svc: MemoryService, payloads: string[], messageCount = 12, us
   const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: "[]" }) };
   (engine as unknown as { providers: unknown }).providers = { get: () => provider };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockImplementation(
-    () =>
-      Array.from({ length: messageCount }, (_, i) => ({
+  mockPagedMessageStorage(() => Array.from({ length: messageCount }, (_, i) => ({
         id: `m${i}`,
         role: i % 2 ? "assistant" : "user",
         content: i % 2 ? "x" : userText,
-      })) as never,
-  );
+      })));
   let call = 0;
   const spawn = vi.spyOn(engine, "spawnForked").mockImplementation((async () => {
     const payload = payloads[Math.min(call, payloads.length - 1)];

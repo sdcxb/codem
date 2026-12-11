@@ -8,20 +8,27 @@
  */
 
 import {
-  listMessages,
+  listMessagesPage,
   trimIndexedMessages,
   hydrateSessionLog,
   rebuildSessionFts,
-  waitForMessageMirrors,
   sessionLogReadState,
   releaseSessionLogCache,
 } from "./message";
-import { backfillSessionLog, listSessionLogs, flushSessionLogWrites, compactSessionLog, hiddenFlagOf } from "./session-jsonl";
+import {
+  backfillSessionLogBatch,
+  sessionLogIdState,
+  listSessionLogs,
+  flushSessionLogWrites,
+  compactSessionLog,
+  hiddenFlagOf,
+} from "./session-jsonl";
 import { hydrateAttachmentsForSession } from "./attachment-files";
 import { getStoragePort, hasStoragePort } from "./port";
 import { domainReadMany } from "./domain-store";
 import { reportPersistFailure } from "./persist-failure";
 import { sessionTombstoneBinding } from "./session";
+import { getSettingJSON, setSettingJSON } from "./settings";
 
 /**
  * 每次启动维护**最多**回填多少个会话（第 309 波 ✓）。
@@ -44,17 +51,45 @@ import { sessionTombstoneBinding } from "./session";
 const DEFAULT_BACKFILL_SWEEP_MAX = 8;
 
 /**
- * **回填的单会话消息数上限**（2026-12，剩余 P0 维护 OOM 路径）。
+ * 回填分页的**默认页大小**（2026-12：回填必须分页，绝不整份载入）。
  *
- * 回填必须 `listMessages(sessionId)` 拿到整份消息才能写 JSONL —— 对几万条 / 几百 MB
- * 的会话，这一步会同时把索引镜像与合并结果搬进渲染进程。超过 5000 条时**跳过本次回填**
- * 并显式计数/打日志（`skippedOversized`），而不是"尽力读一下"。
+ * ## 为什么回填必须分页（用户拒绝了"超大会话跳过"这个取舍）
  *
- * 与索引裁剪的 `MAX_TRIM_SESSION_MESSAGES` 同一量级、同一理由：
- * 大会话应该由分页 API/后续拆分接手，而不是在启动维护里整份载入。
- * 跳过是**有意推迟**（不是"没有可回填的"）：会话被拆小/日志已存在后下次维护会重新评估。
+ * 旧实现是 `listMessages(sessionId)` 拿**整份消息**再写 JSONL —— 几万条 / 几百 MB 的会话
+ * 仅为了"把索引里已有的行写进日志"就会把整份正文搬进渲染进程。当时的补救是
+ * `MAX_BACKFILL_SESSION_MESSAGES = 5000` + `skippedOversized`：**按大小跳过**。
+ * 那条取舍被否掉了 —— 权威日志是"索引坏了能重建"的唯一输入，跳过大会话
+ * 等于让**最需要保护的那批会话**永远没有权威副本。
+ *
+ * 现在的做法：走 `messages.page` 的 keyset 分页，一页一页读、一页一页追加。
+ * 渲染进程里**永远只驻留一页**（页大小见下），与会话总条数无关。
+ *
+ * ## 页大小取 200 的依据
+ *
+ * - 引擎硬上限是 500（`MAX_MESSAGE_PAGE_LIMIT` / Rust 侧 `MESSAGES_PAGE_MAX_LIMIT`）；
+ * - 引擎每页还有 16 MiB 的字节预算（`cap_by_bytes`，至少保留一行）—— 页大小不是
+ *   内存上界的唯一来源，但它决定了一次批追加的序列化体积；
+ * - 200 条 / 页 ⇒ 20k 条 = 100 页、100 次 `append_file` IPC。逐条追加是 20k 次 IPC，
+ *   而 500 条 / 页会把单次 IPC 与序列化峰值再放大 2.5 倍。取中间值。
  */
-export const MAX_BACKFILL_SESSION_MESSAGES = 5000;
+export const DEFAULT_BACKFILL_PAGE_LIMIT = 200;
+
+/** 分页回填的页大小硬上限（与引擎 `messages.page` 的契约上限一致；超了会被引擎拒绝） */
+export const MAX_BACKFILL_PAGE_LIMIT = 500;
+
+/**
+ * 回填清扫的**轮转游标**（settings 键）。
+ *
+ * 没有它，"每次启动只回填 N 个会话"会永远只扫同一批（清单顺序稳定）——
+ * 于是"上限只许推迟、不许跳过"就退化成"后面的会话永远不扫"（静默跳过）。
+ * 游标按**稳定排序后的会话 id 列表**推进；窗口内的成员每个周期都会被处理一次。
+ */
+const BACKFILL_CURSOR_KEY = "codem-maintenance-backfill-cursor";
+
+/** settings 读写失败时的进程内兜底游标（`boundedBehindLogSessions` 的同一条思路：宁可慢，不可不扫） */
+let backfillCursorMemory = 0;
+/** settings 的读写是否已经坏掉（坏了之后只用内存游标，避免"读到旧值 → 原地打转"） */
+let backfillCursorPersistBroken = false;
 
 export { trimIndexedMessages };
 
@@ -151,62 +186,279 @@ export async function hydrateAllAttachments(): Promise<{ warmed: number; orphans
 }
 
 /**
+ * 分页回填的**进度**（每追加完一页回调一次；测试用它断言"一次只有一页在内存里"）。
+ */
+export interface BackfillProgress {
+  sessionId: string;
+  /** 第几页（从 1 开始） */
+  pageIndex: number;
+  /** 已从索引读到的行数（含已在日志里的） */
+  fetched: number;
+  /** 已**写进**权威日志的行数 */
+  appended: number;
+  /** 因日志里已有（含墓碑）而跳过的行数 */
+  skippedExisting: number;
+  /** 索引侧总行数（与 `includeHidden` 过滤条件一致；不随游标变化） */
+  total: number;
+  /** 更旧的方向是否还有（`true` = 本页不是最老的一页） */
+  hasMore: boolean;
+}
+
+export interface BackfillFromIndexOptions {
+  /** 每页最多几条（默认 `DEFAULT_BACKFILL_PAGE_LIMIT = 200`，硬上限 `MAX_BACKFILL_PAGE_LIMIT = 500`） */
+  pageLimit?: number;
+  /** 每页追加完回调一次（进度观测 / 测试断言用） */
+  onProgress?: (progress: BackfillProgress) => void;
+  /**
+   * 是否连 `hidden`（压缩隐藏 / 索引裁剪）行一起回填，**默认 `true`**。
+   *
+   * 为什么默认要带上它们：权威日志是"索引坏了能重建"的唯一输入，而
+   * - 压缩隐藏行（`hidden=1, trimmed=0`）如果不在日志里，重建后它就不存在了
+   *   （"压缩过的旧消息"永久丢失，或反过来哪天被当成新行复活）；
+   * - 索引裁剪行（`hidden=1, trimmed=1`）**正文只在日志里有**（索引里那行被裁了）——
+   *   不带它们，回填就把"被裁历史仍读得到"这条不变量亲手删掉。
+   * 读路径（`listMessagesMerged`）对隐藏行有自己的过滤，所以多写这些行**不改变界面**。
+   */
+  includeHidden?: boolean;
+  /** 回填完成后是否刷新日志镜像（默认：只在"本来就 hydrate 过"时刷新，见 `backfillAllSessions`） */
+  hydrateLogMirror?: boolean;
+}
+
+export interface BackfillFromIndexResult {
+  sessionId: string;
+  /** 写进日志的消息数 */
+  appended: number;
+  /** 从索引分页读到的行数（含已在日志里的） */
+  fetched: number;
+  /** 因日志里已有（含墓碑）而跳过的行数 */
+  skippedExisting: number;
+  /** 读了几页 */
+  pages: number;
+  /** 索引侧总行数（`messages.page` 的 total） */
+  total: number;
+}
+
+/**
+ * 把**一个会话**的索引历史**分页**回填进 JSONL 权威日志（2026-12，取代按大小跳过）。
+ *
+ * ## 方向：从最新一页往最旧翻（引擎只有 `before` keyset）
+ *
+ * `messages.page` 的游标是 `(timestamp, id) < (before_timestamp, before_id)` ——
+ * **只有"向上翻"一个方向**（`repo.rs::messages_page`）。加 `after` 需要改 Rust 契约；
+ * 这里选择**不改引擎**：从最新一页开始，每页只保留这一页，翻到 `has_more === false`。
+ *
+ * 为什么倒序追加是安全的（不是"把时间线写反了"）：
+ * - 日志的读路径（`readSessionMessages`）**先按 id 后写者胜、再按 timestamp 排序**，
+ *   文件里的物理顺序不参与语义；
+ * - 回填只写"日志里还没有的 id"（`backfillSessionLogBatch` 按 id 去重），
+ *   同一 id 不会出现两份互相覆盖的记录；
+ * - 崩在中途时，**最新的历史已经先落盘**（读者最需要的尾部），下次幂等补完其余部分。
+ *
+ * ## 内存上界（与"会话有多大"无关）
+ *
+ * - 渲染进程里只有**一页**消息（默认 200 条、硬上限 500，且引擎每页还有 16 MiB 字节预算）；
+ * - 一次批追加的序列化文本也只覆盖这一页；
+ * - 另外只驻留"日志已有 id"的集合（≈ (id 长度 + 24) 字节/唯一 id）——
+ *   不读正文、不读整份日志（`sessionLogIdState` 是分窗流式扫描）。
+ *
+ * ## 幂等 / 重试
+ *
+ * 重复调用只会补"日志里还没有的"；已写的页在下次调用里全部走 `skippedExisting`。
+ * 因此**中途失败后重试**不会让日志变大：重试会重新读到已经写过的前几页（全部跳过），
+ * 再继续往更旧的方向补完。没有"每轮最多几页"的开关 —— 页数上限会破坏这个续跑语义
+ * （每轮都从最新一页开始，前 N 页永远被跳过、又永远占着页预算），所以刻意不提供。
+ *
+ * @throws `MessagePageError`（分页读失败 / 端口没有这个能力）或批次写失败 ——
+ *         调用方必须把"抛了"当成"这个会话本次没做完"，**不许**当成"没有可回填的"。
+ */
+export async function backfillSessionLogFromIndex(
+  sessionId: string,
+  opts: BackfillFromIndexOptions = {},
+): Promise<BackfillFromIndexResult> {
+  const rawLimit = Math.floor(Number(opts.pageLimit ?? DEFAULT_BACKFILL_PAGE_LIMIT));
+  const pageLimit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(rawLimit, MAX_BACKFILL_PAGE_LIMIT)
+    : DEFAULT_BACKFILL_PAGE_LIMIT;
+  const includeHidden = opts.includeHidden !== false;
+
+  /**
+   * 在途追加先落盘：id 快照必须包含刚刚写下的行，否则同一 id 会被再写一遍
+   * （只等**本会话**的写，不阻塞其它会话 —— 维护是后台任务）。
+   */
+  await flushSessionLogWrites(sessionId);
+  /** 日志已有 id 的**流式快照**：一次扫描，逐页复用（不是每页扫一遍日志） */
+  const state = await sessionLogIdState(sessionId);
+
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  let pages = 0;
+  let fetched = 0;
+  let appended = 0;
+  let skippedExisting = 0;
+  let total = 0;
+
+  for (;;) {
+    const page = await listMessagesPage(sessionId, {
+      limit: pageLimit,
+      includeHidden,
+      /** 工具调用必须随页取：否则回填出来的日志会**丢工具调用**（重建后工具结果消失） */
+      includeToolCalls: true,
+      ...(cursor ? { beforeTimestamp: cursor.beforeTimestamp, beforeId: cursor.beforeId } : {}),
+    });
+    pages += 1;
+    fetched += page.items.length;
+    total = page.total;
+    const batch = await backfillSessionLogBatch(sessionId, page.items, state);
+    appended += batch.appended;
+    skippedExisting += batch.skipped;
+    opts.onProgress?.({
+      sessionId,
+      pageIndex: pages,
+      fetched,
+      appended,
+      skippedExisting,
+      total,
+      hasMore: page.hasMore,
+    });
+    if (!page.hasMore) break;
+    const oldest = page.items[0];
+    if (!oldest) {
+      /**
+       * `has_more === true` 却说"这一页是空的" —— 游标无法前进。
+       * 如实抛（调用方计数并重试），**不许**当成"到头了"（那会把完整的会话谎报成回填完）。
+       */
+      throw new Error(
+        `messages.page 返回 has_more=true 但本页为空（会话 ${sessionId}）：游标无法前进，停止以免死循环`,
+      );
+    }
+    const next = { beforeTimestamp: oldest.timestamp, beforeId: oldest.id };
+    if (!Number.isFinite(next.beforeTimestamp) || typeof next.beforeId !== "string" || next.beforeId.length === 0) {
+      throw new Error(`messages.page 的最旧一行缺少可用游标（会话 ${sessionId}）：停止以免重复读同一页`);
+    }
+    if (cursor && cursor.beforeTimestamp === next.beforeTimestamp && cursor.beforeId === next.beforeId) {
+      /** 游标没前进（引擎忽略游标 / 同一页反复返回）——停，不空转 */
+      throw new Error(`messages.page 的游标没有前进（会话 ${sessionId}，页 ${pages}）：停止以免死循环`);
+    }
+    if (pages > total + 1) {
+      /**
+       * 兜底：每页至少一行、游标严格递减 ⇒ 页数不可能超过总行数 + 1。
+       * 超过说明契约被破坏（例如引擎不按游标过滤），同样如实抛而不是跑到天荒地老。
+       */
+      throw new Error(`messages.page 的页数(${pages})超过总数(${total}) + 1（会话 ${sessionId}）：分页契约异常`);
+    }
+    cursor = next;
+  }
+
+  /**
+   * WS4：**只在两种情况下**把日志读回内存镜像（见 `backfillAllSessions` 的长注释）：
+   * - 调用方显式要求（`hydrateLogMirror: true`）；
+   * - 这个会话**已经被读者 hydrate 过**（镜像本来就在内存里，刷新不新增驻留）。
+   */
+  if (opts.hydrateLogMirror === true || sessionLogReadState(sessionId) === "hydrated") {
+    await hydrateSessionLog(sessionId);
+  } else if (sessionLogReadState(sessionId) === "failed") {
+    /**
+     * 回填**刚刚写成功**，说明这个会话先前那次"读失败"可能已经过时（IPC/权限瞬时故障）。
+     * 只**清掉定论标记**，让读者下次进入会话时按需重读；**不在这里 hydrate**
+     * —— 否则又变成"启动维护为了修一个失败标记把正文读进内存"。
+     */
+    releaseSessionLogCache(sessionId, "回填成功后重置可能过时的读失败标记");
+  }
+
+  return { sessionId, appended, fetched, skippedExisting, pages, total };
+}
+
+/** 读回填轮转游标（settings 读失败 → 进程内兜底游标；两者都只影响"从哪开始"，不影响语义） */
+function readBackfillCursor(len: number): number {
+  if (len <= 0) return 0;
+  if (!backfillCursorPersistBroken) {
+    try {
+      const raw = getSettingJSON<number | null>(BACKFILL_CURSOR_KEY, null);
+      if (typeof raw === "number" && Number.isFinite(raw)) {
+        backfillCursorMemory = Math.max(0, Math.floor(raw)) % len;
+      }
+    } catch {
+      backfillCursorPersistBroken = true;
+    }
+  }
+  return backfillCursorMemory % len;
+}
+
+/** 记下下一轮的起点（写失败只影响跨进程轮转，进程内游标仍然推进 —— 不许因此退回"永远扫前 N 个"） */
+function writeBackfillCursor(next: number): void {
+  backfillCursorMemory = next;
+  if (backfillCursorPersistBroken) return;
+  try {
+    setSettingJSON(BACKFILL_CURSOR_KEY, next);
+  } catch {
+    backfillCursorPersistBroken = true;
+  }
+}
+
+/**
+ * 测试隔离：把轮转游标与"落库坏了"标记复位（生产不需要复位它 ——
+ * 游标是**跨启动**的状态，复位只会让下一次维护从头扫）。
+ */
+export function __resetBackfillSweepCursorForTests(): void {
+  backfillCursorMemory = 0;
+  backfillCursorPersistBroken = false;
+}
+
+/**
  * 把**每个会话**的 SQLite 历史回填进追加日志（幂等：已存在的消息不会被重复追加）。
  *
  * 迁移语义：从这一版起，追加日志是权威存储；SQLite 退化为可重建的查询索引。
  * 老会话第一次跑维护时会被回填一次，之后只有新消息会追加。
  *
- * ## 第 62 轮：**先等消息镜像就绪**（真机取证：这条步骤曾在启动窗口里静默 no-op）
+ * ## 2026-12：回填从"整份载入"改成**分页流式**（用户否掉了按大小跳过）
  *
- * 现场：用 `CODEM_DB_PATH` 隔离启动一个"从旧库迁移过来"的库（索引里 800+ 条消息、
- * 日志目录还不存在），连续三次维护都打 `日志回填 0 条`，而**权威日志一个文件都没建出来**。
- * 机制与第 44 轮那次"索引裁剪整条从不生效"完全相同：`listMessages` 在该会话的
- * 消息镜像未加载完时返回**空数组**，于是 `messages.length === 0 → continue`，
- * 回填"跑了但什么都没做"，而返回值 0 在日志上与"确实没有可回填的"长得一模一样。
+ * 旧实现 `listMessages(sessionId)` 一次拿整份消息，于是给超大会话加了
+ * `MAX_BACKFILL_SESSION_MESSAGES = 5000` + `skippedOversized` 的**按大小跳过**。
+ * 那个取舍被否掉了：权威日志是"索引坏了能重建"的唯一输入，跳过大会话等于让
+ * **最需要保护的那批会话**永远没有权威副本。
  *
- * 代价不只是少回填一次：**追加日志是这套架构的权威副本** ——
- * 它没被建出来，"库坏了从日志重建"这条后路在那次启动里就是空的。
+ * 现在每个会话都走 `backfillSessionLogFromIndex`：`messages.page` 一页页读、
+ * 一页页批追加；渲染进程只驻留**一页**。`skippedOversized` 字段因此删除
+ * （它不在返回值里 —— 也就不可能有人再按大小跳过）。
  *
- * 所以现在：先等就绪（`waitForMessageMirrors`，与裁剪共用同一条等待与预算），
- * 等不到的会话**单独计数**并如实上报（`skippedUnreadable`），不再混进"0 条"。
+ * ## 第 309 波：**有界 + 优先补真缺的**（保留）
  *
- * ## WS4（2026-12）：回填之后**不再无条件** hydrate 日志
+ * 一次启动维护把全部会话逐个走一遍曾经是 console 噪声（`切到会话 …` 1 868 条 = 76%）
+ * 的主因。现在每轮最多 `maxSessions`（默认 8）个，超出的计入 `deferredSessions`
+ * —— ⚠️ **上限只允许"推迟"，不允许"跳过"**：轮转游标保证窗口按周期推进，
+ * 每个会话最终都会被扫到（不是"清单顺序稳定 ⇒ 永远只扫前 8 个"）。
+ * 窗口内仍然"还没有日志文件"的优先。
  *
- * 旧实现在每个回填成功的会话后面 `await hydrateSessionLog(sessionId)`，注释写着
- * "读路径立刻就能合并出完整历史"。但对**从未被打开过**的会话，这个合并毫无收益：
- * 回填写入的每一行都来自 `listMessages`（索引），也就是说**索引本来就有这些行**，
- * 不 hydrate 也能读到同一个集合；而代价是把整份日志正文常驻渲染进程
- * （每次启动最多 `DEFAULT_BACKFILL_SWEEP_MAX` 份、每份可达几百 MB）。
+ * ## 消息镜像就绪与否**不再影响回填**
  *
- * 现在：
- * - 从未读过（`pending` / `failed`）⇒ **不 hydrate**（读者进入会话时由既有
- *   `store.loadMessages → ensureSessionLogHydrated` 路径按需读）；
- * - 已经被读者 hydrate 过（用户正开着它）⇒ 刷新一次（它本来就在内存里，不新增驻留）；
+ * 第 62 轮的契约（先 `waitForMessageMirrors`，等不到就 `skippedUnreadable`）是为
+ * `listMessages` 那条"镜像未就绪返回空数组"的路径写的。分页读直接走引擎命令
+ * （`messages.page`），不需要消息镜像 —— 所以镜像没就绪也照常回填。
+ * `skippedUnreadable` 现在的含义是：**索引分页读失败 / 批次写失败**，这个会话
+ * 本次没做完（下次维护重试），与"没有可回填的"分得开。
+ *
+ * ## WS4：回填之后**不再无条件** hydrate 日志
+ *
+ * - 从未读过（`pending` / `failed`）⇒ **不 hydrate**（读者进入会话时按需读）；
+ * - 已经被读者 hydrate 过（用户正开着它）⇒ 刷新一次（本来就在内存里，不新增驻留）；
  * - `hydrateLogMirror: true` ⇒ 旧行为（显式要求预热，留给测试/工具）。
  *
- * @returns `backfilled` = 本次回填的消息数；`skippedUnreadable` = 因镜像没就绪而**没回填**的会话数
+ * @returns `backfilled` = 本次回填的消息数；`skippedUnreadable` = 本次**没做完**的会话数
+ *          （分页读失败 / 批次写失败；不是"没有可回填的"）；`deferredSessions` = 轮转推迟数
  */
 export async function backfillAllSessions(
   opts: {
-    mirrorWaitMs?: number;
     maxSessions?: number;
+    /** 每页最多几条（透传 `backfillSessionLogFromIndex`；默认 200） */
+    pageLimit?: number;
     hydrateLogMirror?: boolean;
-    /** 单会话消息数上限（默认 `MAX_BACKFILL_SESSION_MESSAGES = 5000`；仅测试注入用） */
-    maxSessionMessages?: number;
   } = {},
 ): Promise<{
   backfilled: number;
   skippedUnreadable: number;
   deferredSessions: number;
-  /**
-   * `message_count` 超过上限、**在载入之前主动跳过**的会话数（2026-12 防 OOM）。
-   * 与 `deferredSessions` 不同：后者是"名额满了，下次继续"，这里是"这份太大，本次不碰"。
-   */
-  skippedOversized: number;
 }> {
   // 第 17 轮（L4）：原来的 `await initDatabase()` 已删 —— 它的唯一作用是"确保旧库存在"，
   // 而新架构下旧库刻意不加载（那次调用只会把 sql.js 拖进渲染进程）。
-  let sessionIds: string[] = [];
   /**
    * 会话清单：**端口优先**（第 12 轮）。
    *
@@ -216,151 +468,84 @@ export async function backfillAllSessions(
    * 现在从端口枚举；端口没接手（A 态）才回退旧库。
    */
   const fromPort = domainReadMany<Record<string, unknown>>("sessions", (r) => r);
-  if (fromPort) {
-    sessionIds = fromPort.map((r) => String(r.id ?? "")).filter((id) => id.length > 0);
-  } else {
+  if (!fromPort) {
     // 第 17 轮（L4）：旧库回退（`SELECT DISTINCT session_id FROM messages`）已删 ——
     // 镜像未就绪时如实跳过，下次维护重试（静默"回填 0 条"才是要避免的那种假正常）。
     console.warn("[SessionLog] sessions 域镜像未就绪，本次跳过回填（下次维护会重试）");
-    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0, skippedOversized: 0 };
+    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0 };
   }
+  const allIds = [...new Set(fromPort.map((r) => String(r.id ?? "")).filter((id) => id.length > 0))].sort();
+  if (allIds.length === 0) return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0 };
 
   /**
-   * ## 2026-12：**超大会话在载入之前摘出去**（剩余 P0 维护 OOM 路径）
+   * ## 轮转窗口（2026-12 补：否则"推迟"会变成"永远不扫"）
    *
-   * 回填必须 `listMessages(sessionId)` 拿整份消息；几万条 / 几百 MB 的会话仅为了
-   * "把索引里已有的行写进日志"就会把整份正文搬进渲染进程 —— 与"维护让路给正在进行的回合"
-   * 直接冲突。`message_count` 能在载入**之前**判出来，所以先摘出去：
-   * 显式计数（`skippedOversized` + 日志），不是"没有可回填的"。
+   * 旧实现是 `[...needFirst, ...rest].slice(0, maxSessions)`。清单顺序来自 `sessions`
+   * 域镜像（按插入序、稳定），于是**所有会话都有日志之后**每一轮都只扫同一批前 8 个，
+   * 后面的会话**永远不会**被扫到 —— 那不是"推迟"，是静默跳过。
    *
-   * `message_count` 缺失/为 0 时按"未知"处理、保留原行为（老库/假端口）。
-   */
-  const maxSessionMessages = Math.max(
-    1,
-    Math.floor(opts.maxSessionMessages ?? MAX_BACKFILL_SESSION_MESSAGES),
-  );
-  const oversizedIds = new Set<string>();
-  for (const row of fromPort) {
-    const raw = row.message_count;
-    if (raw === undefined || raw === null) continue;
-    const n = Number(raw);
-    const id = String(row.id ?? "");
-    if (id && Number.isFinite(n) && n > maxSessionMessages) oversizedIds.add(id);
-  }
-  const skippedOversized = oversizedIds.size;
-  if (skippedOversized > 0) {
-    sessionIds = sessionIds.filter((id) => !oversizedIds.has(id));
-    console.log(
-      `[SessionLog] 本次回填跳过 ${skippedOversized} 个**超大会话**（message_count > ${maxSessionMessages}）：` +
-        `不为了回填把整份正文载入渲染进程（防 OOM 的有意跳过，不是"没有可回填的"；` +
-        `等会话被拆小/日志已存在后，下一次维护会重新评估）`,
-    );
-  }
-
-  /**
-   * ## 第 309 波：**把"无界全量清扫"改成"有界 + 优先补真缺的"** ✓（真机读数换来的 ✓）
-   *
-   * ## 现场（`repo-01 r3`，`1.16.283` ✓）
-   *
-   * 一次启动维护把**全部 373 个会话**逐个走了一遍 ✓ —— 每个都
-   * `ensureLoaded`（消息镜像 `keepSessions = 3` ⇒ **载入一个逐出一个** ✗）
-   * + `rebuildSessionFts`（**一次 `fts.rebuild` IPC** ✓）
-   * + `backfillSessionLog` + `hydrateSessionLog` ✓。
-   * 真机 console 实测的后果 ✓：`[RustStoragePort] 切到会话 …` **1 868 条 = 76% 流量** ✗，
-   * 而当前回合真正相关的 `[agent-loop]` 只占 **1%** ✓（证据被噪声淹掉 ✓）。
-   *
-   * ## 为什么"全都走一遍"是浪费（**有真机依据** ✓）
-   *
-   * 该机器上日志目录里已经有 **391 个 `.jsonl`** ✓（会话 373 个 ✓）——
-   * 也就是**几乎每个会话都早就回填过了** ✓。而 `backfillSessionLog` 本身**是增量的** ✓
-   * （`if (existing.has(message.id)) continue` ✓）⇒ 对已齐的会话它**一条都不写** ✓。
-   * ⇒ 那三件重活（载入镜像 / FTS 重建 / hydrate）**对绝大多数会话是纯开销** ✗。
-   *
-   * ## 改法：只**限定工作量**，不改任何语义 ✓
-   *
-   * 1. **优先**处理"日志文件都还没有"的会话 ✓（那是真正需要回填的一类 ✓，
-   *    与既有注释里"老会话第一次跑维护会被回填一次"的语义一致 ✓）；
-   * 2. 设一个**每次启动的上限** ✓（`maxSessions` ✓），超出的**如实计数** ✓
-   *    （`deferredSessions` ✓）⇒ 下次维护继续 ✓（**有界 + 最终覆盖** ✓，
-   *    而不是"这次做了多少全靠运气"✗）；
-   * 3. ⚠️ **上限只允许"推迟"，不允许"跳过"** ✗：被推迟的会话**必须**在
-   *    `deferredSessions` 里被数出来 ✓ —— 否则就成了"静默没做"✗，
-   *    正是这个文件自己反复警告过的那一类（第 62 轮"回填 0 条"看着正常实则整件事没做 ✗）。
-   *
-   * ⚠️ **这一波不删 `rebuildSessionFts` / `hydrateSessionLog`** ✓ ——
-   * 它们对"索引被裁/崩溃丢写入"那种**真缺**的会话仍然是必须的 ✓
-   * （判据 `SWEEP-5` 钉这条反向 ✓）。本波只是不再对**全部**会话无条件做 ✓。
+   * 现在按**稳定排序（id）后的全量清单**取一个长度 `maxSessions` 的窗口，游标每轮推进
+   * `window.length`：`ceil(N / maxSessions)` 轮就覆盖全部会话。窗口内仍然"没有日志文件"的优先
+   * （优先级只改窗口内的顺序，不改成员 —— 保证每个会话确实会被处理到）。
    */
   const maxSessions = Math.max(1, opts.maxSessions ?? DEFAULT_BACKFILL_SWEEP_MAX);
+  const rotate = allIds.length > maxSessions;
+  const start = rotate ? readBackfillCursor(allIds.length) : 0;
+  const window = rotate
+    ? [...allIds.slice(start), ...allIds.slice(0, start)].slice(0, maxSessions)
+    : allIds;
+  if (rotate) writeBackfillCursor((start + window.length) % allIds.length);
   const withLog = new Set(await listSessionLogs());
-  /** 真缺的（连日志文件都没有）优先 ✓ */
-  const needFirst = sessionIds.filter((id) => !withLog.has(id));
-  const rest = sessionIds.filter((id) => withLog.has(id));
-  const sweep = [...needFirst, ...rest].slice(0, maxSessions);
-  const deferredSessions = Math.max(0, sessionIds.length - sweep.length);
+  /** 真缺的（连日志文件都没有）优先 ✓ —— 只在窗口内重排 */
+  const needFirst = window.filter((id) => !withLog.has(id));
+  const rest = window.filter((id) => withLog.has(id));
+  const sweep = [...needFirst, ...rest];
+  const deferredSessions = Math.max(0, allIds.length - sweep.length);
   if (deferredSessions > 0) {
     console.log(
-      `[SessionLog] 本次只回填 ${sweep.length}/${sessionIds.length} 个会话（优先 ${needFirst.length} 个**还没有日志文件**的）` +
-        `；其余 ${deferredSessions} 个**推迟到下次维护**（有界清扫，避免每次启动载入全部会话）`,
+      `[SessionLog] 本次只回填 ${sweep.length}/${allIds.length} 个会话（轮转起点 ${start}；` +
+        `窗口内 ${needFirst.length} 个**还没有日志文件**的优先）` +
+        `；其余 ${deferredSessions} 个**推迟到下次维护**（有界清扫，游标保证最终覆盖全部会话）`,
     );
   }
 
   /**
-   * 2026-12：**串行**等待/处理（剩余 P0）。
+   * 2026-12：**串行**处理（一次只碰一个会话）。
    *
-   * 旧实现 `waitForMessageMirrors(sweep, budget)` 会把 `sweep`（默认最多 8 个）会话的
-   * `ensureLoaded` **一起发起** —— 每个都可能拉起一份几十 MB 的消息镜像。
-   * 现在一次只触发一个：就绪 → `listMessages` → 回填 → 下一个。
-   * 共享截止时间仍保留（最坏总等待仍是 `mirrorWaitMs`，不随会话数线性增长）。
+   * 旧的 `waitForMessageMirrors(sweep, budget)` 会把最多 8 个会话的 `ensureLoaded`
+   * 一起发起（每个都可能拉起几十 MB 镜像）。分页回填不再需要镜像，这里改成
+   * 一次只做一页/一个会话 —— 峰值内存与"同时处理的会话数"无关。
    */
-  const deadline = Date.now() + (opts.mirrorWaitMs ?? 5000);
   let total = 0;
   let skippedUnreadable = 0;
   for (const sessionId of sweep) {
-    const unreadable = await waitForMessageMirrors([sessionId], Math.max(1, deadline - Date.now()));
-    if (unreadable.has(sessionId)) {
-      skippedUnreadable += 1;
-      continue;
-    }
     try {
-      const messages = listMessages(sessionId);
-      if (messages.length === 0) continue;
-      await rebuildSessionFts(sessionId); // 索引与日志对齐（含孤儿清理与补齐）
-      await flushSessionLogWrites(); // 先把在途追加写完，避免重复回填
-      total += await backfillSessionLog(sessionId, messages);
-      /**
-       * WS4：**只在两种情况下**把日志读回内存镜像（见函数头的长注释）：
-       * - 调用方显式要求（`hydrateLogMirror: true`，旧行为）；
-       * - 这个会话**已经被读者 hydrate 过**（镜像本来就在内存里，刷新不新增驻留）。
-       *
-       * 从未打开过的会话保持 `pending`：读者进会话时按需读，启动维护不留全文。
-       * 回填契约不变：写进日志的行本来就都在索引里（`messages` 来自 `listMessages`）。
-       */
-      if (opts.hydrateLogMirror === true || sessionLogReadState(sessionId) === "hydrated") {
-        await hydrateSessionLog(sessionId);
-      } else if (sessionLogReadState(sessionId) === "failed") {
-        /**
-         * 回填**刚刚写成功**（`backfillSessionLog` 里的 `durableMessageIds` 读得出来），
-         * 说明这个会话先前那次"读失败"可能已经过时（IPC/权限瞬时故障）。
-         * 只**清掉定论标记**，让读者下次进入会话时按需重读；**不在这里 hydrate**
-         * —— 否则又变成"启动维护为了修一个失败标记把正文读进内存"。
-         */
-        releaseSessionLogCache(sessionId, "回填成功后重置可能过时的读失败标记");
-      }
+      // 索引与日志对齐（含孤儿清理与补齐）—— 与旧实现同一条顺序，失败时本会话本次视为没做完
+      await rebuildSessionFts(sessionId);
+      const result = await backfillSessionLogFromIndex(sessionId, {
+        pageLimit: opts.pageLimit,
+        hydrateLogMirror: opts.hydrateLogMirror,
+      });
+      total += result.appended;
     } catch (e) {
-      console.warn(`[SessionLog] 会话 ${sessionId} 回填失败（跳过）:`, e);
+      /**
+       * 分页读失败 / 批次写失败：**本次没做完**，如实计数并留给下次维护重试。
+       * ⚠️ 不许把它当成"没有可回填的"（那正是第 62 轮"回填 0 条"的形态）。
+       */
+      skippedUnreadable += 1;
+      console.warn(`[SessionLog] 会话 ${sessionId} 回填失败（本次没做完，下次维护重试）:`, e);
     }
   }
   if (skippedUnreadable > 0) {
     reportPersistFailure(
       "sessionLog.backfill",
-      new Error(`消息镜像未就绪 ${skippedUnreadable} 个会话`),
-      `${skippedUnreadable} 个会话本次**没有回填**（不计入"回填 0 条"）。` +
-        `镜像没加载完时 listMessages 返回空数组 —— 当成"没有可回填的"会让` +
-        `**权威日志一个文件都建不出来**（真机实测：隔离启动的三次维护全是"回填 0 条"，日志目录始终是空的）`,
+      new Error(`${skippedUnreadable} 个会话回填未完成`),
+      `${skippedUnreadable} 个会话本次**没有回填完**（不计入"回填 0 条"）：` +
+        `索引分页读失败或批次写盘失败（两者在日志里分别有 warn）。` +
+        `权威日志缺行意味着索引损坏后这些会话无法完整重建；下次维护会重试`,
     );
   }
-  return { backfilled: total, skippedUnreadable, deferredSessions, skippedOversized };
+  return { backfilled: total, skippedUnreadable, deferredSessions };
 }
 
 /** 已存在日志文件的会话数（诊断用） */

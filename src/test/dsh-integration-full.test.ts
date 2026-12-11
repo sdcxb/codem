@@ -267,7 +267,7 @@ describe("A3: Feedback — 反馈模块", () => {
 describe("B1: Runtime Invariants — 运行时不变量", () => {
   it("checkVisibleRecordedInvariant — 无事件时通过", async () => {
     const { checkVisibleRecordedInvariant } = await import("../core/llm/runtime-invariants");
-    const result = checkVisibleRecordedInvariant("sess-empty");
+    const result = await checkVisibleRecordedInvariant("sess-empty");
     // 无事件 — 不变量通过（无内容可见 = 无需记录）
     expect(result.passed).toBe(true);
   });

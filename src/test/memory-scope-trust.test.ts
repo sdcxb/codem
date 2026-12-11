@@ -14,6 +14,7 @@
  * 不用"文件里含某个字符串"这种伪判据。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { loadMemory, saveMemory, setSetting, setSettingJSON } from "../core/storage/settings";
@@ -86,9 +87,7 @@ function engineForExtraction(memory: MemoryService, sessionId: string, payload: 
   const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: payload }) };
   (engine as unknown as { providers: unknown }).providers = { get: () => provider };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-    Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-  );
+  mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
   vi.spyOn(engine, "spawnForked").mockResolvedValue(payload);
   return engine;
 }

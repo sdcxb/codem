@@ -536,7 +536,7 @@ describe("FWT-6：范围/批量删除的有界分批（WIRE P2-6）", () => {
 // ======================================================================
 
 describe("FWT-C1：不变量口径与 `assistant_text` 写入点对齐（FC §未做）", () => {
-  it("FWT-C1a: 纯工具轮（无正文 + 有 tool_call/tool_result）**不是**违规", () => {
+  it("FWT-C1a: 纯工具轮（无正文 + 有 tool_call/tool_result）**不是**违规", async () => {
     const S = sid("c1a");
     seedSession(S);
     // 用户消息（正常有 user_message 事件）
@@ -547,7 +547,7 @@ describe("FWT-C1：不变量口径与 `assistant_text` 写入点对齐（FC §�
     seedEvent(S, "tool_call", { messageId: "a1", toolCallId: "tc1", tool: "bash", status: "running" });
     seedEvent(S, "tool_result", { messageId: "a1", toolCallId: "tc1", status: "ok" });
 
-    const res = checkVisibleRecordedInvariant(S);
+    const res = await checkVisibleRecordedInvariant(S);
     expect(
       res.violations,
       "改前这里恒有 1 条 VISIBLE_BUT_NOT_RECORDED（口径差）→ 断言恒红 = 没有判据",
@@ -555,7 +555,7 @@ describe("FWT-C1：不变量口径与 `assistant_text` 写入点对齐（FC §�
     expect(res.passed).toBe(true);
   });
 
-  it("FWT-C1b: 有正文却没有事件**仍然是**违规（收窄不许放过真违规）", () => {
+  it("FWT-C1b: 有正文却没有事件**仍然是**违规（收窄不许放过真违规）", async () => {
     const S = sid("c1b");
     seedSession(S);
     seedMessageRow(S, "u2", "user", { content: "有正文的用户消息" });
@@ -563,25 +563,25 @@ describe("FWT-C1：不变量口径与 `assistant_text` 写入点对齐（FC §�
     // 有正文的助手消息，但事件日志里**没有** assistant_text（= P0-D0 那种断裂）
     seedMessageRow(S, "a2", "assistant", { content: "我改了 3 个文件" });
 
-    const res = checkVisibleRecordedInvariant(S);
+    const res = await checkVisibleRecordedInvariant(S);
     expect(res.passed).toBe(false);
     expect(res.violations.map((v) => `${v.type}:${v.messageId}`)).toEqual([
       "VISIBLE_BUT_NOT_RECORDED:a2",
     ]);
   });
 
-  it("FWT-C1c: 无正文、也没有任何 tool 事件的助手行**仍然是**违规（投影重建时会消失）", () => {
+  it("FWT-C1c: 无正文、也没有任何 tool 事件的助手行**仍然是**违规（投影重建时会消失）", async () => {
     const S = sid("c1c");
     seedSession(S);
     seedMessageRow(S, "a3", "assistant", { content: "" });
 
-    const res = checkVisibleRecordedInvariant(S);
+    const res = await checkVisibleRecordedInvariant(S);
     expect(res.passed).toBe(false);
     expect(res.violations.map((v) => v.messageId)).toEqual(["a3"]);
     expect(String(res.violations[0].message)).toContain("tool_call/tool_result");
   });
 
-  it("FWT-C1d: `sessionIds` 显式入参检查一批会话（生产接线的前提）", () => {
+  it("FWT-C1d: `sessionIds` 显式入参检查一批会话（生产接线的前提）", async () => {
     const A = sid("c1d-a");
     const B = sid("c1d-b");
     seedSession(A);
@@ -590,11 +590,11 @@ describe("FWT-C1：不变量口径与 `assistant_text` 写入点对齐（FC §�
     seedEvent(A, "user_message", { messageId: "ok1", content: "正常" });
     seedMessageRow(B, "bad1", "user", { content: "没有事件" });
 
-    const res = checkVisibleRecordedInvariant(undefined, [A, B]);
+    const res = await checkVisibleRecordedInvariant(undefined, [A, B]);
     expect(res.passed).toBe(false);
     expect(res.violations.map((v) => v.sessionId)).toEqual([B]);
     // 无参调用仍然是"什么都不检查"（它列不出会话）—— 这一态由 FWT-C2b 显式覆盖
-    expect(checkVisibleRecordedInvariant().violations).toEqual([]);
+    expect((await checkVisibleRecordedInvariant()).violations).toEqual([]);
   });
 });
 

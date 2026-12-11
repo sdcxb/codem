@@ -33,7 +33,7 @@ export interface MemoryExtractionBatcherOptions {
    */
   delayMs: number | (() => number);
   /** 到点后是否还有新消息（引擎用游标判定；抛错按"没有新消息"处理，不空跑） */
-  hasNewMessages: (sessionId: string) => boolean;
+  hasNewMessages: (sessionId: string) => boolean | Promise<boolean>;
   /** 真的跑一次提取（引擎实现；错误由它自己收口） */
   run: (sessionId: string) => void;
   now?: () => number;
@@ -131,7 +131,7 @@ export class MemoryExtractionBatcher {
     const resolved = typeof this.options.delayMs === "function" ? this.options.delayMs() : this.options.delayMs;
     const delay = normalizeExtractionIdleDelay(resolved);
     const entry: PendingBatch = { handle: undefined, dueAt: this.now() + delay, projectId };
-    entry.handle = this.setTimer(() => this.fire(sessionId), delay);
+    entry.handle = this.setTimer(() => void this.fire(sessionId), delay);
     this.pending.set(sessionId, entry);
     return true;
   }
@@ -158,13 +158,13 @@ export class MemoryExtractionBatcher {
   }
 
   /** 计时器到点：先确认没被取消、也确实还有新消息，再跑 */
-  private fire(sessionId: string): void {
+  private async fire(sessionId: string): Promise<void> {
     const entry = this.pending.get(sessionId);
     if (!entry) return; // 已被 cancel（或已经跑过一次）
     this.pending.delete(sessionId);
     let hasNew = false;
     try {
-      hasNew = this.options.hasNewMessages(sessionId);
+      hasNew = await this.options.hasNewMessages(sessionId);
     } catch (e) {
       this.warn(
         `会话 ${sessionId} 的批次到点检查新消息失败（本批跳过，下回合会再排）：` +

@@ -67,7 +67,12 @@ const lastMessage = (p: RecordingProvider) => String(p.requests[0].messages[p.re
 
 beforeEach(() => {
   clearTimeContext(SESSION);
-  setStoragePort(null);
+  /**
+   * 2026-12 根因修复：buildMessages 现在从 `messages.page` 读**有界窗口**，
+   * 不再用 `listMessages`。路由用例本身不关心历史，但仍要给分页读一个可用端口，
+   * 否则会命中“存储端口尚未注册”的读失败（这不是路由行为）。
+   */
+  setStoragePort(createFakeStoragePort({ seed: { sessions: [], messages: [] } }));
 });
 
 describe("协作路由：意图识别", () => {

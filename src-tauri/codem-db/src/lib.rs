@@ -73,6 +73,10 @@ pub const COMMANDS: &[&str] = &[
     // offset/ASC 契约**并存**，旧调用方行为不变。
     "messages.page",
     "messages.delete",
+    // 2026-12：索引裁剪的**引擎侧**两条命令（渲染进程不再整会话载入后筛候选）。
+    // `trim_candidates` 只回 O(page) 的 (id, timestamp)；`trim` 只改标记、不删行。
+    "messages.trim_candidates",
+    "messages.trim",
     "messages.count",
     "context_epochs.upsert",
     "context_epochs.list",
@@ -244,6 +248,8 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "messages.list" => repo::messages_list(engine, params),
         "messages.page" => repo::messages_page(engine, params),
         "messages.delete" => repo::messages_delete(engine, params),
+        "messages.trim_candidates" => repo::messages_trim_candidates(engine, params),
+        "messages.trim" => repo::messages_trim(engine, params),
         "messages.count" => repo::messages_count(engine, params),
         "context_epochs.upsert" => repo::context_epochs_upsert(engine, params),
         "context_epochs.list" => repo::context_epochs_list(engine, params),

@@ -31,6 +31,7 @@
  * 唯一"源码级"的断言写在 `MEM-INJECT-3`（已按 D1 改成行为）与这里都不使用。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort, type FakeStoragePort } from "./fake-storage-port";
 import { loadMemory, saveMemory, getSetting, setSetting } from "../core/storage/settings";
@@ -765,9 +766,7 @@ describe("B4-DEDUP：无归属时判重不许失效", () => {
       const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: payload }) };
       (engine as unknown as { providers: unknown }).providers = { get: () => provider };
       (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-      vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-        Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-      );
+      mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
       vi.spyOn(engine, "spawnForked").mockResolvedValue(payload);
       return engine;
     };
@@ -911,9 +910,7 @@ describe("I1 / I5 / I6 / S1 / S3 / S4：写路径与注入预算", () => {
 
     // 自动路径（提取）不再调用 consolidate：跑一轮提取，删除数为 0、已有条目逐字不变
     const before = svc.listAll({ includePending: true }).map((e) => `${e.id}:${e.content}`);
-    vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-      Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-    );
+    mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
     setSetting("memory-enabled-s-auto", "true");
     const engine = new LLMEngine();
     (engine as unknown as { memory: MemoryService }).memory = svc;
@@ -985,9 +982,7 @@ describe("I1 / I5 / I6 / S1 / S3 / S4：写路径与注入预算", () => {
     const svc = new MemoryService({ maxEntries: 1 });
     svc.add({ scope: "project", projectId: PROJ_A, key: "占位", content: "OCCUPY", source: "manual" });
 
-    vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-      Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-    );
+    mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
     setSetting("memory-enabled-s-cap", "true");
     const engine = new LLMEngine();
     (engine as unknown as { memory: MemoryService }).memory = svc;
@@ -1035,9 +1030,7 @@ function engineForIdentity(memory: MemoryService, payload: string): LLMEngine {
   (engine as unknown as { memory: MemoryService }).memory = memory;
   (engine as unknown as { providers: unknown }).providers = { get: () => ({ id: "test", isConfigured: () => true }) };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-    Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-  );
+  mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
   vi.spyOn(engine, "spawnForked").mockResolvedValue(payload);
   return engine;
 }

@@ -114,7 +114,7 @@ import { nextConsecutiveCompactions, planCompactionKeep, alignKeepToRoundBoundar
   recentToolResultIds,
 } from "./compaction-budget";
 import { summarizeModelContext, estimateRawContextTokens } from "./compaction-budget";
-import { buildContextEpochMetadata, contextCutoffExclusions, readContextEpochOf, type ContextEpoch } from "../context/context-view";
+import { buildContextEpochMetadata, contextCutoffExclusions, readContextEpochOf, applyContextCutoff, type ContextEpoch, type ContextEpochMessageLike } from "../context/context-view";
 import { epochActionForLoop, shouldDeferBoundaryCompaction } from "../context/segment-switch";
 import { resolveStewardPolicy, type StewardPolicy } from "../context/steward-policy";
 import { latestThreadNoteId } from "../context/thread-notes";
@@ -125,6 +125,13 @@ import { getContextManager } from "../context/context";import {
   shouldFoldToolOutputs,
 } from "./tool-output-fold";
 import { isSandboxAclEnabled } from "../sandbox/sandbox-acl";
+import {
+  CONTEXT_WINDOW_CHAR_BUDGET,
+  CONTEXT_WINDOW_PAGE_SIZE,
+  readContextWindow,
+  trimContextWindow,
+  type ContextWindowPage,
+} from "./context-window";
 import { ArtifactTracker } from "./artifact-tracker";
 import { getDelegationOrchestrator } from "../session/orchestrator";
 import * as MessageStorage from "../storage/message";
@@ -420,6 +427,14 @@ export interface LoopConfig {
    * 128k default — otherwise 1M-window models compact after ~3 turns.
    */
   contextWindow?: number;
+  /**
+   * 上下文窗口的**字符预算**（`buildMessages` 从最新往回分页读到多少字符为止）。
+   *
+   * 缺省 = `CONTEXT_WINDOW_CHAR_BUDGET`（4M 字符，见 `context-window.ts`）。
+   * 抽成配置只为一件事：判据要在**同一条生产路径**上用更小的预算跑 2 万条会话，
+   * 而不是在测试里另造一条不走 `buildMessages` 的假路径。
+   */
+  contextCharBudget?: number;
   /** Agent ID for this loop — used for tool filtering and message routing */
   agentId?: string;
   /** Tool allowlist from agent definition — if set, only these tools are available */
@@ -725,6 +740,14 @@ const MICRO_COMPACT_PRESSURE_THRESHOLD = 0.5;
  * 到这个下限还超预算就如实上报（单条消息本身超窗口，压缩救不了）。
  */
 const MIN_KEEP_MESSAGES = 4;
+
+/**
+ * ★ 2026-12（超大会话）：附件判定兜底读**多少条**（`messages.page` 的一页）。
+ *
+ * 为什么不是"整会话"：附件只可能出现在用户最近上传的那几条消息里；模型看不到的消息
+ * 也不需要 `read_attachment`（见 `checkHasDocumentAttachment` 的窗口说明）。
+ */
+const ATTACHMENT_PROBE_PAGE_LIMIT = 50;
 
 /**
  * 宏观步骤对齐：recon（只读侦查）工具名 + 计划元操作，不推进宏步骤计数器
@@ -2211,18 +2234,25 @@ private getFileChangeTrackerService(): FileChangeTracker | null {
   // E3: Incremental message cache — avoids redundant full conversions
   private msgCache: {
     sessionId: string;
+    /** 会话**可见消息总数**（引擎 `messages.page.total`；窗口截断时仍能判断"有没有新增"） */
+    totalVisible: number;
     rawCount: number;
+    /** 有界窗口的第一条 id：窗口滑动（预算把最旧几条挤出去）时用于识别"不是纯追加" */
+    rawFirstId: string;
     rawLastId: string;
     rawLastFingerprint: string;
+    /** 有界窗口的原始消息（**不是**整会话；契约见 `context-window.ts`） */
+    rawMessages: any[];
     llmMessages: any[];
   } | null = null;
 
   /**
    * ★ 第 184 波（G7）：**同一轮里刚读到的那份原始消息**（供相邻调用复用，避免第二次全量读）。
    *
-   * 生命周期极短：每次 `buildMessages` 读完 `listMessages` 就覆盖它，绝不长期持有
-   * （防止它变成"消息的第二份真相"）。需求来自实测：一轮里
-   * `buildMessages` 与 `checkHasDocumentAttachment` 各做一次全量读 + 全量排序。
+   * 现在它是**有界上下文窗口**（`readContextWindow`：从最新往回分页、按字符预算停），
+   * 不是整份会话 —— 所以相邻调用复用它的成本也被同一条预算封顶。
+   * 生命周期不变：每次 `buildMessages` 读完就覆盖，绝不长期持有
+   * （防止它变成"消息的第二份真相"）。
    */
   private _lastRawMessagesForIteration: any[] | null = null;
 
@@ -2519,6 +2549,12 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     this.switchedThisTurn = false;
     this.considerPressureSeenThisTurn = false;
     /**
+     * 2026-12 根因修复：隐藏状态权威由 `messages.count` 回答（镜像不再是前提）。
+     * UI 打开会话时会 warm；但 CLI/headless/测试直接跑 loop 时没有 UI ——
+     * 不在这里补一次，水位达标也会因“未知”静默跳过压缩。计数命令 O(1)，且并发合并。
+     */
+    await MessageStorage.warmSessionMessageCounts(sessionId);
+    /**
      * P2 自适应 steward 的**按轮状态**：审计每回合最多一条；观测基线**不**在这里重置
      * （它正是跨回合的「上一回合均值」，只在收尾出口更新）。
      */
@@ -2617,7 +2653,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     if (process.env.NODE_ENV === "development" || process.env.DEBUG_INVARIANTS === "1") {
       try {
         const { checkVisibleRecordedInvariant } = await import("./runtime-invariants");
-        const result = checkVisibleRecordedInvariant(sessionId);
+        const result = await checkVisibleRecordedInvariant(sessionId);
         if (!result.passed) {
           console.warn(`[AgenticLoop.run] Invariant violations detected:`, result.violations);
         }
@@ -3055,7 +3091,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       // P4: Check if any message in this session has a document attachment.
       // read_attachment is useless without attachments — hiding it prevents the
       // LLM from hallucinating file content or calling it on plain text chats.
-      const hasDocumentAttachment = this.checkHasDocumentAttachment(sessionId);
+      const hasDocumentAttachment = await this.checkHasDocumentAttachment(sessionId);
       const conditionalToolNames = new Set<string>();
       if (!hasDocumentAttachment) conditionalToolNames.add("read_attachment");
 
@@ -3240,7 +3276,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       // 并且**节流**（10 分钟，DSH 的默认 `refreshIntervalMs = 600_000`）——
       // 稳定前缀（system + 历史）逐字节不变，易变内容只出现在末尾。
       const { buildTimeContext } = await import("./time-context");
-      const timeContextMessage = buildTimeContext(sessionId, this.state.iteration, 1, {
+      const timeContextMessage = await buildTimeContext(sessionId, this.state.iteration, 1, {
         refreshIntervalMs: TIME_CONTEXT_REFRESH_INTERVAL_MS,
         /**
          * ★ 第 184 波（G7）：把**这一轮已经读到的**消息列表交给它。
@@ -3473,7 +3509,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
             /* 与正常压缩块同一事件形状：UI 的压缩横幅必须成对（start/end） */
             yield { type: "compaction_start" };
             const pressureBeforeRescue = this.state.contextPressure;
-            const switchOutcome = this.trySwitchSegment(sessionId);
+            const switchOutcome = await this.trySwitchSegment(sessionId);
             let rescued = -1;
             try {
               rescued = switchOutcome.switched
@@ -3549,7 +3585,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
          * 为什么复用 `compacted`：下面那段收尾对"视图变了"的处理与压缩**完全相同**，
          * 而 switch 恰恰也是"视图变了"。另起一条分支只会制造第二套收尾。
          */
-        const switchOutcome = this.trySwitchSegment(sessionId);
+        const switchOutcome = await this.trySwitchSegment(sessionId);
         const compacted = switchOutcome.switched
           ? (switchOutcome.removed ?? 0)
           : await this.compactMessages(sessionId);
@@ -5099,7 +5135,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
          * - 有回归（regressions）时**不切** —— 那不是"完成"，切段只会把问题藏进新段；
          * - 开关关着时 `trySwitchOnCompletion` 直接返回 null（默认路径零变化）。
          */
-        this.trySwitchOnCompletion(sessionId, regressions.length === 0);
+        await this.trySwitchOnCompletion(sessionId, regressions.length === 0);
         const result = this.finishWithNudges({
           type: "stop",
           reason: "completed",
@@ -5195,14 +5231,15 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
   }
 
   /**
-   * 释放**整会话**缓存副本（回合结束时由 `run()` 的 `finally` 调用）。
+   * 释放**上下文窗口**缓存副本（回合结束时由 `run()` 的 `finally` 调用）。
    *
    * ## 守的缺陷（2026-12 独立审计的剩余 P0）
    *
-   * `AgenticLoop` 是按会话复用的实例；`msgCache.llmMessages` 存的是**整份转换后的上下文**，
-   * `_lastRawMessagesForIteration` 存的是**整份原始消息**。两者原先都只在"下一条消息来了"
-   * 时被覆盖 —— 一个回合结束后（用户不再发消息），这几百 MB 副本会一直挂在该实例上，
-   * 直到下一次 `run()`。大会话 + 暂停发送 = 渲染进程长期驻留整份会话。
+   * `AgenticLoop` 是按会话复用的实例；`msgCache.llmMessages` 存的是**转换后的上下文窗口**，
+   * `_lastRawMessagesForIteration` 存的是**窗口的原始消息**（两者都已被
+   * `context-window.ts` 的字符预算封顶，不再是整会话）。它们原先只在下一条消息来了
+   * 时被覆盖 —— 一个回合结束后（用户不再发消息），这份副本会一直挂在该实例上，
+   * 直到下一次 `run()`。大会话 + 暂停发送 = 渲染进程长期驻留一份旧窗口。
    *
    * 回合内**不能**清：`buildMessages()` 建好缓存后，同一迭代的 `checkHasDocumentAttachment()`
    * 与相邻迭代都要复用它（`loop-message-read-dedupe.test.ts` 的 PERF-1 钉的就是这个）。
@@ -5832,7 +5869,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
            * 于是同一次超长事件里既可能换段又可能压缩，行为取决于先走到哪条路。
            * 两条路共用 `trySwitchSegment`（含开关判断）与同一套收尾语义。
            */
-          const switchOutcome = this.trySwitchSegment(sessionId);
+          const switchOutcome = await this.trySwitchSegment(sessionId);
           const compacted = switchOutcome.switched
             ? (switchOutcome.removed ?? 0)
             : await this.compactMessages(sessionId);
@@ -7073,10 +7110,15 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
   /**
    * E3 + E6: Build messages with incremental caching and intelligent context selection.
    *
+   * **有界上下文窗口（2026-12 根因修复）**：不再 `listMessages(sessionId)` 读整份会话，
+   * 而是用 `readContextWindow`（`context-window.ts`）从最新往回分页、按字符预算停。
+   * 因此下面的 raw / llm 数组与 `msgCache` 都是**窗口大小**，不是会话大小 ——
+   * 50 万条消息的会话也能得到一个可用的最近窗口（不会 OOM、不会进"会话太大"状态）。
+   *
    * E3 (Incremental): Caches converted LLM messages. On subsequent calls:
-   *   - If message count unchanged and last message fingerprint matches → return cache (O(1))
-   *   - If new messages appended → only convert the delta (last cached msg + new msgs)
-   *   - If message count decreased (compaction) → full rebuild
+   *   - 探针（最新一页）的总数与最新一条指纹都没变 → 直接复用（O(1)）
+   *   - 末尾追加且能接上缓存最后一条 → 页尾拼接 + 只转换增量
+   *   - 窗口滑动 / 压缩 / 历史改写 → 有界窗口整建
    *
    * E6 (Intelligent Selection): When context exceeds budget, uses priority-based retention:
    *   - Priority 4 (CRITICAL): Compaction markers — always keep
@@ -7101,19 +7143,64 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     // The event log (session_events table) is used for telemetry and audit only,
     // NOT for message projection — duplicate events in the log caused repeated
     // messages that made the LLM re-answer previous questions.
-    let messages: any[];
-    messages = this.getMessageStorage().listMessages(sessionId);
+    //
+    // ★ 2026-12（根因修复）：这里原来是 `listMessages(sessionId)` —— 一次读**整份会话**。
+    //   几十万条消息的会话上，它既 OOM 又慢，最终表现成「会话太大、上下文不可用」。
+    //   现在改为**有界窗口**：`listMessagesPage` 从最新往回翻，按字符预算停
+    //   （见 `context-window.ts`）；不经过 RustMessageMirror，也不依赖它 loaded/truncated。
+    const storage = this.getMessageStorage();
+    /** 字符预算（默认 4M；判据可经 `LoopConfig.contextCharBudget` 调小） */
+    const contextCharBudget = this.config.contextCharBudget ?? CONTEXT_WINDOW_CHAR_BUDGET;
     /**
-     * ★ 第 184 波（G7）：把**这一轮已经读到的原始消息**留一手。
-     *
-     * 缺陷形态：同一轮里 `buildMessages()` 读过一次全量消息，紧接着
-     * `checkHasDocumentAttachment(sessionId)` **又读了一次全量**（`listMessages` 是
-     * "内存镜像 merge + 全量排序 + map"，见 `storage/message.ts:548-631`）。
-     * 一轮两次全量读，纯属重复工作 —— 而这条路径在**每一个迭代**上都会走。
-     *
-     * 这里存下刚读到的这份，`checkHasDocumentAttachment` 优先复用它（只在没有缓存时才自己读）。
-     * ⚠️ 只缓存"本次调用刚从存储读到的"那一份，并且每次 `listMessages` 之后立刻覆盖 ——
-     * 绝不长期持有，避免变成"陈旧消息"的第二份真相。
+     * 读一页**探针**（最新 64 条）。它同时用于：
+     * - 缓存命中判断（总数 + 最新一条的 id/指纹都没变 ⇒ 完全没变，不必再翻别的页）；
+     * - 页尾增量拼接（只把新页拼到缓存尾巴上）；
+     * - 作为窗口整读的第一页（省一次重复 IPC）。
+     */
+    const probe = await storage.listMessagesPage(sessionId, {
+      limit: CONTEXT_WINDOW_PAGE_SIZE,
+      includeToolCalls: true,
+    });
+    const probeNewest = probe.items.length > 0 ? probe.items[probe.items.length - 1] : undefined;
+    const probeNewestFingerprint = this.rawMessageFingerprint(probeNewest);
+    const probeTotal = typeof probe.total === "number" ? probe.total : 0;
+
+    let messages: any[];
+    /** 探针命中缓存时直接复用；null = 本次需要转换 */
+    let llmMessages: any[] | null = null;
+    if (
+      this.msgCache &&
+      this.msgCache.sessionId === sessionId &&
+      Array.isArray(this.msgCache.rawMessages) &&
+      this.msgCache.totalVisible === probeTotal &&
+      this.msgCache.rawLastId === (probeNewest?.id || "") &&
+      this.msgCache.rawLastFingerprint === probeNewestFingerprint
+    ) {
+      // 缓存命中 —— 同一迭代的多次调用 / 刚跑完还没有新消息：O(1) 复用
+      messages = this.msgCache.rawMessages;
+      llmMessages = [...this.msgCache.llmMessages];
+    } else {
+      /**
+       * 页尾增量：只在「末尾追加」且新页能接上缓存最后一条时才拼。
+       * 对不上（压缩让总数变少、一次追加超过一页、历史被改写）一律退回**有界整读** ——
+       * 宁可多读一页，也不拼出一条错误的历史。
+       */
+      const tail = this.spliceContextWindowTail(probe, probeTotal, contextCharBudget);
+      if (tail) {
+        messages = tail;
+      } else {
+        const window = await readContextWindow(
+          sessionId,
+          (sid, pageOpts) => storage.listMessagesPage(sid, pageOpts),
+          { charBudget: contextCharBudget, firstPage: probe },
+        );
+        messages = window.messages;
+      }
+    }
+    /**
+     * ★ 第 184 波（G7）：把**这一轮已经读到的消息**留一手，供
+     * `checkHasDocumentAttachment` / `buildTimeContext` 在同一轮里复用
+     * （它们原来会各自再做一次全量读）。现在这一份是有界窗口，成本同样有界。
      */
     this._lastRawMessagesForIteration = messages;
     phase("list");
@@ -7121,6 +7208,11 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     // history viewing but must NOT be sent to the LLM.
     messages = messages.filter((m: any) => !m.hidden);
     phase("filter");
+    /**
+     * 缓存里存的必须是**折叠前**的窗口：缓存命中时先复用它，再在下面按同一口径折叠。
+     * （折叠只改远处工具结果正文，不改 id/条数；保存原始窗口让两份视图来源一致。）
+     */
+    const rawWindow = messages;
 
     /**
      * ★ 工具输出折叠阶梯（用户提的机制，本轮落地）：
@@ -7161,16 +7253,11 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     // content length, or toolCalls.length. Without this, the cache returns stale
     // messages where tool results are missing, causing the LLM to retry tool calls.
     const lastRaw = messages[messages.length - 1];
-    const toolCallSig = lastRaw?.toolCalls
-      ? lastRaw.toolCalls.map((tc: any) => `${tc.status}:${tc.result ? '1' : '0'}`).join(',')
-      : '';
-    const lastFingerprint = lastRaw
-      ? `${lastRaw.id}:${lastRaw.content.length}:${lastRaw.toolCalls?.length || 0}:${lastRaw.status}:${toolCallSig}`
-      : "";
+    const lastFingerprint = this.rawMessageFingerprint(lastRaw);
 
-    let llmMessages: any[];
-
-    if (
+    if (llmMessages !== null) {
+      // 探针缓存命中：上面已经复用了转换结果，这里不再转换，也不重写缓存
+    } else if (
       this.msgCache &&
       this.msgCache.sessionId === sessionId &&
       this.msgCache.rawCount === messages.length &&
@@ -7182,7 +7269,12 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     } else if (
       this.msgCache &&
       this.msgCache.sessionId === sessionId &&
-      messages.length > this.msgCache.rawCount
+      messages.length > this.msgCache.rawCount &&
+      /**
+       * ★ 窗口滑动（预算把最旧几条挤出去）时第一条 id 会变 —— 那**不是**纯追加，
+       * 缓存里的转换结果不再对应同一段历史 ⇒ 走整建，避免把两条时间线拼在一起。
+       */
+      messages[0]?.id === this.msgCache.rawFirstId
     ) {
       // New messages appended — incremental conversion
       // Re-convert from the last cached raw message (it may have been updated during streaming)
@@ -7208,19 +7300,25 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
 
       this.msgCache = {
         sessionId,
+        totalVisible: probeTotal,
         rawCount: messages.length,
+        rawFirstId: messages[0]?.id || "",
         rawLastId: lastRaw?.id || "",
         rawLastFingerprint: lastFingerprint,
+        rawMessages: rawWindow,
         llmMessages: [...llmMessages],
       };
     } else {
-      // Full rebuild — first call, session change, or compaction (count decreased)
+      // Full rebuild — first call, session change, compaction (count decreased), or window slide
       llmMessages = this.convertMessagesToLLM(messages);
       this.msgCache = {
         sessionId,
+        totalVisible: probeTotal,
         rawCount: messages.length,
+        rawFirstId: messages[0]?.id || "",
         rawLastId: lastRaw?.id || "",
         rawLastFingerprint: lastFingerprint,
+        rawMessages: rawWindow,
         llmMessages: [...llmMessages],
       };
     }
@@ -7445,7 +7543,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
      * **第 180 波：把"非模型开销"再往下拆一层** ✓（目标②，§13.72 ✓）。
      *
      * `ctx=1.8s/轮` 已经确定"几乎全是上下文重建" ✓，但**重建里哪一步**还是黑盒 ✗。
-     * 这里先把已经量到的两步打出来 ✓（`list`=读全量消息 ✓、`filter`=过滤隐藏 ✓），
+     * 这里先把已经量到的两步打出来 ✓（`list`=读有界窗口 ✓、`filter`=过滤隐藏 ✓），
      * 外部那一刻的总耗时由 `llm timing` 的 `ctx=` 给出 ✓ ⇒ 两者相减就是**余下各步**的合计 ✓。
      */
     const buildMessagesT0 = Date.now();
@@ -7472,8 +7570,76 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
         }
       }
     }
-    this.recordContextManifest(sessionId, finalMessages, workingSetStats);
+    await this.recordContextManifest(sessionId, finalMessages, workingSetStats);
     return finalMessages;
+  }
+
+  /**
+   * 一条存储消息的**指纹**（增量缓存与页尾增量的唯一失效口径）。
+   *
+   * 为什么必须带 toolCalls 的 `status` 与 `result` 有无：工具调用会从
+   * "running" → "done" 而**条数、正文长度、toolCalls.length 都不变**；
+   * 只看内容长度会把「结果还没回填」的旧消息当成最新，模型于是重试已经跑完的工具。
+   *
+   * 与改前逐字段同义（id/正文长度/工具调用数/状态/调用签名），只是把
+   * `content` 不是字符串（多模态块）时的 `undefined.length` 换成可序列化长度。
+   */
+  private rawMessageFingerprint(message: any): string {
+    if (!message || typeof message.id !== "string") return "";
+    const content = message.content;
+    const contentLength =
+      typeof content === "string"
+        ? content.length
+        : content && typeof content === "object"
+          ? JSON.stringify(content).length
+          : 0;
+    const toolCallSig = Array.isArray(message.toolCalls)
+      ? message.toolCalls.map((tc: any) => `${tc?.status}:${tc?.result ? "1" : "0"}`).join(",")
+      : "";
+    return `${message.id}:${contentLength}:${message.toolCalls?.length || 0}:${message.status}:${toolCallSig}`;
+  }
+
+  /**
+   * **页尾增量**：把探针页接到缓存窗口的末尾。
+   *
+   * 三个前提（任一不满足就返回 null，由调用方退回**有界整读**）：
+   * 1. 只有「末尾追加」（总数变大）；压缩/删除让总数变少时缓存窗口不再连续；
+   * 2. 缓存最后一条必须出现在探针页里 —— 否则一次追加超过一页，中间那段没读到；
+   * 3. 探针页里锚点之前的消息必须与缓存逐条同 id、同指纹 —— 证明缓存尾巴没被改写。
+   *
+   * 拼接后仍走 `trimContextWindow`：预算滑动时从头部裁、保住压缩 marker，
+   * 保证缓存里留下的仍是**同一个有界窗口算法**的结果。
+   */
+  private spliceContextWindowTail(
+    probe: ContextWindowPage,
+    probeTotal: number,
+    charBudget: number,
+  ): any[] | null {
+    const cache = this.msgCache;
+    if (!cache || !Array.isArray(cache.rawMessages) || cache.rawMessages.length === 0) return null;
+    if (typeof cache.totalVisible !== "number") return null;
+    if (!Number.isFinite(probeTotal) || probeTotal <= cache.totalVisible) return null;
+    const items = Array.isArray(probe.items) ? probe.items : [];
+    if (items.length === 0) return null;
+    const anchorIdx = items.findIndex((m: any) => m?.id === cache.rawLastId);
+    if (anchorIdx < 0) return null;
+    const anchored = cache.rawMessages;
+    const baseStart = anchored.length - 1 - anchorIdx;
+    if (baseStart < 0) return null;
+    for (let i = 0; i < anchorIdx; i++) {
+      const cached = anchored[baseStart + i];
+      if (!cached || cached.id !== items[i]?.id) return null;
+      if (this.rawMessageFingerprint(cached) !== this.rawMessageFingerprint(items[i])) return null;
+    }
+    const merged = [...anchored.slice(0, baseStart), ...items];
+    /**
+     * 与 `listMessages` 的模型视图保持同一口径：若新页里带了压缩/换段 marker，
+     * 先按最新 epoch 的 cutoff 投影（丢掉旧段），再按预算裁。
+     * 正常路径上压缩/换段会清 `msgCache`（走整读），这里是防御性的一致化。
+     */
+    const projected = applyContextCutoff(merged as ContextEpochMessageLike[]).messages as any[];
+    const trimmed = trimContextWindow(projected, charBudget);
+    return trimmed.messages;
   }
 
   /**
@@ -7492,16 +7658,16 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
    * C03：`workingSet` 由 `applyWorkingSet` 算好后传进来（**只有真的走了工作集**才有值）——
    * 它记的是这一轮工作集的四个数字，不是索引正文（见 `ContextManifestWorkingSet` 的注释）。
    */
-  private recordContextManifest(
+  private async recordContextManifest(
     sessionId: string,
     messages: any[],
     workingSet?: ContextManifestWorkingSet,
-  ): void {
+  ): Promise<void> {
     try {
       const messageIds = messages
         .map((m) => (typeof m?.id === "string" ? m.id : ""))
         .filter((id) => id.length > 0);
-      const segment = this.segmentInfoForManifest(sessionId, messages);
+      const segment = await this.segmentInfoForManifest(sessionId, messages);
       const manifest = buildContextManifest({
         sessionId,
         segmentSeq: segment.segmentSeq,
@@ -7746,10 +7912,10 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
    * （轮内刚换过段），立刻重读 —— 否则这一轮剩下的请求都会带着旧段号，复盘时会
    * 把「已经在新段里」误读成「还在旧段」。
    */
-  private segmentInfoForManifest(
+  private async segmentInfoForManifest(
     sessionId: string,
     messages: any[],
-  ): { segmentSeq: number; epochId?: string; cutoffMessageId?: string } {
+  ): Promise<{ segmentSeq: number; epochId?: string; cutoffMessageId?: string }> {
     let marker: ContextEpoch | null = null;
     for (const message of messages) {
       marker = readContextEpochOf(message);
@@ -7761,7 +7927,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
       (marker !== null &&
         (marker.segmentSeq !== cached.segmentSeq || marker.epochId !== cached.epochId));
     if (!stale && cached) return cached;
-    const fresh = currentSegmentInfo(sessionId);
+    const fresh = await currentSegmentInfo(sessionId);
     this.manifestSegmentCache.set(sessionId, fresh);
     return fresh;
   }
@@ -7879,20 +8045,35 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
  * Only document attachments (file/code/url, NOT image) warrant the
  * read_attachment tool — images go through the vision channel.
  *
- * Attachments are now persisted in the DB (attachments table with message_id),
- * so listMessages returns them. A content-based fallback covers legacy messages
- * that were saved before attachments were persisted.
+ * Attachments are persisted in the DB (attachments table with message_id) and
+ * `messages.page` projects their metadata, so the bounded context window carries
+ * them just like `listMessages` did. A content-based fallback covers legacy
+ * messages that were saved before attachments were persisted.
+ *
+ * ⚠️ 窗口是有界的（`context-window.ts`）：比窗口更旧的附件不会被这个判定看到。
+ * 那是**有意**的 —— 模型连那条消息都看不到了，再暴露 `read_attachment` 也没有对象；
+ * 真正需要读的附件一定在最近窗口里。
  */
-private checkHasDocumentAttachment(sessionId: string): boolean {
+private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
   try {
     /**
-     * ★ 第 184 波（G7）：优先复用**同一轮** `buildMessages` 刚读到的那份原始消息。
+     * ★ 第 184 波（G7）：优先复用**同一轮** `buildMessages` 刚读到的那份消息。
      *
-     * 该函数与 `buildMessages` 在同一轮里相邻调用，读的是**同一份**数据；
-     * 各自全量 `listMessages()` 一次是纯粹的重复工作（每迭代都发生）。
-     * 没有缓存时才自己读 —— 行为不变，只是少读一次。
+     * 该函数与 `buildMessages` 在同一轮里相邻调用（`run()` 里先 `buildMessages`），
+     * 读的是**同一份**数据；没有缓存时才自己读 —— ★ 2026-12 起改为读**最新一页**
+     * （`messages.page`），不再 `listMessages` 整会话读（超大会话的 OOM 根因）。
+     * 正常回合走缓存；这条兜底只在异常路径发生，且内存 O(一页)。
      */
-    const messages = this._lastRawMessagesForIteration ?? this.getMessageStorage().listMessages(sessionId);
+    let messages: any[];
+    if (this._lastRawMessagesForIteration) {
+      messages = this._lastRawMessagesForIteration;
+    } else {
+      const page = await this.getMessageStorage().listMessagesPage(sessionId, {
+        limit: ATTACHMENT_PROBE_PAGE_LIMIT,
+        includeToolCalls: false,
+      });
+      messages = page.items;
+    }
     for (const msg of messages) {
       // 1. Check attachments array (persisted in DB)
       if (msg.attachments && msg.attachments.length > 0) {
@@ -8011,7 +8192,7 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
       outputReserveTokens: Math.max(0, Number(cfg.outputReserve) || 4096),
     });
   }
-  private trySwitchSegment(sessionId: string): SegmentSwitchResult {
+  private async trySwitchSegment(sessionId: string): Promise<SegmentSwitchResult> {
     /**
      * ★ P0（2026-11）：**同一轮只许换一次段**。
      *
@@ -8049,7 +8230,7 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
     );
     if (action !== "switch") return { switched: false, reason: action };
     try {
-      const result = performSegmentSwitch(sessionId, {
+      const result = await performSegmentSwitch(sessionId, {
         /* P2：保留条数也走策略（默认透传配置值 20 ⇒ 与旧行为逐字一致） */
         keepCount: policy.keepRecent,
       });
@@ -8084,7 +8265,7 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
    * 为什么再挡一层 `switchedThisTurn`：回合中途的 hard 线/连压切换已经处理过这个边界，
    * 完成时再切一次会在新段里重复写 handoff（见字段注释）。
    */
-  private trySwitchOnCompletion(sessionId: string, completed: boolean): SegmentSwitchResult | null {
+  private async trySwitchOnCompletion(sessionId: string, completed: boolean): Promise<SegmentSwitchResult | null> {
     if (!completed) return null;
     /**
      * P2：**完成态先更新单轮观测，再判段**。
@@ -8138,13 +8319,14 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
       return null;
     }
     try {
-      const result = performSegmentSwitch(sessionId, { keepCount: policy.keepRecent });
+      const result = await performSegmentSwitch(sessionId, { keepCount: policy.keepRecent });
       if (!result.switched) {
         console.info(
           `[segment-switch-diag] completion exit: switch rejected (${result.reason ?? "unknown"}) pressure=${this.state.contextPressure.toFixed(3)} keep=${policy.keepRecent}`,
         );
       }
       if (result.switched) {
+        this.switchedThisTurn = true;
         console.log(
           `[segment-switch] completed at pressure ${this.state.contextPressure.toFixed(3)} ⇒ segment ${result.segmentSeq}（移出视图 ${result.removed} 条）`,
         );
@@ -8225,9 +8407,41 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
    * `repairCrashedSession`）。消息侧的边界对齐由 `alignKeepBoundary` 负责。
    */
   private async doCompactMessages(sessionId: string): Promise<number> {
-    const allMessages = this.getMessageStorage().listMessages(sessionId);
+    /**
+     * ★ 2026-12（超大会话 P2/P3）：压缩的输入是**有界窗口**，不再 `listMessages(sessionId)`。
+     *
+     * ## 为什么窗口足够（而不是"跳过大会话"）
+     *
+     * 压缩只需要三样东西，都是有界/后缀的：
+     * 1. **保留集**：最近 ≤ `MIN_KEEP_MESSAGES`..`COMPACTION_MIN_KEEP_MAX` 条（尾部）；
+     * 2. **级联摘要**：待删集里**最新**的一条旧标记（靠近边界）；
+     * 3. **待压内容**：中间档 ≤ `COMPACTION_MIDDLE_BAND_SIZE` 条 + 摘要器最多
+     *    `MAX_SUMMARY_CHUNKS × SUMMARY_CONVERSATION_CHAR_CAP` 字符（再往上只有最低保真清单）。
+     *
+     * 窗口（`CONTEXT_WINDOW_CHAR_BUDGET`，模型窗口之上一个量级）覆盖了上面全部；
+     * 窗口之外的内容本来就已经被上一次哨兵 cutoff 排除在模型视图外（checkpoint 模式），
+     * 不需要再压一遍。**没有按大小跳过**：任何大小的会话都走同一条窗口路径。
+     *
+     * ## 与 `listMessages` 的口径对齐
+     *
+     * `readContextWindow` 内部同样应用 `applyContextCutoff`（最新 epoch 的 cutoff + marker），
+     * 所以这里看到的仍是"模型可见集合"的后缀，而不是整份原始时间线。
+     * 同轮已经读过窗口时直接复用（`_lastRawMessagesForIteration`），省掉一次分页往返。
+     */
+    const compactionWindow = this._lastRawMessagesForIteration
+      ? { messages: this._lastRawMessagesForIteration as any[], truncated: false, totalVisible: null as number | null }
+      : await readContextWindow(sessionId, this.getMessageStorage().listMessagesPage, {
+          charBudget: CONTEXT_WINDOW_CHAR_BUDGET,
+        });
+    if (compactionWindow.truncated) {
+      console.warn(
+        `[compactMessages] 有界窗口压缩：会话可见 ${compactionWindow.totalVisible ?? "?"} 条，` +
+          `本次在 ${CONTEXT_WINDOW_CHAR_BUDGET} 字符窗口内压缩 ${compactionWindow.messages.length} 条` +
+          `（窗口外更旧的内容不在本次摘要/计数内；这不是按会话大小跳过）`,
+      );
+    }
     // Only consider visible (non-hidden) messages for compaction
-    const messages = allMessages.filter((m: any) => !m.hidden);
+    const messages = compactionWindow.messages.filter((m: any) => !m.hidden);
     /**
      * ★ 全量审计（高）：消息太少**单独一个返回码**。
      * 被守的缺陷：它与"锁被占"共用 -1 ⇒ 界面说"另一次压缩正在进行，稍后会自动重试"，
@@ -8833,6 +9047,9 @@ private checkHasDocumentAttachment(sessionId: string): boolean {
           epochId: markerId,
           cutoffMessageId: messagesToKeep[0]?.id ?? "",
           mode: "checkpoint",
+          /* 有界窗口压缩：如实记录"这次只覆盖了窗口内的 N 条"，不冒充整会话计数 */
+          windowTruncated: compactionWindow.truncated,
+          totalVisible: compactionWindow.totalVisible,
         });
       } catch (eventErr) {
         console.warn("[compactMessages] Event log compaction write failed (non-critical):", eventErr);

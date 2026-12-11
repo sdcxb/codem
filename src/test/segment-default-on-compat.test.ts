@@ -366,7 +366,7 @@ describe("D11 兼容矩阵：默认关闭，显式 true 才产生 switch（DEF-*
 
   it("DEF-2: post-switch fork ⇒ 子会话消息数=父时间线（含旧段）、无 contextEpoch、可正常打开", async () => {
     seedShortHistory(HISTORY);
-    const switched = performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
+    const switched = await performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
     expect(switched.switched, "前提：会话里真的有一条 switch epoch").toBe(true);
 
     const parentTimeline = listTimelineMessages(SESSION);
@@ -393,9 +393,9 @@ describe("D11 兼容矩阵：默认关闭，显式 true 才产生 switch（DEF-*
     expect(childTimeline.map((m) => String(m.content))).toContain("兼容历史第 0 条");
   });
 
-  it("DEF-3: remote（手机 session.get 的数据入口）对 switch 会话返回全部时间线（含旧段）", () => {
+  it("DEF-3: remote（手机 session.get 的数据入口）对 switch 会话返回全部时间线（含旧段）", async () => {
     seedShortHistory(HISTORY);
-    const switched = performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
+    const switched = await performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
     expect(switched.switched).toBe(true);
 
     /* 模型视图只看最新段：这是「手机若读错视图就会少一段」的对照 */
@@ -414,7 +414,7 @@ describe("D11 兼容矩阵：默认关闭，显式 true 才产生 switch（DEF-*
 
   it("DEF-4: export / 权威 JSONL 不丢旧段，switch marker 的 epoch 元数据原样落盘", async () => {
     seedShortHistory(HISTORY);
-    const switched = performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
+    const switched = await performSegmentSwitch(SESSION, { keepCount: KEEP, now: 10_000 });
     expect(switched.switched).toBe(true);
     expect(switched.epochId).toBeTruthy();
 

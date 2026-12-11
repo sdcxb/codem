@@ -146,7 +146,7 @@ describe("第 46 波：失败/被拒的调用也必须写工具事件（第五�
      * 消息侧只给"那一行助手消息"（空正文 ✓ —— 就是真机样例的形状 ✓）。
      */
     const { checkVisibleRecordedInvariant } = await import("../core/llm/runtime-invariants");
-    const res = checkVisibleRecordedInvariant(SESSION, undefined, {
+    const res = await checkVisibleRecordedInvariant(SESSION, undefined, {
       events: appended.map((a) => ({ type: a.type, payload: a.payload })) as never,
       messages: [{ id: MSG, role: "assistant", content: "", status: "done" }] as never,
     });

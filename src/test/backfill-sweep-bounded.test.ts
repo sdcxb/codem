@@ -23,6 +23,7 @@
  * | `SWEEP-3` | 多个会话时，**"还没有日志文件"的优先** ✓（它们才是真正要回填的 ✓） |
  * | `SWEEP-4` | 跨多次清扫**必须最终覆盖** ✓（证明是"推迟"而不是"永远不管"✓） |
  * | `SWEEP-5` | **反向**：日志确实缺消息的会话**仍然必须被回填** ✓（短路不许把该做的也跳掉 ✗） |
+ * | `SWEEP-6` | **轮转**：5 个会话 / 每轮 2 个 ⇒ 3 轮覆盖全部（旧实现永远只扫清单前 2 个 ✗） |
  *
  * 夹具照抄 `log-backfill-readiness.test.ts` ✓（那里的 `installTauri` 文件桩 +
  * `createFakeStoragePort` ✓，以及它自己写明的"必须先把 `sessions` 域镜像等就绪"那条
@@ -148,9 +149,12 @@ describe("SWEEP：会话日志回填必须是有界的（不再是全量清扫�
     const { setStoragePort } = await import("../core/storage/port");
     void setStoragePort;
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
 
-    const out = await backfillAllSessions({ mirrorWaitMs: 2000, maxSessions: 1 });
+    const out = await backfillAllSessions({ maxSessions: 1 });
 
     expect(out.deferredSessions, "3 个会话、上限 1 ⇒ 必须有 2 个被**明确推迟**（不是静默跳过）").toBe(2);
     expect(out.backfilled, "上限内的那个会话仍然要被真的回填").toBe(2);
@@ -161,16 +165,19 @@ describe("SWEEP：会话日志回填必须是有界的（不再是全量清扫�
     installTauri();
     await install(3);
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
 
-    const first = await backfillAllSessions({ mirrorWaitMs: 2000, maxSessions: 1 });
+    const first = await backfillAllSessions({ maxSessions: 1 });
     expect(first.deferredSessions).toBe(2);
     const afterFirst = logFiles().length;
     expect(afterFirst, "第一次必须真的建出一个").toBe(1);
 
     /** 再扫两次 ⇒ 三个会话应当都被覆盖到（证明是"推迟"而不是"永远不管"✓） */
-    await backfillAllSessions({ mirrorWaitMs: 2000, maxSessions: 1 });
-    await backfillAllSessions({ mirrorWaitMs: 2000, maxSessions: 1 });
+    await backfillAllSessions({ maxSessions: 1 });
+    await backfillAllSessions({ maxSessions: 1 });
     expect(logFiles().length, "三次清扫、每次 1 个 ⇒ 三个会话都要被覆盖").toBe(3);
   });
 
@@ -178,15 +185,32 @@ describe("SWEEP：会话日志回填必须是有界的（不再是全量清扫�
     installTauri();
     await install(1);
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
 
     // 夹具前提：这一刻日志还没有（真缺）
     expect(logFiles(), "夹具前提：日志还不存在").toHaveLength(0);
-    const out = await backfillAllSessions({ mirrorWaitMs: 2000 });
+    const out = await backfillAllSessions();
     expect(out.backfilled, "**真缺的必须回填** —— 这是本文件最重要的反向判据").toBe(2);
     expect(out.deferredSessions, "只有一个会话，不需要推迟").toBe(0);
     expect(logFiles(), "日志必须真的被建出来").toHaveLength(1);
     expect(files.get(logFiles()[0])).toContain(`${SID}-m1`);
     expect(files.get(logFiles()[0])).toContain(`${SID}-m2`);
+  });
+
+  it("SWEEP-6: 轮转游标保证**所有会话最终被扫到**（不只前 maxSessions 个）", async () => {
+    installTauri();
+    await install(5);
+    await waitForSessionsDomain();
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+
+    /** 5 个会话、每轮 2 个 ⇒ 3 轮必须全部覆盖（旧实现永远只扫前 2 个） */
+    for (let i = 0; i < 3; i++) await backfillAllSessions({ maxSessions: 2 });
+    expect(logFiles().length, "轮转窗口必须把 5 个会话都覆盖到").toBe(5);
   });
 });

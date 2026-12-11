@@ -19,6 +19,7 @@
  *   重读后 `svc.get(A/B)` 为 undefined ⇒ 红。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort, type FakeStoragePort } from "./fake-storage-port";
 import { saveMemory, setSettingJSON } from "../core/storage/settings";
@@ -76,7 +77,7 @@ function makeEngine(svc: MemoryService, complete: (request: any) => Promise<{ co
   (engine as unknown as { profileManager: unknown }).profileManager = {
     resolveSlot: () => ({ provider: "test", model: "test-model" }),
   };
-  vi.spyOn(MessageStorage, "listMessages").mockReturnValue(twelveMessages() as never);
+  mockPagedMessageStorage(() => twelveMessages());
   return { engine, requests };
 }
 
@@ -115,8 +116,8 @@ describe("MEM-EXTRACT-2：同一会话的提取单飞（并发触发只跑一次
     const first = engine.extractMemoriesFromSession(SESSION, PROJ);
     const second = engine.extractMemoriesFromSession(SESSION, PROJ);
 
-    /* 真实链路的第一跳是同步的（runMemoryExtractionOnce → spawnForked → provider.complete） */
-    expect(calls, "第一次触发必须真的发出 provider 调用").toBe(1);
+    /* 2026-12（P3）：首跳现在是异步分页读 ⇒ 等 provider 真正被调用（不是同步断言） */
+    await vi.waitFor(() => expect(calls, "第一次触发必须真的发出 provider 调用").toBe(1));
     expect(engine.isMemoryExtractionInFlight(SESSION), "在途表里必须有这个会话").toBe(true);
 
     release(payload);
@@ -143,7 +144,9 @@ describe("MEM-EXTRACT-2：同一会话的提取单飞（并发触发只跑一次
     );
 
     const running = engine.extractMemoriesFromSession(SESSION, PROJ);
-    expect(signal, "abortSignal 必须真的传给 provider（不是只创建 controller 的摆设）").toBeTruthy();
+    await vi.waitFor(() =>
+      expect(signal, "abortSignal 必须真的传给 provider（不是只创建 controller 的摆设）").toBeTruthy(),
+    );
     expect(requests.length).toBe(1);
 
     expect(engine.cancelMemoryExtraction(SESSION), "有在途任务时必须返回 true").toBe(true);

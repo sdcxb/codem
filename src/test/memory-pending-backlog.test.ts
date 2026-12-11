@@ -21,6 +21,7 @@
  * - `MEMC-*`：入队前的同主题合并（阈值、误合并边界、tags 留痕、正文超限留痕、端到端条数）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort, type FakeStoragePort } from "./fake-storage-port";
 import { saveMemory, setSetting, setSettingJSON } from "../core/storage/settings";
@@ -69,13 +70,11 @@ function engineForExtraction(
   const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: payload }) };
   (engine as unknown as { providers: unknown }).providers = { get: () => provider };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-    Array.from({ length: 12 }, (_, i) => ({
+  mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({
       id: `m${i}`,
       role: i % 2 ? "assistant" : "user",
       content: i === 0 ? firstUserContent : "x",
-    })) as never,
-  );
+    })));
   vi.spyOn(engine, "spawnForked").mockResolvedValue(payload);
   return engine;
 }

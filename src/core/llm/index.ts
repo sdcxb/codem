@@ -59,6 +59,7 @@ import { AgenticLoop, type LoopEvent } from "./agentic-loop";
 import { describeTurnOutcome } from "./turn-outcome";
 import { CostTracker, getCostTracker } from "./cost-tracker";
 import * as MessageStorage from "../storage/message";
+import { CONTEXT_WINDOW_CHAR_BUDGET, readContextWindow } from "./context-window";
 import { extractionMessages } from "../storage/memory-extraction-source";
 /* ★ P0-3 剩余细项：tier 取样 + 8MB/70% 预算（纯函数，见文件头） */
 import {
@@ -2753,18 +2754,42 @@ return loop.hasPendingGuidance();
     this.agents.register(agent);
   }
 
-  getContextPressure(sessionId: string): number {
-    const messages = MessageStorage.listMessages(sessionId);
-    return this.context.getPressureLevelFromMessages(messages);
+  /**
+   * ★ 2026-12（超大会话 P2/P3）：水位/压力读数**不再整会话读**。
+   *
+   * 旧实现 `listMessages(sessionId)` 把整份会话读进渲染进程再算压力 —— 大会话上这一步
+   * 本身就是 OOM 的来源。现在走 `readContextWindow`（`messages.page` 的 keyset 分页，
+   * 有界字符预算）；读到的窗口就是"模型这次真正会看到的那一段"，压力口径因此更准，
+   * 而不是更窄（窗口外的内容本来就不进请求）。
+   *
+   * 返回值语义不变（0–100 的压力等级）。分页能力缺失时**如实抛出**（不退回全量读）。
+   */
+  async getContextPressure(sessionId: string): Promise<number> {
+    const window = await readContextWindow(sessionId, MessageStorage.listMessagesPage, {
+      charBudget: CONTEXT_WINDOW_CHAR_BUDGET,
+    });
+    return this.context.getPressureLevelFromMessages(window.messages);
   }
 
-  getTokenSummary(sessionId: string) {
-    const messages = MessageStorage.listMessages(sessionId);
-    if (messages.length === 0) return null;
+  /**
+   * ★ 2026-12：token 读数的同一改造（**有界窗口** + 如实标注是否 windowed）。
+   *
+   * 旧实现把整份 `listMessages` 做 reduce；现在只统计有界窗口，并用 `totalVisible`
+   * 说明"会话里还有多少条不在窗口内"——**不把窗口读数冒充整会话读数**。
+   */
+  async getTokenSummary(sessionId: string) {
+    const window = await readContextWindow(sessionId, MessageStorage.listMessagesPage, {
+      charBudget: CONTEXT_WINDOW_CHAR_BUDGET,
+    });
+    const messages = window.messages;
+    if (messages.length === 0 && (window.totalVisible ?? 0) === 0) return null;
     return {
       totalTokens: messages.reduce((sum, m) => sum + (m.content?.length || 0) / 4, 0),
       messageCount: messages.length,
       toolCallCount: messages.reduce((sum, m) => sum + (m.toolCalls?.length || 0), 0),
+      /** `true` = 读的是有界窗口（窗口外还有消息）；`false` = 已覆盖整个模型视图 */
+      windowed: window.truncated,
+      totalVisible: window.totalVisible,
     };
   }
 
@@ -3061,10 +3086,16 @@ return loop.hasPendingGuidance();
    * 为什么在**触发前**再查一次：回合结束到计时到点之间用户可能撤销了整轮、删了消息、
    * 或者已经别处提取过 —— 没有新消息就不该空跑一次模型调用。
    */
-  private hasNewExtractionMessages(sessionId: string): boolean {
+  private async hasNewExtractionMessages(sessionId: string): Promise<boolean> {
     if (!sessionId || !this.isMemoryEnabled(sessionId)) return false;
     try {
-      const messages = extractionMessages(sessionId) as unknown as Array<Record<string, unknown>>;
+      /**
+       * 只查"最近一页"就够判"有没有新消息"：游标只会落在最近消息上，若连最近 100 条
+       * 里都找不到游标，`messagesSinceCursor` 会按"回退全量（本窗口）"处理 ⇒ 有新增。
+       * 这样空闲批次检查不会为了一个布尔值翻完整份时间线。
+       */
+      const window = await extractionMessages(sessionId, { maxMessages: 100 });
+      const messages = window.messages as unknown as Array<Record<string, unknown>>;
       if (messages.length < 10) return false;
       const source = filterExtractionSource(messages);
       if (source.length === 0) return false;
@@ -3134,8 +3165,19 @@ return loop.hasPendingGuidance();
      * ⚠️ 两个列表必须**在这里**取（经 `MessageStorage.xxx` 的属性访问）——
      * 既有用例用 spy 替换 `listMessages` 喂夹具，挪进 helper 内部会让它们全部失效。
      */
-    const messages = extractionMessages(sessionId) as ReturnType<typeof MessageStorage.listMessages>;
+    const window = await extractionMessages(sessionId);
+    const messages = window.messages as ReturnType<typeof MessageStorage.listMessages>;
     if (messages.length < 10) return; // Too short to extract meaningful memories
+    /**
+     * 2026-12（P3）：大会话只读最近一段 ⇒ 必须**如实说明**，不许把"窗口"当成"全量"。
+     * 压缩后的原文记忆因此可能不在本批输入里，但日志可诊断（`total/scanned` 都在）。
+     */
+    if (window.windowed) {
+      console.log(
+        `[extractMemories] 提取源有界窗口：session=${sessionId} 本次 ${window.scanned}/${window.total} 条` +
+          `（更旧的 ${Math.max(0, window.total - window.scanned)} 条未读；需要全量时由 force 轮后续补齐）`,
+      );
+    }
 
     /**
      * ★ MEM-EXTRACT-1 / MEM-T2（24 §P0-3）：**提取请求本身**必须拿到完整时间线。
@@ -3824,6 +3866,47 @@ scope 只有两个取值，按这条事实**跨不跨对话**来判：
   }
 
   /**
+   * 从新到旧分页读父会话的**最近** N 条（`spawnForked` 的普通模式用）。
+   *
+   * 旧实现 `listMessages(parentSessionId)` 读整份父会话再 `slice(-50)`：大会话上
+   * 内存 O(会话)。这里只走 `messages.page` keyset 分页，保留窗口 O(maxMessages)；
+   * 页读失败**不吞**（分页读的失败语义由 `MessagePageError` 如实表达，不回退全量读）。
+   */
+  private async readRecentParentMessages(sessionId: string, maxMessages: number): Promise<unknown[]> {
+    const wanted = Number.isFinite(maxMessages)
+      ? Math.max(1, Math.min(500, Math.floor(maxMessages)))
+      : 500;
+    const collected: unknown[] = [];
+    let cursor: { beforeTimestamp: number; beforeId: string } | null = null;
+    let previousOldestId = "";
+    while (collected.length < wanted) {
+      const page = await MessageStorage.listMessagesPage(sessionId, {
+        limit: wanted,
+        ...(cursor ?? {}),
+      });
+      const items = Array.isArray(page?.items) ? page.items : [];
+      if (items.length === 0) break;
+      const take = Math.min(wanted - collected.length, items.length);
+      /* 页内时间升序：取最新 `take` 条，插到已收集数组的**前面**（保持整体升序） */
+      collected.unshift(...items.slice(items.length - take));
+      const oldest = items[0];
+      const oldestId = typeof oldest?.id === "string" ? oldest.id : "";
+      const oldestTimestamp = Number(oldest?.timestamp);
+      if (
+        page.hasMore !== true ||
+        !oldestId ||
+        !Number.isFinite(oldestTimestamp) ||
+        oldestId === previousOldestId
+      ) {
+        break;
+      }
+      previousOldestId = oldestId;
+      cursor = { beforeTimestamp: oldestTimestamp, beforeId: oldestId };
+    }
+    return collected;
+  }
+
+  /**
    * P1-9: Forked Agent — 复用父对话的 messages + system prompt 发起 LLM 调用。
    *
    * 与独立 API 调用不同，forked agent 复用父对话的前缀，使 provider 的 prompt cache
@@ -3873,21 +3956,25 @@ scope 只有两个取值，按这条事实**跨不跨对话**来判：
       throw new Error("Provider not configured for forked agent");
     }
 
-    // Read parent conversation messages（有 sourceMessages 时用调用方选好的那一份）
+    /*
+     * 普通模式只需要**最近 N 条**（默认 50），却用 `listMessages(parentSessionId)` 读整份
+     * 父会话再 slice —— 大会话上这一步是 O(会话) 内存。现在走 keyset 分页从新到旧读，
+     * 只保留这一窗口（内存 O(maxMessages)）；`sourceMessages` 模式仍用调用方选好的数组。
+     */
+    const maxMsgs = options?.maxMessages ?? (options?.sourceMessages !== undefined ? Number.POSITIVE_INFINITY : 50);
     const parentMessages = (
       options?.sourceMessages !== undefined
         ? options.sourceMessages
-        : MessageStorage.listMessages(parentSessionId)
+        : await this.readRecentParentMessages(parentSessionId, maxMsgs)
     ) as ReturnType<typeof MessageStorage.listMessages>;
 
     // Convert to LLM messages format — deep copy to prevent msgCache pollution
     const llmMessages = MessageStorage.messagesToLLMMessages(parentMessages);
 
     // Limit number of messages to control cost
-    const maxMsgs = options?.maxMessages ?? (options?.sourceMessages !== undefined ? Number.POSITIVE_INFINITY : 50);
     /**
      * 完整时间线模式（`sourceMessages`）保留**头 + 尾**，理由见函数头。
-     * 普通模式（读模型投影）保持原来的「只取最后 N 条」，一行行为都不变。
+     * 普通模式（分页读模型投影）保持原来的「只取最后 N 条」，一行行为都不变。
      *
      * ★ 24 §P0-3：调用方（记忆提取）自己已经按 tier + 预算把样本**有界**选好了，
      * 所以它**不传** `maxMessages` ⇒ 这里不再二次截断（否则头 10 + 尾 40 之外的

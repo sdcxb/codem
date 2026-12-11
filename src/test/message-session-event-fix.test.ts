@@ -682,15 +682,43 @@ describe("FIXB-8：硬删除必须声明 confirm_bulk（软删除不许带）", 
     await seed(p2, 6);
     const trimmed = await trimIndexedMessages({ keepPerSession: 2 });
     expect(trimmed.deletedMessages, "应当裁掉 4 条").toBe(4);
-    const trims = deleteCalls(p2);
-    expect(trims.length).toBe(1);
+    /**
+     * 2026-12：裁剪不再走 `messages.delete { trim: true }`，而是专用命令
+     * `messages.trim { session_id, ids }`（引擎侧同样是 `hidden = 1, trimmed = 1`）。
+     *
+     * 所以这里断言两件事：
+     * ① 裁剪**没有**退化成 `messages.delete`（尤其不能是硬删除 —— B-4 的外键目标必须留着）；
+     * ② 专用命令的参数里没有 `confirm_bulk` / `soft`（它只做标记，不是破坏性删除）。
+     */
+    const deleteAfterTrim = deleteCalls(p2);
     expect(
-      trims[0].trim,
-      "裁剪走 `trim: true`（第 44 轮的裁剪专用软删除：引擎侧写 `hidden = 1, trimmed = 1`）—— " +
-        "这一列是「被裁过的历史仍读得到」与「被压缩的要排除」两条相反语义的**持久**分界",
-    ).toBe(true);
-    expect(isSoft(trims[0]), "裁剪是软删除（B-4：行必须留着满足 message_feedback 的外键）").toBe(true);
-    expect(trims[0].confirm_bulk, "同上：软删除不是破坏性删除").toBeUndefined();
+      deleteAfterTrim.length,
+      "裁剪不该再发 messages.delete：它有专用命令 messages.trim（一条命令只表达一种语义）",
+    ).toBe(0);
+    /**
+     * 同一批裁剪会在 `__writes()` 里出现**两条**（假端口的 `command` 与 `persist` 都记账，
+     * 与 `messages.delete` 的既有形态一致）—— 它们是同一次逻辑写，按 ids 去重后再断言。
+     */
+    const trimWrites = [
+      ...new Map(
+        p2
+          .__writes()
+          .filter((w) => w.command === "messages.trim")
+          .map((w) => {
+            const params = (w.params ?? {}) as Record<string, unknown>;
+            return [JSON.stringify(params.ids ?? []), params] as const;
+          }),
+      ).values(),
+    ];
+    expect(trimWrites.length, "裁剪必须真的发到 messages.trim").toBeGreaterThan(0);
+    const trimIds = trimWrites.flatMap((p) => (p.ids as string[] | undefined) ?? []);
+    expect(trimIds.sort()).toEqual(["m0", "m1", "m2", "m3"]);
+    for (const params of trimWrites) {
+      expect(params.session_id, "裁剪必须带上会话作用域").toBe(SESSION);
+      expect(params.confirm_bulk, "软标记不是破坏性删除").toBeUndefined();
+      expect(params.soft, "专用命令不需要 soft 标志").toBeUndefined();
+      expect(params.trim, "专用命令本身就是裁剪").toBeUndefined();
+    }
   });
 
   it("FIXB-8c: 会话删除如实转发 confirmBulk（UI 传 true、非交互路径不传）", async () => {
@@ -777,10 +805,20 @@ describe("FIXB-8：硬删除必须声明 confirm_bulk（软删除不许带）", 
       return genBody.slice(at, end < 0 ? at + 120 : end);
     };
     expect(/confirm_bulk: true/.test(genBody), "硬删除的生成点必须带 confirm_bulk").toBe(true);
-    expect(/trim: true/.test(branchOf("trim")), "裁剪生成点必须是 trim: true").toBe(true);
     expect(/soft: true/.test(branchOf("soft")), "压缩隐藏生成点必须是 soft: true").toBe(true);
     expect(/confirm_bulk/.test(branchOf("soft")), "软删除的生成点不许带 confirm_bulk").toBe(false);
-    expect(/confirm_bulk/.test(branchOf("trim")), "裁剪的生成点不许带 confirm_bulk").toBe(false);
+    /*
+     * 2026-12：裁剪迁到专用命令 `messages.trim`（引擎侧 `hidden = 1, trimmed = 1`），
+     * **不再**借用 `messages.delete { trim: true }` —— 一条命令只表达一种语义。
+     * 参数生成点因此只剩 hard / soft 两种模式；源码里则必须真的有专用命令的发送点
+     * （否则"裁剪"可能静默回落成删除，而假端口不会替我们抓这件事）。
+     */
+    expect(/mode === "trim"/.test(genBody), "裁剪不再复用 messages.delete 的 trim 模式").toBe(false);
+    expect(src.includes('"messages.trim"'), "裁剪必须走专用命令 messages.trim").toBe(true);
+    expect(
+      src.includes('"messages.trim_candidates"'),
+      "候选必须由引擎按页给（O(page)，不载入整会话）",
+    ).toBe(true);
 
     // ---- ② 每个调用点必须显式给出模式 ----
     const offenders: string[] = [];
@@ -793,12 +831,25 @@ describe("FIXB-8：硬删除必须声明 confirm_bulk（软删除不许带）", 
       if (src.slice(Math.max(0, at - 30), at).includes("function ")) continue; // 定义处本身
       calls += 1;
       const tail = src.slice(at, at + 400);
-      if (!/["'](hard|soft|trim)["']/.test(tail)) {
+      if (!/["'](hard|soft)["']/.test(tail)) {
         offenders.push(`调用点没有显式传模式（不许有隐式默认）：${tail.slice(0, 100)}`);
       }
     }
     expect(offenders, `message.ts 里的 messages.delete 调用点违反了闸门契约：\n${offenders.join("\n")}`).toEqual([]);
-    expect(calls, "至少要扫到五处调用（否则这条用例是空转）").toBeGreaterThanOrEqual(5);
+    expect(
+      calls,
+      "至少要扫到四处调用（否则这条用例是空转；裁剪已改走 messages.trim，不再计入）",
+    ).toBeGreaterThanOrEqual(4);
+
+    // ---- ③ 裁剪路径**本身**不许再碰 messages.delete ----
+    const trimFnAt = src.indexOf("export async function trimIndexedMessages(");
+    expect(trimFnAt, "trimIndexedMessages 必须存在").toBeGreaterThan(0);
+    const trimFnEnd = src.indexOf("\n}", trimFnAt);
+    const trimFnBody = trimFnEnd > trimFnAt ? src.slice(trimFnAt, trimFnEnd) : "";
+    expect(
+      trimFnBody.includes("deleteMessageIndexRows("),
+      "裁剪不许再走 messages.delete（专用命令 messages.trim 是唯一写路径）",
+    ).toBe(false);
   });
 });
 

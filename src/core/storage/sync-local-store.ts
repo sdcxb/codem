@@ -28,7 +28,7 @@ import type { GatewaySyncSnapshotMessage } from "../remote/gateway-sync";
 import { getEventLog, whenSessionEventsLoaded } from "./event-log";
 import { listProjects } from "./project";
 import { createSession, getSession, listSessions, updateSession } from "./session";
-import { createMessage, listTimelineMessages } from "./message";
+import { createMessage, getMessage } from "./message";
 import type { Message, MessageAttachment, ToolCall } from "../../store";
 import {
   readLocalMemoryPayload,
@@ -148,25 +148,16 @@ function snapshotMessageToMessage(raw: GatewaySyncSnapshotMessage): Message {
 /** 本机端口实现（判据可替换成内存实现，见 `configureSyncLocalPorts`）。 */
 export function createLocalSyncPorts(): SyncLocalPorts {
   /**
-   * 快照写入的幂等索引（每会话一份；首次写前从完整时间线建一次）。
+   * ★ 2026-12（超大会话）：**不再为快照幂等读整份时间线**。
    *
-   * 为什么不用 `getMessage(id)` 逐条查：那要过镜像/日志两条读路径，而且镜像里不含工具调用；
-   * `listTimelineMessages` 一次给全（快照本来就是"重建整会话"，这份读不额外制造放大）。
+   * 旧实现在首次写快照前 `listTimelineMessages(sessionId)` 一次性把整会话 id 收进 Set ——
+   * 十万条会话就是"为了写 3 条新消息，先读 10 万条"。现在逐条按 id 查（`getMessage(id)`）：
+   * 一次快照只会查询**本批消息**的 id，内存 O(本批)。同一批内用过 `seen` 去重。
+   *
+   * `getMessage` 的语义比"时间线里有没有"略窄（被索引裁剪的行可能查不到），
+   * 那会让重复快照重写一条同 id 消息 —— `createMessage` 按主键 upsert，结果仍是幂等；
+   * 代价是极少数被裁行的一次多余写，换来的是不再整会话读。
    */
-  const knownMessageIds = new Map<string, Set<string>>();
-  const knownIds = (sessionId: string): Set<string> => {
-    const cached = knownMessageIds.get(sessionId);
-    if (cached) return cached;
-    const set = new Set<string>();
-    try {
-      for (const message of listTimelineMessages(sessionId)) set.add(message.id);
-    } catch {
-      // 读不到就当没有：createMessage 有索引兜底，重复写入由下面的 set 记录
-    }
-    knownMessageIds.set(sessionId, set);
-    return set;
-  };
-
   return {
     listSessionIds: () => listLocalSessionIds(),
     readEvents(sessionId: string, fromSeq: number): SyncLocalEvent[] {
@@ -214,7 +205,8 @@ export function createLocalSyncPorts(): SyncLocalPorts {
      * 另写一条"只进索引"的路会让重启/重建索引后快照内容凭空消失。
      */
     writeSnapshotMessages(sessionId, messages) {
-      const known = knownIds(sessionId);
+      /** 本批内去重（不跨批缓存：跨批缓存等于把"已写过"当作可复用的整会话事实） */
+      const seen = new Set<string>();
       let written = 0;
       let skipped = 0;
       for (const raw of messages) {
@@ -222,12 +214,24 @@ export function createLocalSyncPorts(): SyncLocalPorts {
           skipped += 1;
           continue;
         }
-        if (known.has(raw.id)) {
+        if (seen.has(raw.id)) {
+          skipped += 1;
+          continue;
+        }
+        let exists = false;
+        try {
+          exists = getMessage(raw.id) !== null;
+        } catch {
+          // 单条读失败按"不存在"处理：createMessage 是 upsert，最坏是重写一条
+          exists = false;
+        }
+        if (exists) {
+          seen.add(raw.id);
           skipped += 1;
           continue;
         }
         createMessage(snapshotMessageToMessage(raw), sessionId);
-        known.add(raw.id);
+        seen.add(raw.id);
         written += 1;
       }
       return { written, skipped };

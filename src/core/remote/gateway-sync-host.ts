@@ -32,7 +32,7 @@ import { getSettingJSON, setSettingJSON } from "../storage/settings";
 import { reportPersistFailure } from "../storage/persist-failure";
 import { listProjects } from "../storage/project";
 import { createSession, getSession, listSessions, updateSession } from "../storage/session";
-import { listTimelineMessages, waitForMessageMirrors } from "../storage/message";
+import { listTimelinePage, waitForMessageMirrors } from "../storage/message";
 import { readLocalMemoryPayload, mergeLocalMemoryFromRemote } from "../memory/sync-bridge";
 import type { Message } from "../../store";
 
@@ -253,20 +253,114 @@ export function createHostSyncPorts(): HostSyncPorts {
       const projectId = typeof session?.projectId === "string" ? session.projectId : "";
       return projectId || null;
     },
-    async readSessionMessages(sessionId) {
+    async readSessionMessagesPage(sessionId, opts) {
       try {
         /*
-         * 先等消息镜像就绪：`listTimelineMessages` 在镜像未加载时可能只看到日志镜像的一角，
-         * 那会被客户端当成"这个会话就这么点消息"（静默缺内容）。等不到就**抛错**，
-         * 由网关答 INTERNAL（客户端下一轮重试），而不是回一个空快照。
-         *
-         * ⚠️ 已知成本（如实写）：每次快照请求都会完整读一遍会话（消息面没有"按时间线
-         * 分页"的 API），大会话翻页是 O(页数 × 会话大小) 的读放大。正确性优先，
-         * 优化要等 `MessageStorage` 提供分页读；页大小 200 时典型会话一两页就结束。
+         * 先等消息镜像就绪：分页读虽然不依赖镜像内容，但 `waitForMessageMirrors` 同时
+         * 保证了"会话存在且可读"。等不到就**抛错**，由网关答 INTERNAL（客户端下一轮
+         * 重试），而不是回一个空快照。
          */
         const unreadable = await waitForMessageMirrors([sessionId], HOST_SNAPSHOT_MIRROR_WAIT_MS);
         if (unreadable.has(sessionId)) throw new Error(`消息镜像未就绪（等待超过 ${HOST_SNAPSHOT_MIRROR_WAIT_MS}ms）`);
-        return listTimelineMessages(sessionId).map(toSnapshotMessage);
+
+        /*
+         * ## 去物化：keyset 分页扫描，内存 O(page)
+         *
+         * 旧实现 `listTimelineMessages(sessionId).map(...)` 把整份时间线读进内存再切片。
+         * 现在从新到旧翻 `listTimelinePage`（引擎 keyset），只保留**请求的那一页**；
+         * `total` / `hasMore` / `nextBefore` 都按过滤后的视图如实计数。
+         *
+         * 外部协议仍是索引游标（`before`），所以端口要数完 `before` 之前的所有 scoped
+         * 行 —— **时间是 O(会话)**（与旧实现同一量级），但**内存是 O(page)**：这是本轮
+         * 要解决的那一半。
+         */
+        const limit = Math.max(1, Math.min(500, Math.floor(Number(opts?.limit) || 200)));
+        const beforeRaw = Number(opts?.before);
+        const endIndex = Number.isFinite(beforeRaw) && beforeRaw >= 0 ? Math.floor(beforeRaw) : undefined;
+        const sinceRaw = Number(opts?.sinceTimestamp);
+        const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+
+        const collectedNewestFirst: GatewaySyncSnapshotMessage[] = [];
+        let cursor: { beforeTimestamp: number; beforeId: string } | null = null;
+        let previousOldestId = "";
+
+        /** 从新到旧按 keyset 翻一页（只保留本页，内存 O(page)）。 */
+        const nextPage = async () => {
+          const page = await listTimelinePage(sessionId, {
+            limit: 500,
+            includeToolCalls: true,
+            ...(cursor ?? {}),
+          });
+          const rows = Array.isArray(page?.items) ? page.items : [];
+          if (rows.length > 0) {
+            const oldest = rows[0];
+            const oldestId = typeof oldest?.id === "string" ? oldest.id : "";
+            const oldestTimestamp = Number(oldest?.timestamp);
+            if (oldestId && Number.isFinite(oldestTimestamp) && oldestId !== previousOldestId) {
+              previousOldestId = oldestId;
+              cursor = { beforeTimestamp: oldestTimestamp, beforeId: oldestId };
+            } else {
+              cursor = null; // 游标没有前进 ⇒ 不再翻下一轮（避免无界循环）
+            }
+          } else {
+            cursor = null;
+          }
+          return { rows, hasMore: page?.hasMore === true && cursor !== null };
+        };
+
+        /*
+         * 先数 total（过滤后）。外部协议是**索引游标**（从最旧起算），没有 total
+         * 就无法把 `before` 映射到本页；旧实现靠"整份数组长度"拿到它，这里改成
+         * 一次只计数的分页扫描（不保留消息，内存 O(page)）。
+         */
+        let total = 0;
+        let reachedOlderThanSince = false;
+        for (;;) {
+          const { rows, hasMore } = await nextPage();
+          if (rows.length === 0) break;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            const ts = Number(rows[i]?.timestamp);
+            if (since > 0 && Number.isFinite(ts) && ts < since) {
+              reachedOlderThanSince = true;
+              break;
+            }
+            total += 1;
+          }
+          if (reachedOlderThanSince || !hasMore) break;
+        }
+
+        /* 再按 total 定位到请求的那一页（`before` 是排他上界；缺省 = 最新一页）。 */
+        if (!reachedOlderThanSince && total > 0) {
+          const end = endIndex === undefined ? total : Math.min(endIndex, total);
+          const start = Math.max(0, end - limit);
+          if (end > start) {
+            cursor = null;
+            previousOldestId = "";
+            let rev = 0; // 从最新往旧的 scoped 序号
+            scan: for (;;) {
+              const { rows, hasMore } = await nextPage();
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                const ts = Number(rows[i]?.timestamp);
+                if (since > 0 && Number.isFinite(ts) && ts < since) break scan;
+                const index = total - 1 - rev;
+                rev += 1;
+                if (index >= end) continue;
+                if (index < start) break scan;
+                collectedNewestFirst.push(toSnapshotMessage(rows[i] as Message));
+              }
+              if (!hasMore || rev >= total) break;
+            }
+          }
+        }
+
+        const messages = collectedNewestFirst.reverse();
+        const startIndex = messages.length === 0 ? 0 : Math.max(0, (endIndex === undefined ? total : Math.min(endIndex, total)) - messages.length);
+        return {
+          messages,
+          nextBefore: startIndex > 0 ? startIndex : null,
+          hasMore: startIndex > 0,
+          total,
+        };
       } catch (e) {
         reportPersistFailure(
           "sync.hostReadMessages",

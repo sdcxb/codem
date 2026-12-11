@@ -103,8 +103,8 @@ function seedEvent(port: FakeStoragePort, seq: number, timestamp: number): void 
 }
 
 /** 从注入文本里取"距离上一条模型可见消息"的那一行 */
-function elapsedLine(): string {
-  const text = buildTimeContext(SID, 1, 1);
+async function elapsedLine(): Promise<string> {
+  const text = await buildTimeContext(SID, 1, 1);
   const line = text.split("\n").find((l) => l.startsWith("Elapsed since"));
   if (!line) throw new Error(`注入文本里没有 Elapsed 行：${text}`);
   return line;
@@ -114,8 +114,8 @@ function elapsedLine(): string {
  * 从注入文本里取**时间戳那一行**的原始形态（`Time sampled while preparing turn N, step M: <ts> [Zone]`）。
  * 返回解析出的 `{ ts, zone }`，`ts` 是可直接被 `new Date()` 解析的时间串。
  */
-function sampledTimestamp(): { ts: string; zone: string; line: string } {
-  const text = buildTimeContext(SID, 1, 1);
+async function sampledTimestamp(): Promise<{ ts: string; zone: string; line: string }> {
+  const text = await buildTimeContext(SID, 1, 1);
   const line = text.split("\n").find((l) => l.startsWith("Time sampled"));
   if (!line) throw new Error(`注入文本里没有 Time sampled 行：${text}`);
   const m = /^Time sampled while preparing turn \d+, step \d+: (.+?) \[([^\]]+)\]$/.exec(line);
@@ -146,7 +146,7 @@ describe("TC：时间上下文的「上次活动时间」", () => {
     seedEvent(port, 1, NINETY_SECONDS_AGO);
     port.events.ensureLoaded(SID);
 
-    expect(elapsedLine()).toBe("Elapsed since the preceding model-visible message: 1m 30s.");
+    expect(await elapsedLine()).toBe("Elapsed since the preceding model-visible message: 1m 30s.");
   });
 
   it("TC-2: 事件读不到（镜像未就绪）但消息表有数据 → **必须回退**，不许写 unavailable", async () => {
@@ -159,7 +159,7 @@ describe("TC：时间上下文的「上次活动时间」", () => {
     seedMessage(port, "u-1", NINETY_SECONDS_AGO);
     // 刻意**不** ensureLoaded：事件镜像未就绪 → readAll 返回空数组
 
-    expect(elapsedLine(), "回退必须是同步的：异步预热在这一刻拿不到值").toBe(
+    expect(await elapsedLine(), "回退必须是同步的：异步预热在这一刻拿不到值").toBe(
       "Elapsed since the preceding model-visible message: 1m 30s.",
     );
   });
@@ -169,7 +169,7 @@ describe("TC：时间上下文的「上次活动时间」", () => {
     seedSession(port);
     port.events.ensureLoaded(SID);
 
-    expect(elapsedLine()).toBe("Elapsed since the preceding model-visible message: unavailable.");
+    expect(await elapsedLine()).toBe("Elapsed since the preceding model-visible message: unavailable.");
   });
 });
 
@@ -196,22 +196,22 @@ describe("TIME-CTX-1：时间戳的瞬时与标注必须一致（且与系统提
   const TC_NOW = NOW; // 1_800_000_000_000 = 2027-01-15T08:00:00Z
 
   /** 固定"东八区"（分钟，东为正 480 ⇒ `getTimezoneOffset()` 为 -480） */
-  function withFixedEast8<T>(fn: () => T): T {
+  async function withFixedEast8<T>(fn: () => T | Promise<T>): Promise<T> {
     const spy = vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(-480);
     try {
-      return fn();
+      return await fn();
     } finally {
       spy.mockRestore();
     }
   }
 
-  it("TIME-CTX-1①：固定时区（+08:00）下，输出解析回的**瞬时**必须等于输入瞬时", () => {
+  it("TIME-CTX-1①：固定时区（+08:00）下，输出解析回的**瞬时**必须等于输入瞬时", async () => {
     const port = installPort();
     seedSession(port);
     port.events.ensureLoaded(SID);
 
-    withFixedEast8(() => {
-      const { ts, zone } = sampledTimestamp();
+    await withFixedEast8(async () => {
+      const { ts, zone } = await sampledTimestamp();
       const parsed = new Date(ts).getTime();
       expect(Number.isNaN(parsed), `时间戳必须可解析，实际：${ts}`).toBe(false);
       expect(
@@ -226,13 +226,13 @@ describe("TIME-CTX-1：时间戳的瞬时与标注必须一致（且与系统提
     });
   });
 
-  it("TIME-CTX-1②：与**同请求**的系统提示 date 表示同一分钟（同一处偏移口径）", () => {
+  it("TIME-CTX-1②：与**同请求**的系统提示 date 表示同一分钟（同一处偏移口径）", async () => {
     const port = installPort();
     seedSession(port);
     port.events.ensureLoaded(SID);
 
-    withFixedEast8(() => {
-      const { ts } = sampledTimestamp();
+    await withFixedEast8(async () => {
+      const { ts } = await sampledTimestamp();
       // 系统提示里的 date（默认时钟 = setSystemTime 注入的那一刻）与尾部时间戳必须同一分钟
       const dateStr = minutePrecisionDate();
       expect(
@@ -247,11 +247,11 @@ describe("TIME-CTX-1：时间戳的瞬时与标注必须一致（且与系统提
     });
   });
 
-  it("TIME-CTX-1③（真实本机时区，不做任何注入）：解析回的瞬时仍必须等于输入瞬时", () => {
+  it("TIME-CTX-1③（真实本机时区，不做任何注入）：解析回的瞬时仍必须等于输入瞬时", async () => {
     const port = installPort();
     seedSession(port);
     port.events.ensureLoaded(SID);
-    const { ts } = sampledTimestamp();
+    const { ts } = await sampledTimestamp();
     expect(
       new Date(ts).getTime(),
       `无论本机在哪个时区，标注的瞬时都必须是真实瞬时，实际：${ts}`,
@@ -259,19 +259,19 @@ describe("TIME-CTX-1：时间戳的瞬时与标注必须一致（且与系统提
     expect(ts.slice(0, 16)).toBe(minutePrecisionDate().slice(0, 16));
   });
 
-  it("TIME-CTX-1④（反向，防「一律写 Z」）：偏移标注必须来自真实时区，不许硬编码", () => {
+  it("TIME-CTX-1④（反向，防「一律写 Z」）：偏移标注必须来自真实时区，不许硬编码", async () => {
     const port = installPort();
     seedSession(port);
     port.events.ensureLoaded(SID);
     // 东八区 ⇒ 必须写 +08:00（写 Z 或写 -08:00 都会红）
-    withFixedEast8(() => {
-      expect(sampledTimestamp().ts).toContain("+08:00");
+    await withFixedEast8(async () => {
+      expect((await sampledTimestamp()).ts).toContain("+08:00");
     });
     // 西五区（`getTimezoneOffset()` = +300）⇒ 必须写 -05:00
     const spy = vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(300);
     try {
       clearTimeContext(SID);
-      const { ts } = sampledTimestamp();
+      const { ts } = await sampledTimestamp();
       expect(ts, "西五区必须写 -05:00").toContain("-05:00");
       expect(new Date(ts).getTime(), "换时区后瞬时仍然不变").toBe(TC_NOW);
       expect(ts.slice(0, 19), "西五区本地墙上时间（UTC 08:00 - 5h）").toBe("2027-01-15T03:00:00");

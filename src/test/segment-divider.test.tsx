@@ -76,7 +76,7 @@ describe("段分隔锚点（FAIL 9：换段后再压缩仍要画得出来）", (
   });
   afterEach(() => setStoragePort(null));
 
-  it("SD-7: switch → compact 之后，锚点落在该段第一条**仍可见**的消息上", () => {
+  it("SD-7: switch → compact 之后，锚点落在该段第一条**仍可见**的消息上", async () => {
     createMessage({ id: "m1", role: "user", content: "第一段", timestamp: 1, status: "done" }, S);
     createMessage({
       id: "compact-switch-2",
@@ -99,12 +99,12 @@ describe("段分隔锚点（FAIL 9：换段后再压缩仍要画得出来）", (
     createMessage({ id: "m4", role: "user", content: "四", timestamp: 6, status: "done" }, S);
 
     /* 前提：switch marker 已经不在 ContextView 里（最新 marker 是 compact） */
-    const anchors = segmentDividerAnchors(S);
+    const anchors = await segmentDividerAnchors(S);
     expect(anchors, "换段后再压缩一次，锚点仍必须存在").toHaveLength(1);
     expect(anchors[0].segmentSeq).toBe(2);
     expect(anchors[0].anchorMessageId, "锚点 = 该段第一条仍可见的消息").toBe("m3");
 
-    const diag = segmentDiagnostics(S);
+    const diag = await segmentDiagnostics(S);
     expect(diag).toMatchObject({ segments: 2, switches: 1, compacts: 1, messages: 6 });
   });
 });

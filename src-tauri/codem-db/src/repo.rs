@@ -2247,6 +2247,22 @@ pub fn messages_list(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// 调用方（UI 数据窗口）按它决定"一屏最多多少行"，不该被松紧不同的夹取悄悄改变。
 const MESSAGES_PAGE_MAX_LIMIT: i64 = 500;
 
+/// `messages.trim_candidates` 的单页硬上限。
+///
+/// 与 `MESSAGES_PAGE_MAX_LIMIT` 分开：裁剪页只回 `(id, timestamp)` 两列，但它是
+/// **维护的写前读**，调用方会循环调用 —— 页太大只会拉长单次 IPC，页太小则 10 万行
+/// 会话要发上千次往返。500 与 `messages.delete` 的批量同量级，也是维护侧批次大小。
+const TRIM_CANDIDATES_MAX_LIMIT: i64 = 500;
+
+/// `messages.trim` 单次最多接受多少 id（与候选页上限一致）。
+///
+/// 上限存在的理由与 `messages.delete` 相同：一次 IPC 的 id 数组大小必须有界，
+/// 否则"批量"会变成"把整会话 id 列表塞进一次调用"—— 那正是本命令要消灭的整会话驻留。
+const TRIM_MAX_IDS: usize = 500;
+
+/// `messages.trim` 的 UPDATE 分块大小（保守值 400，避开老 SQLite 的 999 参数上限）。
+const TRIM_UPDATE_CHUNK: usize = 400;
+
 /// 会话消息的 **keyset 分页**（`messages.page`，WS2 契约）。
 ///
 /// ## 与 `messages.list` 的关系：同一条读路径，不同的游标语义
@@ -2446,6 +2462,218 @@ fn attach_page_tool_calls(conn: &rusqlite::Connection, items: &mut [Value]) -> D
         );
     }
     Ok(())
+}
+
+/// 会话索引裁剪的**候选页**（`messages.trim_candidates`）—— 只回 `(id, timestamp)`，不回正文。
+///
+/// ## 为什么候选必须由引擎算（2026-12 推翻"载入整会话再筛"）
+///
+/// 旧实现（渲染侧 `trimIndexedMessages`）为了知道"哪些行该裁"，必须先把整个会话的消息
+/// 镜像载入渲染进程（`ensureLoaded` → 逐页 `messages.list`，**含正文**）—— 于是
+/// "裁掉前 N 条旧索引"这件纯维护动作，代价与"会话有多大"成正比：
+/// 几万条 / 几百 MB 的会话为了裁索引要把整份正文搬进 JS，维护链因此有了 OOM 路径，
+/// 上一版只能按 `message_count` 跳过这些会话（用户指出：跳过 = 它们永远不被维护）。
+///
+/// 现在候选完全在 SQL 里算：条件是"**可见（`hidden = 0`）且比第 keep 新的可见行更旧**"，
+/// 返回的每一行只有 id 与 timestamp，内存是 O(page)。
+///
+/// ## 边界（与 `messages.page` 同一套 keyset 语义）
+///
+/// - `keep`：保留最新多少条**可见**行；`keep = 0` 表示没有保留窗口（全部可见行都是候选）；
+/// - `limit`：**严格** 1..=500（游标推进依赖调用方与引擎对"一页最多多少行"有同一个数）；
+/// - `after_timestamp` + `after_id`：上一页**最后一行**的游标，**同时给或同时不给**
+///   （只给一半会 `invalid`：单给时间戳无法表达"同一毫秒内按 id 继续往后"）；
+/// - `with_total`：默认 true。为 true 时 `total` 是**整会话剩余候选数**（与游标无关的
+///   精确 COUNT）。调用方只需要在第一页要它 —— 之后每页再算一次 COUNT 是纯浪费；
+///   为 false 时 `total` 明确回 `null`（不是 0，也不是"没有候选"）。
+///
+/// ## 不重复返回已裁行
+///
+/// `hidden = 0` 已经把裁剪过的行（`trimmed = 1` 必然 `hidden = 1`）排除；
+/// 这里再显式加 `COALESCE(trimmed, 0) <> 1`，是为了连**矛盾态**（历史数据里
+/// `hidden = 0, trimmed = 1`）也不重复选中 —— 它已经被读路径当成"被裁过"，
+/// 再返回一次只会让调用方反复请求同一批 id。
+///
+/// 返回：
+/// ```json
+/// { "items": [ { "id": "...", "timestamp": 123 } ], "has_more": true, "total": 12345 }
+/// ```
+pub fn messages_trim_candidates(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let keep = req_i64(p, "keep")?;
+    if keep < 0 {
+        return Err(DbError::invalid("keep", format!("必须 ≥ 0，收到 {keep}")));
+    }
+    let limit = req_i64(p, "limit")?;
+    if !(1..=TRIM_CANDIDATES_MAX_LIMIT).contains(&limit) {
+        return Err(DbError::invalid(
+            "limit",
+            format!("必须是 1..={TRIM_CANDIDATES_MAX_LIMIT}，收到 {limit}"),
+        ));
+    }
+    let with_total = p.get("with_total").and_then(|x| x.as_bool()).unwrap_or(true);
+    let cursor = match (opt_i64(p, "after_timestamp")?, opt_text(p, "after_id")?) {
+        (None, None) => None,
+        (Some(timestamp), Some(id)) => Some((timestamp, id)),
+        _ => {
+            return Err(DbError::invalid(
+                "after_timestamp/after_id",
+                "游标必须同时提供 after_timestamp 与 after_id（或两者都不提供）",
+            ))
+        }
+    };
+
+    engine.content_target().with_conn(|conn| {
+        /*
+         * 保留窗口的边界 = "第 keep 新的可见行"的 `(timestamp, id)`。
+         *
+         * 用 `LIMIT 1 OFFSET keep-1` 取它，而不是在 Rust 里先数一遍：后者要一次
+         * `SELECT id, timestamp ... ORDER BY timestamp DESC` 的全会话扫描，正好是
+         * 本命令要消灭的 O(会话) 驻留。子查询命中 `idx_messages_session_ts`
+         * `(session_id, timestamp, id)`，按索引倒序走 keep 步就停。
+         *
+         * `keep = 0` 不取边界：所有可见行都是候选（调用方要求"一条都不保留"）。
+         *
+         * ⚠️ 子查询返回空行时 `(timestamp, id) < (NULL, NULL)` 为 NULL ⇒ 没有候选 ——
+         * 这正是"可见行不足 keep 条"的正确答案，不需要额外的 COUNT 判断。
+         */
+        let cutoff_sql = if keep > 0 {
+            format!(
+                " AND (timestamp, id) < (SELECT timestamp, id FROM messages \
+                   WHERE session_id = ?1 AND hidden = 0 \
+                   ORDER BY timestamp DESC, id DESC LIMIT 1 OFFSET {})",
+                keep - 1
+            )
+        } else {
+            String::new()
+        };
+        // 候选条件只有一份：COUNT 与页查询共用，避免"总数和页对不上"（那会表现为永远删不完）
+        let base = format!(
+            " FROM messages WHERE session_id = ?1 AND hidden = 0 AND COALESCE(trimmed, 0) <> 1{cutoff_sql}"
+        );
+
+        let total = if with_total {
+            let sql = format!("SELECT COUNT(*){base}");
+            Some(
+                conn.query_row(&sql, params![session_id.as_str()], |r| r.get::<_, i64>(0))
+                    .map_err(DbError::from)?,
+            )
+        } else {
+            None
+        };
+
+        let mut sql = format!("SELECT id, timestamp{base}");
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id)];
+        if let Some((timestamp, id)) = &cursor {
+            sql.push_str(" AND (timestamp, id) > (?2, ?3)");
+            vals.push(SqlValue::Integer(*timestamp));
+            vals.push(SqlValue::Text(id.clone()));
+        }
+        // 多取一行判断 has_more（与 messages.page 同一条约定：不靠"返回行数 == limit"猜）
+        sql.push_str(&format!(" ORDER BY timestamp ASC, id ASC LIMIT {}", limit + 1));
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(vals.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(DbError::from)?;
+        let mut items: Vec<Value> = Vec::new();
+        for row in rows {
+            let (id, timestamp) = row.map_err(DbError::from)?;
+            items.push(json!({ "id": id, "timestamp": timestamp }));
+        }
+        let has_more = items.len() > limit as usize;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+        Ok(json!({ "items": items, "has_more": has_more, "total": total }))
+    })
+}
+
+/// 把一批消息标记为**索引裁剪**（`hidden = 1, trimmed = 1`），一个事务内全成或全败。
+///
+/// ## 为什么必须是新命令（而不是继续用 `messages.delete { trim: true }`）
+///
+/// `messages.delete` 的契约是"按 id 删除/隐藏"：它接受任意 id（可以跨会话）、
+/// 带删除闸门与计数维护，返回的是**删除**语义的回报。裁剪是另一件事 ——
+/// 它属于某一个会话、只允许"可见 → 隐藏"，而且是维护流程的**批量写前读**的对侧。
+/// 用删除命令做裁剪，调用方就得自己解释"哪些 id 属于这次会话、哪些已经被裁过"，
+/// 而这些判断应该由 SQL 在库内完成（`session_id` 与 `hidden = 0` 两个条件）。
+///
+/// ## 三条不变量
+///
+/// 1. **不硬删除**：行必须留在库里 —— `message_feedback.message_id` 是外键指向
+///    `messages(id)`，硬删会让"点赞/点踩"写入 `FOREIGN KEY constraint failed`
+///    （真机实测过）。`hidden = 1, trimmed = 1` 只是让它不进上下文/索引视图。
+/// 2. **只从"可见"转成"裁剪"**：`WHERE ... AND hidden = 0`。少了它就会把
+///    **上下文压缩**的行（`hidden = 1, trimmed = 0`）改成 `trimmed = 1` ——
+///    读路径会把"被压缩的消息"当成"被裁剪的历史"重新放回来，压缩当场失效
+///    （那个著名死循环：压缩 840 条、token 一点没降）。
+/// 3. **不读正文**：SQL 只写标记，不回任何 `content`/`reasoning`/附件字段；
+///    返回体只有计数。调用方拿到的内存与"这一批有多大"无关。
+///
+/// ## 参数
+///
+/// - `session_id`：必填 —— 批量写的作用域，防止调用方拿错 id 集合裁到别的会话；
+/// - `ids`：必填、非空、去重、**最多 500 个**（与候选页同量级；分块绑定避开老 SQLite
+///   的 999 参数上限）。空数组直接 `invalid`：裁剪是破坏性维护，必须显式给出目标。
+///
+/// 返回：`{ hidden, written, requested, unchanged, session_id }`。
+/// `hidden` = 本次**新**裁剪的行数（已经是 `hidden = 1` 的不重复计数），
+/// `unchanged` = 没有变化的 id 数（不存在或已经隐藏）—— 两者相加等于 `requested`。
+pub fn messages_trim(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let raw = p
+        .get("ids")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| DbError::missing("ids（字符串数组）"))?;
+    if raw.is_empty() {
+        return Err(DbError::invalid("ids", "不能为空数组（裁剪必须显式给出目标）"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ids: Vec<String> = Vec::with_capacity(raw.len());
+    for value in raw {
+        let id = value
+            .as_str()
+            .ok_or_else(|| DbError::invalid("ids", "元素必须是字符串"))?;
+        if seen.insert(id.to_string()) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.len() > TRIM_MAX_IDS {
+        return Err(DbError::invalid(
+            "ids",
+            format!("单次最多 {TRIM_MAX_IDS} 个（收到 {} 个）", ids.len()),
+        ));
+    }
+
+    let target = engine.content_target();
+    target.write_tx(|tx| {
+        let mut hidden = 0usize;
+        for chunk in ids.chunks(TRIM_UPDATE_CHUNK) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "UPDATE messages SET hidden = 1, trimmed = 1 \
+                 WHERE session_id = ?1 AND hidden = 0 AND id IN ({placeholders})"
+            );
+            let vals = std::iter::once(session_id.as_str())
+                .chain(chunk.iter().map(String::as_str));
+            hidden += tx
+                .execute(&sql, params_from_iter(vals))
+                .map_err(DbError::from)?;
+        }
+        Ok(json!({
+            "hidden": hidden,
+            "written": hidden,
+            "requested": ids.len(),
+            "unchanged": ids.len() - hidden,
+            "session_id": session_id,
+        }))
+    })
 }
 
 pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {

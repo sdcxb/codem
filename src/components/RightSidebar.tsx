@@ -192,7 +192,9 @@ const effectiveWidth = sidebarWidth;
       {/* Tab content */}
       <div className="right-sidebar-content">
         {activeTab === "changes" && (
-          <>
+          /* 右栏的「本轮」内容是一个**卡片列**（`light-refresh.css` 的 `.rail-changes`）：
+             概述卡与变更卡之间靠 10px 间距分开，而不是把每一段都通栏铺满、用横线切。 */
+          <div className="rail-changes">
             <div className="rail-overview">
               <div className="rail-overview-head">
                 <span className="rail-overview-kicker">{zh ? "当前会话" : "SESSION"}</span>
@@ -220,6 +222,7 @@ const effectiveWidth = sidebarWidth;
               <FileChangesList sessionId={sessionId} workspace={workspace} inlineDiff />
             ) : (
               <div className="rail-empty-summary empty-hint">
+                <FileDiff size={16} className="rail-fallback-icon" aria-hidden="true" />
                 <div className="rail-fallback-title">
                   {zh ? "打开一个项目会话" : "Open a project session"}
                 </div>
@@ -228,7 +231,7 @@ const effectiveWidth = sidebarWidth;
                 </div>
               </div>
             )}
-          </>
+          </div>
         )}
         {activeTab === "files" && (
           currentProject ? (

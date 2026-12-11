@@ -199,34 +199,211 @@ function rowToMessage(row: MessageRow, toolCalls: ToolCall[], attachments?: Mess
 const TRIM_MIRROR_WAIT_TOTAL_MS = 5000;
 
 /**
- * **索引裁剪的硬上限**（2026-12，剩余 P0 维护 OOM 路径）。
+ * **索引裁剪的批量参数**（2026-12：推翻"超大会话跳过"）。
  *
- * ## 为什么要按会话消息数跳过
+ * ## 上一版错在哪（用户已明确否决）
  *
- * 裁剪必须先把会话的消息镜像**完整载入**（否则无法判断候选、也过不了耐久性检查）。
- * 一个几万条 / 几百 MB 的会话仅为了"裁掉前 N 条旧索引"就要把整份正文搬进渲染进程 ——
- * 这与"维护不许和正在进行的回合争内存"直接冲突。
+ * 上一版为了防 OOM 加了 `message_count > 5000` 就**跳过**的闸门。跳过是**有损的**：
+ * 如果某个项目全是超大对话，这些会话将**永远不被维护**，模型永远只看得到尾部。
+ * 根因不是"阈值定得不够大"，而是"裁剪必须先知道候选"这件事被实现成了
+ * "把整会话消息镜像载入渲染进程再排序" —— 内存与**会话大小**成正比。
  *
- * 所以：`message_count > 5000` 的会话在**载入之前**跳过并**显式计数/打日志**
- * （`skippedOversized`）—— 跳过是**有意的防 OOM 取舍**，不是"没有可裁的"：
- * 下一次维护会重新评估（等它被别的路径拆小 / 分页 API 接管后再裁）。
+ * ## 现在
  *
- * 5000 与消息镜像的单会话行数硬上限（`MIRROR_SESSION_MAX_ROWS`）同量级：
- * 超过它本来也载不全，裁剪只会在截断镜像上跳过，不如在入口就省掉这次加载。
+ * 候选由引擎算（`messages.trim_candidates`，只回 O(page) 的 `(id, timestamp)`），
+ * 写入由引擎批量标记（`messages.trim`）。渲染进程**一次只持有一页候选 id**，
+ * 与会话多大无关；超大会话只是"批数更多"，不是"不可处理"。
+ *
+ * - `TRIM_CANDIDATE_BATCH`：每批候选数（与引擎侧上限一致）；
+ * - `TRIM_MAX_BATCHES_PER_SESSION`：单会话每轮批数上限（500 × 200 = 10 万行/轮），
+ *   超出的候选**下一轮继续**（不是跳过）；
+ * - `TRIM_SESSION_BUDGET`：每轮检查多少个会话 —— **轮转调度**，超出的只推迟；
+ * - `TRIM_BATCH_BUDGET`：每轮全局批次预算（≈20 万行），维护不许无限占用启动窗口。
  */
-export const MAX_TRIM_SESSION_MESSAGES = 5000;
+const TRIM_CANDIDATE_BATCH = 500;
+const TRIM_MAX_BATCHES_PER_SESSION = 200;
+const TRIM_SESSION_BUDGET = 64;
+const TRIM_BATCH_BUDGET = 400;
 
 /**
- * **索引裁剪每轮最多处理几个会话**（2026-12，剩余 P0）。
+ * 会话**轮转游标**（模块级）。
  *
- * 原来是 20，而且这 20 个会话的 `ensureLoaded` 是**并发**发起的 ——
- * 单个会话最大 64MB时，20 个并发就是"最多 1.2GB 的瞬时加载"。现在：
- * - 上限降到 **2**（一次最多两份会话镜像，最坏 ≈128MB，仍在全局 192MB 预算内）；
- * - **串行**：一个会话就绪 → 处理 → 下一个，任一时刻最多一份在加载。
- *
- * 超出的候选只**推迟**（日志里写明数量），不漏跑：下一次维护继续。
+ * 为什么需要它：按"每轮取前 N 个会话"实现时，排在前面的会话会永远占据名额，
+ * 后面的会话永远轮不到 —— 那是另一种形态的"永远不维护"。轮转保证
+ * `ceil(会话数 / TRIM_SESSION_BUDGET)` 轮内**每一个**会话都会被检查；
+ * 会话少时一轮就覆盖全部。
  */
-const TRIM_SCAN_LIMIT = 2;
+let trimRotationCursor = 0;
+
+/**
+ * 轮转游标的**持久化键**（存"上一次检查到哪个会话"，不是下标）。
+ *
+ * 为什么必须持久化：只放在内存里时，应用频繁重启（每次都从头取前 64 个会话）
+ * 会让后面的会话**永远轮不到** —— 那是"跳过"的另一种形态。存会话 id 而不是下标，
+ * 是因为会话清单会增删（按 id 找回位置，找不到就从头开始）。
+ */
+const TRIM_ROTATION_STORAGE_KEY = "codem:trim-rotation";
+
+function readPersistedTrimRotation(): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const value = localStorage.getItem(TRIM_ROTATION_STORAGE_KEY);
+    return value && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistTrimRotation(sessionId: string): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(TRIM_ROTATION_STORAGE_KEY, sessionId);
+  } catch {
+    /* 持久化失败只影响"跨重启的轮转"，不影响本次裁剪：下一轮从内存游标继续 */
+  }
+}
+
+/**
+ * 每个会话**上次检查后是否还可能有剩余候选**（0 = 已清空，1 = 可能还有/未知）。
+ *
+ * 只用于**报数**（`deferredSessions` 是"还有活没干、下一轮会再来"的会话数，
+ * 不是"本轮没看过的会话数"）——调度本身仍是纯轮转，所以即使这里的值是 0，
+ * 轮转也会照常检查它（新消息可能又攒出候选）。
+ */
+const trimRemainingCandidates = new Map<string, number>();
+
+/** 测试用：把轮转游标归零（避免用例之间互相影响起点） */
+export function __resetTrimRotationForTests(): void {
+  trimRotationCursor = 0;
+  trimRemainingCandidates.clear();
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(TRIM_ROTATION_STORAGE_KEY);
+    }
+  } catch {
+    /* noop */
+  }
+}
+
+/**
+ * 索引裁剪的**结果**（按原因分解 —— "没跑"与"没有可裁的"必须分得开）。
+ *
+ * 与上一版相比：`skippedOversized` / `skippedNotLoaded` / `skippedTruncated` 已删除。
+ * 裁剪不再按 `message_count` 或镜像截断跳过任何会话，那三个字段对应的语义不存在了。
+ */
+export interface TrimIndexedMessagesResult {
+  /** 真正被标成 `hidden = 1, trimmed = 1` 的行数（引擎回报，不是"请求数"） */
+  deletedMessages: number;
+  /** 本轮检查过的会话数 */
+  examinedSessions: number;
+  /** 有候选但一条都没裁成的会话数（原因见下面的分解字段） */
+  skippedSessions: number;
+  /** 权威日志里还没有这些消息（耐久性不变量：不裁） */
+  skippedNoLog: number;
+  /** 有候选，但全部带附件 / 日志缺该 id（本身就不该裁） */
+  skippedNoCandidates: number;
+  /** 附件镜像未就绪：无法证明"这页没有附件消息"→ 本次不裁（不把"不知道"当成"没有"） */
+  skippedAttachmentsUnknown: number;
+  /** 权威日志读不了（耐久性未知）→ 本次不裁 */
+  skippedUnreadableLog: number;
+  /** 引擎命令失败（含旧引擎不支持这两条命令）→ 本次没跑成 */
+  failedSessions: number;
+  /**
+   * 因本轮名额（会话预算 / 批次预算）而**推迟**到下次的会话数。
+   *
+   * 与"跳过"的区别：轮转游标会越过它们，下一次维护一定还会轮到（见 `trimRotationCursor`）。
+   */
+  deferredSessions: number;
+}
+
+/** `messages.trim_candidates` 的一行（引擎只回这两列，不含正文） */
+interface TrimCandidateItem {
+  id: string;
+  timestamp: number;
+}
+
+interface TrimCandidatesPage {
+  items: TrimCandidateItem[];
+  hasMore: boolean;
+  /** `with_total: true` 时是整会话剩余候选数；否则明确为 `null` */
+  total: number | null;
+}
+
+/** 引擎结构化命令通道（`StorageDataPort.command` 的最小形状） */
+type TrimCommand = <R>(cmd: string, params?: Record<string, unknown>) => Promise<R>;
+
+/**
+ * 调 `messages.trim_candidates` 并**逐字段校验**回报（跨语言契约不能靠"读不到就取默认"）。
+ *
+ * 校验点与 `messages.page` 的归一化同一套理由：命令名对上了、字段名对不上，
+ * 运行时会静默拿到 undefined —— 那正是"裁剪 0 条"却看不出原因的来源。
+ */
+async function readTrimCandidates(
+  command: TrimCommand,
+  owner: unknown,
+  sessionId: string,
+  keep: number,
+  limit: number,
+  cursor: { timestamp: number; id: string } | null,
+): Promise<TrimCandidatesPage> {
+  const params: Record<string, unknown> = {
+    session_id: sessionId,
+    keep,
+    limit,
+    // 只有第一页要精确 total：之后每页再 COUNT 一次是大表上的纯浪费
+    with_total: cursor === null,
+  };
+  if (cursor) {
+    params.after_timestamp = cursor.timestamp;
+    params.after_id = cursor.id;
+  }
+  const raw = (await command.call(owner, "messages.trim_candidates", params)) as {
+    items?: unknown;
+    has_more?: unknown;
+    total?: unknown;
+  } | null;
+  if (!raw || typeof raw !== "object") {
+    throw new Error("messages.trim_candidates 返回了空结果（期望结构化对象）");
+  }
+  if (!Array.isArray(raw.items)) {
+    throw new Error("messages.trim_candidates 返回缺少 items 数组");
+  }
+  if (raw.items.length > limit) {
+    throw new Error(`messages.trim_candidates 返回 ${raw.items.length} 行，超过请求上限 ${limit}`);
+  }
+  const items: TrimCandidateItem[] = raw.items.map((row) => {
+    const o = (row ?? {}) as Record<string, unknown>;
+    const id = typeof o.id === "string" ? o.id : "";
+    if (!id) throw new Error("messages.trim_candidates 的行缺少 id");
+    const timestamp = Number(o.timestamp);
+    if (!Number.isFinite(timestamp)) {
+      throw new Error(`messages.trim_candidates 的行 ${id} 缺少合法 timestamp`);
+    }
+    return { id, timestamp };
+  });
+  return {
+    items,
+    hasMore: typeof raw.has_more === "boolean" ? raw.has_more : items.length >= limit,
+    total: typeof raw.total === "number" && Number.isFinite(raw.total) ? raw.total : null,
+  };
+}
+
+/**
+ * 日志镜像同步：把被裁的行标成 `hidden = 1, trimmed = 1`（与引擎同一口径）。
+ *
+ * 2026-11 语义定稿后，默认列表按 trimmed 过滤、完整历史（listTimelineMessages）才展示；
+ * 若镜像不同步，合并会把「索引里已裁剪」的行从日志镜像再读回来（SLOG-8 的 8 条就是这么来的）。
+ */
+function markLogMirrorTrimmed(sessionId: string, ids: readonly string[]): void {
+  const trimEntry = cachedLogMessages.get(sessionId);
+  if (!trimEntry) return;
+  const cut = new Set(ids.map(String));
+  const next = trimEntry.messages.map((m) =>
+    cut.has(String(m.id)) ? ({ ...m, hidden: 1, trimmed: 1 } as SessionLogRecord) : m,
+  );
+  // 只改标志、不改条数：totalCount / allIds 原样保留（partial 状态不变）
+  storeLogCacheEntry(sessionId, buildLogCacheEntry(next, trimEntry.totalCount, trimEntry.allIds));
+}
 
 /** 到整批截止时间还剩多少毫秒（至少 0；已过期就立即返回 0 → 走同步快路径判定） */
 function remainingWaitMs(deadline: number): number {
@@ -345,94 +522,105 @@ export async function waitForMessageMirrors(
 }
 
 /**
- * 有界裁剪 SQLite 索引 —— **只有确实已在 JSONL 里持久化的消息才允许删**（第 78 波）。
+ * 有界裁剪 SQLite 索引 —— **只有确实已在 JSONL 里持久化的消息才允许裁**（第 78 波）。
  *
  * 这是"SQLite 只是可重建索引"的落地：权威日志是 append-only JSONL，索引可以随体积增长被裁剪，
- * 但裁剪必须满足**耐久性不变量**：一条消息只要还没进 JSONL，就绝不能被删。
+ * 但裁剪必须满足**耐久性不变量**：一条消息只要还没进 JSONL，就绝不能被裁。
  * 读取侧（`loadMessagesWithDurableLog`）会把 JSONL 与索引合并，被裁掉的历史仍然读得到。
  *
  * 附加约束（数据完整性）：
- *   - 带附件（attachments）的消息**不裁**：附件行不在 JSONL 里，裁消息会级联删掉附件；
+ *   - 带附件（attachments）的消息**不裁**：附件行不在 JSONL 里，裁掉消息后附件的归属就断了；
  *   - 每个会话至少保留最新 `keepPerSession` 条（默认 500），常用会话完全不触发裁剪。
  *
- * @returns 裁剪的消息数、跳过总数，以及**按原因分解的跳过数**
- *          （第 44 轮：原来只有总数，而日志把三种原因**一律**说成"日志尚未覆盖"——
- *           真机上真实原因是"镜像未就绪"，排查方向因此被日志带偏）
+ * ## 2026-12：候选与写入都搬到引擎侧（推翻"超大会话跳过"）
+ *
+ * 旧实现为了知道"哪些行该裁"，必须先把会话的消息镜像**完整载入渲染进程**
+ * （`ensureLoaded` → 逐页 `messages.list`，**含正文**），再在 JS 里排序取旧行。
+ * 于是"裁索引"的内存代价与会话大小成正比 —— 上一版只能按 `message_count > 5000`
+ * **跳过**超大会话。用户明确指出：跳过不是解决，那些会话将**永远不被维护**。
+ *
+ * 现在两步都在引擎里：
+ * 1. `messages.trim_candidates`：SQL 直接算出"比第 keep 新的可见行更旧"的行，
+ *    每页只回 `(id, timestamp)`（O(page)，没有正文）；
+ * 2. `messages.trim`：一个事务里把这一批标成 `hidden = 1, trimmed = 1`，只回计数。
+ *
+ * 渲染进程一次只持有一页候选 id；会话多大只影响**批数**，不影响可行性。
+ * 本函数**不再** `ensureLoaded`、不再读 `isLoaded` / `isTruncated`、不再看 `message_count`
+ * —— 这三者都不再是裁剪的前提。
+ *
+ * ## 为什么是软删除 + `trimmed` 标记（不是硬删除）
+ *
+ * 硬删除会踢掉一个隐藏依赖：`message_feedback.message_id` 是**外键指向 `messages(id)`**。
+ * 真机实测的断链：裁剪硬删索引行 → `listMessagesMerged` 又把"只在 JSONL 里的消息"
+ * 合回 UI（设计如此：被裁的历史仍读得到）→ 用户点赞 → `FOREIGN KEY constraint failed`。
+ * 所以行必须留在库里，只改状态。
+ *
+ * 而 `hidden = 1` 被两条语义**相反**的路径共用：
+ *
+ * | 路径 | `hidden = 1` 的含义 | 读路径应当 |
+ * | --- | --- | --- |
+ * | 上下文压缩 | 这条消息**从上下文里移除** | 排除（否则"压缩 840 条、token 一点没降"） |
+ * | 索引裁剪（本函数） | 行留在库里（满足外键），只是不进索引视图 | **保留**（"被裁的历史仍读得到"是裁剪的前提） |
+ *
+ * 两者的区别落在库里的 `trimmed` 列上（引擎写 `hidden = 1, trimmed = 1`），
+ * 读路径据此区分，不依赖任何进程内记账 —— 重启后仍然正确。
+ * 也正因如此，本函数**刻意不调用** `rememberHidden()`（那会把这次裁剪又记成"压缩"，
+ * 用户的历史会当场消失）；`rememberHidden()` 只属于 `deleteMessagesByIds`（压缩）那条路径。
+ *
+ * @returns 裁剪的行数、**按原因分解**的跳过数、以及被**推迟**（不是跳过）的会话数
  */
 export async function trimIndexedMessages(
-  opts: { keepPerSession?: number; mirrorWaitMs?: number; maxSessionMessages?: number } = {},
-): Promise<{
-  deletedMessages: number;
-  skippedSessions: number;
-  /** 镜像没能就绪（真端口是异步的；这里会用回调等它） */
-  skippedNotLoaded: number;
-  /** 镜像存在但被上限截断（集合不完整 → 一律不动；与"没就绪"是两件事） */
-  skippedTruncated: number;
-  /** 日志里还没有这些消息（耐久性不变量：不裁） */
-  skippedNoLog: number;
-  /** 有候选但一条都裁不了（带附件 / 日志缺该 id） */
-  skippedNoCandidates: number;
-  /**
-   * `message_count` 超过上限、**在载入之前主动跳过**的会话数（2026-12 防 OOM）。
-   *
-   * 与 `skippedSessions` 分开：后者是"尝试过但没裁成"，这里是"有意不去碰"
-   * —— 两者在日志上必须分得开，否则又会出现"跳过原因被说错"。
-   */
-  skippedOversized: number;
-  /** 有候选但超出本轮 `TRIM_SCAN_LIMIT` 而**推迟**到下次维护的会话数（不丢） */
-  deferredCandidates: number;
-}> {
-  const keepPerSession = opts.keepPerSession ?? 500;
-  const maxSessionMessages = Math.max(1, Math.floor(opts.maxSessionMessages ?? MAX_TRIM_SESSION_MESSAGES));
-  const out = {
+  opts: {
+    keepPerSession?: number;
+    /** 每轮最多检查多少个会话（测试注入；默认 `TRIM_SESSION_BUDGET`） */
+    sessionBudget?: number;
+    /** 每轮全局批次预算（测试注入；默认 `TRIM_BATCH_BUDGET`） */
+    batchBudget?: number;
+  } = {},
+): Promise<TrimIndexedMessagesResult> {
+  const keepPerSession = Math.max(0, Math.floor(opts.keepPerSession ?? 500));
+  const out: TrimIndexedMessagesResult = {
     deletedMessages: 0,
+    examinedSessions: 0,
     skippedSessions: 0,
-    skippedNotLoaded: 0,
-    skippedTruncated: 0,
     skippedNoLog: 0,
     skippedNoCandidates: 0,
-    skippedOversized: 0,
-    deferredCandidates: 0,
+    skippedAttachmentsUnknown: 0,
+    skippedUnreadableLog: 0,
+    failedSessions: 0,
+    deferredSessions: 0,
   };
 
+  const port = rustMessagePort();
+  if (!port?.messages) return out;
   /**
-   * **B 态（rust 引擎）走端口**（P5 第 11 段，真机缺陷修正）。
+   * 引擎必须提供**结构化命令**通道：候选页与 trim 回报都是结构化对象。
    *
-   * 原实现第一行就是 `getDatabase()`（在 `try` 之外）—— rust 引擎下旧库刻意不加载，
-   * 于是整个维护步骤**直接抛错**：索引裁剪在真机上从来没有执行过
-   * （调用点 `database.ts` 的启动维护会打印"索引重建失败 / 保留标记"）。
-   *
-   * 现在的做法与旧库路径**逐条对齐**（同样的耐久性不变量，一个都不放松）：
-   * - 会话清单来自 `sessions` 域镜像（小表）；
-   * - 每个会话的消息来自**会话镜像**（已完整加载才用，被截断就不用 —— 与读路径同一条规则）；
-   * - `total <= keepPerSession` → 跳过；
-   * - 日志里没有的（`durable` 不含）→ 一律不删；
-   * - 带附件的消息 → 不删（附件行不在 JSONL 里，删消息会级联删附件）；
-   * - 隐藏走 `messages.delete { ids, trim: true }`（**软删除 + 裁剪标记**，见下面裁剪那一段的长注释：
-   *   行必须留在库里，否则 `message_feedback` 的外键目标消失、反馈写不进去 —— B-4；
-   *   而 `trim` 这个独立标记让"被裁"与"被压缩"在库里可区分 —— 第 44 轮）。
-   *
-   * ⚠️ 这段描述的是**现在**的做法。它原来是硬删除（`messages.delete { ids }`），
-   * 那段历史与"为什么改软删除、以及软删除之后读路径怎么不变"写在函数体里。
-   * 软删除路径**刻意不带 `confirm_bulk`**：隐藏不删行、不触发级联，不是破坏性删除。
-   *
-   * 注意**不动全文索引**：被裁掉的消息在日志里还在、也仍然可搜（`fts.rebuild` 的
-   * `keep_ids` 就是为这件事留的）。
+   * 拿不到它不是"没有可裁的"，而是"这套引擎还没有裁剪能力"——必须如实上报，
+   * 否则维护日志又会把"没跑"说成"0 条"（第 44 轮踩过的坑）。
    */
-const port = rustMessagePort();
-if (!port?.messages) return out;
+  const command = port.data?.command as TrimCommand | undefined;
+  if (typeof command !== "function") {
+    reportPersistFailure(
+      "message.trimIndexedMessages",
+      new Error("端口没有结构化命令能力（messages.trim_candidates / messages.trim）"),
+      "本次索引裁剪未执行：旧引擎无法在不载入整会话的前提下给出候选" +
+        "（升级引擎后自动恢复；这不等于「没有可裁的」）",
+    );
+    out.failedSessions = 1;
+    return out;
+  }
 
-const { durableMessageIds, flushSessionLogWrites } = await import("./session-jsonl");
-await flushSessionLogWrites();
+  const { durableMessageIds, flushSessionLogWrites } = await import("./session-jsonl");
+  // 耐久性检查要读日志：先把在途追加写等齐（否则会把"刚写还在队列里"误判成"日志没有"）
+  await flushSessionLogWrites();
 
-const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) => r);
-  /*
+  const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) => r);
+  /**
    * **未就绪 ≠ 没有会话**（第 44 轮）。
    *
    * 这里原来写 `?? []`：域镜像没就绪时清单为空 → 循环一次都不进 → 函数返回全 0，
    * 而调用方（启动维护）看到的是"索引裁剪 0 条" —— **与"确实没什么可裁"完全一样**。
-   * 这个维护步骤已经因为另一处缺陷（同步判镜像就绪）在真机上从未执行过，
-   * 而这一条会让它在"另一种未就绪形态"下继续静默 no-op。如实上报之后两者分得开。
    */
   if (sessionsMirror === undefined) {
     reportPersistFailure(
@@ -442,226 +630,228 @@ const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) =
     );
     return out;
   }
+
   /**
-   * ## 2026-12：**串行 + 双上限**（剩余 P0 维护 OOM 路径）
+   * 会话清单：按 id 排序后**轮转**取一段（见 `trimRotationCursor` 的说明）。
    *
-   * 旧实现为了省"每会话 5 秒串行"的时间，先把最多 20 个会话的 `ensureLoaded`
-   * **一起发起**，再共用一个截止时间逐个确认。代价在 2026-12 的独立审计里暴露：
-   * 单会话镜像本来就可能是几十 MB，20 个并发加载 = 瞬时把维护链的内存顶到 GB 级，
-   * 与"维护不许和正在进行的回合争内存"直接冲突。
+   * 刻意**不**按 `message_count` 过滤或排序：那是上一版"超大会话被跳过/饿死"的入口。
+   * 每个会话都会被轮到，只是分在若干轮里；空会话的代价只是一次候选查询（CASE 命中索引，
+   * 返回空页，不读正文、不读日志）。
+   */
+  const sessionIds = [
+    ...new Set(
+      sessionsMirror.map((row) => String(row.id ?? "")).filter((id) => id.length > 0),
+    ),
+  ].sort();
+  if (sessionIds.length === 0) return out;
+
+  const sessionBudget = Math.max(1, Math.floor(opts.sessionBudget ?? TRIM_SESSION_BUDGET));
+  let batchBudget = Math.max(1, Math.floor(opts.batchBudget ?? TRIM_BATCH_BUDGET));
+  /**
+   * 起点：优先按**持久化**的"上次检查到的会话"往后一位（跨重启也不饿死后面的会话）；
+   * 持久值失效（会话被删）或还没有时，回退到内存游标（同进程内的轮转）。
+   */
+  let start = trimRotationCursor % sessionIds.length;
+  const persisted = readPersistedTrimRotation();
+  if (persisted) {
+    const at = sessionIds.indexOf(persisted);
+    if (at >= 0) start = (at + 1) % sessionIds.length;
+  }
+  const picked: string[] = [];
+  for (let i = 0; i < sessionIds.length && picked.length < sessionBudget; i++) {
+    picked.push(sessionIds[(start + i) % sessionIds.length]);
+  }
+  // 游标越过本轮已检查的那一段 ⇒ 下一轮从下一个会话开始（每个会话最终都会被轮到）
+  trimRotationCursor = (start + picked.length) % sessionIds.length;
+  /**
+   * `deferredSessions` 的口径：**本轮没轮到、且可能还有活要干**的会话数。
    *
-   * 现在：
-   * 1. `message_count > maxSessionMessages(5000)` 的会话**在载入之前跳过**
-   *    （`skippedOversized`，显式计数 + 日志；不是"没有可裁的"）；
-   * 2. 每轮最多 `TRIM_SCAN_LIMIT = 2` 个候选（超出的计入 `deferredCandidates`，下次继续）；
-   * 3. **串行**：一次只 `ensureLoaded` 一个会话，等它就绪、处理完，再开始下一个。
-   *    共享截止时间仍保留 ⇒ 最坏总等待仍是 `mirrorWaitMs`，不会 N×5s。
+   * 不能简单写 `sessionIds.length - picked.length` —— 那会把"已经裁干净、
+   * 只是本轮没轮到"的会话也算成推迟，日志上看起来像积压永远清不掉。
+   * 未知（从没检查过）按"可能有"处理：宁可多报一次，也不要把"没看过"说成"没事"。
    */
-  // `mirrorWaitMs` 只为测试注入（默认走上面那个有依据的常量）：
-  // 让"超时分支"能被快速覆盖，而不必让用例真的等 5 秒。
-  const deadline = Date.now() + (opts.mirrorWaitMs ?? TRIM_MIRROR_WAIT_TOTAL_MS);
-  /**
-   * 先按 `message_count` 把**超大会话**摘出去（宁可不裁，也不整份载入）。
-   * `message_count` 缺失/为 0 时按"未知"处理、保留原行为（老库/假端口）。
-   */
-  const oversizedIds = new Set<string>();
-  for (const row of sessionsMirror) {
-    const count = row.message_count;
-    if (count === undefined || count === null) continue;
-    const n = Number(count);
-    const id = String(row.id ?? "");
-    if (id && Number.isFinite(n) && n > maxSessionMessages) oversizedIds.add(id);
-  }
-  out.skippedOversized = oversizedIds.size;
-  if (out.skippedOversized > 0) {
-    console.log(
-      `[Index] 索引裁剪跳过 ${out.skippedOversized} 个**超大会话**` +
-        `（message_count > ${maxSessionMessages}）：不为了裁旧索引把整份正文载入渲染进程` +
-        `（这是防 OOM 的有意跳过，不是"没有可裁的"；下一次维护会重新评估）`,
-    );
-  }
-  /**
-   * 启动维护不能把 600+ 个会话的消息镜像**同时**拉起来（真机 669 个会话 / 942 MB 库，
-   * 这一步会在首屏后把全部会话的正文读进渲染进程，堆一度到 1 GB）。
-   * 只裁剪"消息数 > 保留数"的会话，并按消息数从大到小优先：
-   * - 消息数不超过 keep 的会话没有可裁候选，加载纯浪费；
-   * - 真正需要裁的长会话优先覆盖；其余下次维护再处理。
-   */
-  const trimCandidates = sessionsMirror
-    .filter((row) => {
-      const id = String(row.id ?? "");
-      if (id && oversizedIds.has(id)) return false;
-      const count = row.message_count;
-      // 镜像缺该列（假端口/老数据）时按"未知"处理，保留原行为；真实行有计数。
-      return count === undefined || count === null || Number(count) <= 0 || Number(count) > keepPerSession;
-    })
-    .sort((a, b) => Number(b.message_count ?? 0) - Number(a.message_count ?? 0));
-  const scanRows = trimCandidates.slice(0, TRIM_SCAN_LIMIT);
-  out.deferredCandidates = Math.max(0, trimCandidates.length - scanRows.length);
-  if (out.deferredCandidates > 0) {
-    console.log(
-      `[Index] 本轮只裁剪 ${scanRows.length}/${trimCandidates.length} 个长会话` +
-        `（按消息数优先、串行且每轮最多 ${TRIM_SCAN_LIMIT} 个；其余 ${out.deferredCandidates} 个下次维护继续）`,
-    );
-  }
-
-  for (const row of scanRows) {
-  const sessionId = String(row.id ?? "");
-  if (!sessionId) continue;
-  try {
-    /**
-     * ⚠️ **必须等镜像就绪**（第 44 轮修掉的"整条维护步骤从不生效"）。
-     *
-     * 真端口的 `ensureLoaded` 是**异步**的（内部走 IPC 分页读），
-     * 所以"调用它之后立刻同步判 `isLoaded`"**必然为 false** —— 每个会话都会被跳过，
-     * 于是索引裁剪在真机上一条都没裁过，而日志还把原因写成"日志尚未覆盖"。
-     * 测试双的 `ensureLoaded` 是同步就绪的，所以 CI 里看不见这件事。
-     *
-     * 2026-12：`ensureLoaded` 由本次调用**串行**触发（`waitForSessionMirror` 内部会发起）
-     * —— 等这个会话就绪、处理完，才进入下一个；不再"先把 20 个一起拉起来"。
-     * 共享截止时间保证坏会话最多付一次超时（不是每会话 5s × N）。
-     */
-    const readiness = await waitForSessionMirror(port, sessionId, remainingWaitMs(deadline));
-    if (readiness !== "ready") {
-      out.skippedSessions++;
-      if (readiness === "truncated") out.skippedTruncated++;
-      else out.skippedNotLoaded++;
-      continue;
+  {
+    const pickedSet = new Set(picked);
+    let deferred = 0;
+    for (const sid of sessionIds) {
+      if (pickedSet.has(sid)) continue;
+      if ((trimRemainingCandidates.get(sid) ?? 1) > 0) deferred++;
     }
-    const rows = port.messages.list(sessionId);
-    const visible = rows.filter((r) => !r.hidden);
-    if (visible.length <= keepPerSession) continue;
+    out.deferredSessions = deferred;
+  }
 
-    const durable = await durableMessageIds(sessionId);
-    if (durable.size === 0) {
-      out.skippedSessions++; // 老会话尚未回填 → 一律不动
-      out.skippedNoLog++;
-      continue;
+  /**
+   * 处理**一个**会话：按页取候选 → 耐久性/附件过滤 → 批量 trim → 游标前进。
+   *
+   * @returns 本轮消耗的批数（供全局批次预算扣减）
+   */
+  const runSession = async (
+    sessionId: string,
+    maxBatches: number,
+  ): Promise<{ used: number; remaining: number }> => {
+    let cursor: { timestamp: number; id: string } | null = null;
+    /** 本会话的耐久 id 集合（第一次需要时读一次；只留 id，不物化正文） */
+    let durable: Set<string> | null = null;
+    /** 本会话带附件的消息 id（第一次需要时读一次） */
+    let attachmentIds: Set<string> | null = null;
+    let used = 0;
+    let deletedHere = 0;
+    /** 本会话开始时的候选总数（第一页的 total；只用于"有候选但一条没裁"的归因） */
+    let candidateTotal: number | null = null;
+    let lastHasMore = false;
+    /** 是否可能还有剩余候选（1 = 下一轮还得来；0 = 已清空） */
+    let remaining = 0;
+
+    while (used < maxBatches) {
+      const page = await readTrimCandidates(
+        command,
+        port.data,
+        sessionId,
+        keepPerSession,
+        TRIM_CANDIDATE_BATCH,
+        cursor,
+      );
+      if (cursor === null) candidateTotal = page.total;
+      lastHasMore = page.hasMore;
+      if (page.items.length === 0) break;
+
+      const lastItem = page.items[page.items.length - 1];
+      const nextCursor = { timestamp: lastItem.timestamp, id: lastItem.id };
+      /**
+       * 游标必须**严格前进**：引擎若把同一行重复放进下一页，这里无限循环。
+       * 与其相信契约，不如在调用方留一个可诊断的失败（维护日志会指出是引擎的问题）。
+       */
+      if (cursor && cursor.timestamp === nextCursor.timestamp && cursor.id === nextCursor.id) {
+        throw new Error("messages.trim_candidates 的游标没有前进（下一页最后一行与游标相同）");
+      }
+
+      // ---- 耐久性：只有已经写进权威 JSONL 的消息才允许裁 ----
+      if (durable === null) {
+        try {
+          durable = await durableMessageIds(sessionId);
+        } catch (e) {
+          out.skippedSessions++;
+          out.skippedUnreadableLog++;
+          console.warn(
+            `[Index] 会话 ${sessionId} 的权威日志读不出来（耐久性未知）→ 本次不裁:`,
+            e,
+          );
+          return { used, remaining: 1 };
+        }
+        if (durable.size === 0) {
+          // 老会话尚未回填 → 一律不动（日志是这套架构的权威副本，它没覆盖就没有可恢复的来源）
+          out.skippedSessions++;
+          out.skippedNoLog++;
+          return { used, remaining: 1 };
+        }
+      }
+      // ---- 附件排除：附件行不在 JSONL 里，裁掉消息会让附件归属断掉 ----
+      if (attachmentIds === null) {
+        const attachmentRows = domainReadMany<Record<string, unknown>>(
+          ATTACHMENT_TABLE,
+          (r) => r,
+          { session_id: sessionId },
+        );
+        if (attachmentRows === undefined) {
+          /**
+           * 镜像未就绪：**不把"不知道"当成"没有附件"**。
+           * 这一页先不动（下一轮镜像就绪后继续；轮转保证还会回来），并如实计数。
+           */
+          out.skippedSessions++;
+          out.skippedAttachmentsUnknown++;
+          console.warn(
+            `[Index] 附件镜像未就绪 → 会话 ${sessionId} 本次不裁（不把「不知道」当成「没有附件」）`,
+          );
+          return { used, remaining: 1 };
+        }
+        attachmentIds = new Set(
+          attachmentRows
+            .map((r) => String(r.message_id ?? ""))
+            .filter((id) => id.length > 0),
+        );
+      }
+
+      // 收窄成局部常量：闭包里 `let` 的可空性不会被 TS 保留（上面已提前 return）
+      const durableIds = durable;
+      const attachments = attachmentIds;
+      const deletable = page.items
+        .map((item) => item.id)
+        .filter((id) => durableIds.has(id) && !attachments.has(id));
+      if (deletable.length > 0) {
+        const outcome = (await command.call(port.data, "messages.trim", {
+          session_id: sessionId,
+          ids: deletable,
+        })) as { hidden?: unknown; written?: unknown } | null;
+        const hidden = Number(outcome?.hidden ?? outcome?.written ?? 0);
+        if (!Number.isFinite(hidden) || hidden < 0) {
+          throw new Error("messages.trim 回报的 hidden 不是合法数字");
+        }
+        out.deletedMessages += hidden;
+        deletedHere += hidden;
+        /**
+         * 镜像同步：**改标志，而不是移除行**。
+         *
+         * 引擎只是 `hidden = 1, trimmed = 1`（行还在库里，外键目标必须留着）；
+         * 若镜像把行删掉，下一次整会话加载就会与引擎不一致 —— 镜像比引擎"更狠"是缺陷的来源。
+         * 镜像未加载时 `applyMessageTrim` 是 no-op（不会反过来触发加载）。
+         */
+        port.applyMessageTrim?.(sessionId, deletable);
+        markLogMirrorTrimmed(sessionId, deletable);
+      }
+
+      cursor = nextCursor;
+      used++;
+      if (!page.hasMore) break;
     }
 
-    // 与旧 SQL 的 `ORDER BY timestamp DESC LIMIT -1 OFFSET ?` 等价：保留最新 N 条
-    const sorted = [...visible].sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
-    const candidates = sorted.slice(keepPerSession).map((r) => r.id);
-    if (candidates.length === 0) continue;
-
-    const attachmentRows =
-      domainReadMany<Record<string, unknown>>(ATTACHMENT_TABLE, (r) => r, { session_id: sessionId }) ?? [];
-    const withAttachments = new Set(
-      attachmentRows.map((r) => String(r.message_id ?? "")).filter((x) => x.length > 0),
-    );
-
-    const deletable = candidates.filter((id) => durable.has(id) && !withAttachments.has(id));
-    if (deletable.length === 0) {
+    if (used >= maxBatches && lastHasMore) {
+      // 单会话批次上限：剩余候选**推迟**到下一轮（轮转还会回来处理），不是跳过
+      remaining = 1;
+      console.log(
+        `[Index] 会话 ${sessionId} 本轮只裁 ${used} 批（上限 ${maxBatches}，每批 ${TRIM_CANDIDATE_BATCH} 行），` +
+          `剩余候选下一轮继续`,
+      );
+    }
+    if (deletedHere === 0 && (candidateTotal ?? 0) > 0) {
+      // 有候选但一条都没裁：全是附件消息 / 日志里还没有这些 id —— 本身就不该裁
       out.skippedSessions++;
       out.skippedNoCandidates++;
+    }
+    return { used, remaining };
+  };
+
+  /** 本轮**真正检查过**的最后一个会话（持久化成下一轮的起点；不是"挑选到的最后一个"） */
+  let lastExamined: string | null = null;
+  for (const sessionId of picked) {
+    if (batchBudget <= 0) {
+      /**
+       * 全局批次预算用尽：本会话**推迟**。
+       *
+       * 注意这里不是 `continue` 掉就完事 —— 轮转游标已经越过本批挑选的会话，
+       * 下一轮会从后面的会话开始；而今天的"推迟"在后续轮次里一定会被轮到。
+       */
+      out.deferredSessions++;
       continue;
     }
-    /**
-     * ## 裁剪必须是**软删除**（B-4，真机实测的"反馈写不进去"）
-     *
-     * 原来这里是 `messages.delete { ids }`（**硬删除**）。看着很合理（日志才是权威副本，
-     * 索引里的行可以重建），但它踢掉了一个隐藏的依赖：`message_feedback.message_id` 是
-     * **外键指向 `messages(id)`**（`migrate.rs` 的表依赖里写着 `("message_feedback","messages")`）。
-     *
-     * 于是用户路径断成两截：
-     * 1. 裁剪把索引行硬删了；
-     * 2. `listMessagesMerged` 又把"只在 JSONL 里的消息"**合回 UI**（这正是设计意图 ——
-     *    被裁掉的历史仍然读得到），所以用户看得到、点得动那条消息；
-     * 3. 点"点赞" → 反馈写入 → **`FOREIGN KEY constraint failed`**。
-     *    真 CLI 实测（见报告）：先 `messages.delete {ids}` 再写反馈必失败。
-     * 用户的观感更糟：图标先亮了（当时的实现是**先内存后落库**），重启之后消失。
-     *    （第 72 轮审计：当年的 `saveFeedback`/`feedback.set` 写路径已删除，现在只有
-     *    域写 `putMessageFeedback` 一条；外键依赖对它同样成立，软删除的结论不变。）
-     *
-     * 修法就是让裁剪走 `soft: true`（Rust 侧 `messages_delete` 的真实现是
-     * `UPDATE messages SET hidden = 1`，行留着 → 外键目标还在 → 反馈写得进去）。
-     *
-     * ### 读路径的处置（第 44 轮把区别钉在 `trimmed` 列上）
-     *
-     * 两条路径对「被裁剪的行」的**可见性刻意不同**，这正是 `trimmed` 这一列存在的理由：
-     *
-     * | 读路径 | 被裁剪（`hidden=1, trimmed=1`） | 被压缩（`hidden=1, trimmed=0`） |
-     * | --- | --- | --- |
-     * | `listMessagesFromIndex`（索引视图 = `WHERE hidden = 0`） | 看不到（它读的就是索引） | 看不到 |
-     * | `listMessages` / `listMessagesMerged`（用户面） | **看得到**（从权威 JSONL 合回来，SLOG-6/SLOG-8） | 看不到（否则压缩白做、token 永不下降） |
-     *
-     * `messages.count` 的可见计数是 `hidden = 0`，与索引视图一致（它数的是索引，不是历史）。
-     * 附件消息、日志里没有的消息依旧不裁（上面两条过滤器原样保留）。
-     *
-     * ### 这里**不再**需要任何进程内记账
-     *
-     * 第 44 轮之前，读路径靠 `hiddenMessageIds()` 里「事后减掉裁剪那批」的 `trimmedIndexIds`
-     * 来区分两者 —— 那份记账一重启就没了：要么历史消失，要么压缩失效。
-     * 现在区别落在库里的 `trimmed` 列上，`hiddenMessageIds()` 直接读它，所以这里
-     * **刻意不调用** `rememberHidden()` —— 调用它等于把这次裁剪又写回「压缩」，
-     * 用户的历史会当场消失。`rememberHidden()` 只属于 `deleteMessagesByIds`（压缩）那条路径。
-     */
-    /**
-     * ## 裁剪走 `trim: true`（第 44 轮：把"谁做的这次隐藏"变成**库里的持久事实**）
-     *
-     * 引擎侧 `messages.delete { trim: true }` = `UPDATE messages SET hidden = 1, trimmed = 1`。
-     *
-     * 为什么必须要一个独立标记：`hidden = 1` 被两条语义**相反**的路径共用 ——
-     * 上下文压缩要求读路径**排除**这条消息（否则"压缩 840 条、token 一点没降"死循环），
-     * 而索引裁剪要求读路径**保留**（"被裁掉的历史仍读得到"是裁剪的前提，
-     * `session-jsonl-index.test.ts` 的 SLOG-6/SLOG-8 就是这条不变量）。
-     *
-     * 前一版修法是**进程内记账**（`trimmedIndexIds`）—— 它只在同一个进程里成立，
-     * 重启后"被裁过"与"只被压缩过"在库里重新变得一模一样：要么历史消失，
-     * 要么压缩失效，两者都不可接受。现在区别落在 `trimmed` 列上，
-     * 镜像的 `hiddenIds()` 直接读它（`hidden=1 && trimmed≠1` 才等于"被压缩"），
-     * 于是读路径不需要任何进程内状态就能给出正确答案。
-     */
-    /**
-     * ## P2-4：走 `deleteMessageIndexRows`（**读引擎回报**），不再走裸 `execute`
-     *
-     * 裁剪是 `soft`（`trim: true` → `hidden=1, trimmed=1`，不删行）——
-     * 引擎在软删除分支里也照常回报 `count_clamped`（恒 `false`：行没少，计数不可能被夹断），
-     * 所以这条路的回报里唯一有信息量的是 `missing`（"要裁的 id 已经不在库里了"）。
-     */
-    deleteMessageIndexRows(
-      port,
-      deletable,
-      "trim",
-      [sessionId],
-      "message.trimIndexedMessages",
-      "索引裁剪的隐藏未落到查询索引",
-    );
-    /**
-     * 镜像同步：**改隐藏与裁剪标记，而不是移除行**。
-     *
-     * 引擎只是 `hidden = 1, trimmed = 1`（行还在库里，`message_feedback` 的外键目标必须留着）；
-     * 若镜像把行删掉，下一次整会话加载就会与引擎不一致 —— 镜像比引擎"更狠"是缺陷的来源。
-     */
-    port.applyMessageTrim?.(sessionId, deletable);
-    /**
-     * 日志镜像同步：把被裁的行标成 hidden=1 + trimmed=1（与引擎同一口径）。
-     *
-     * 2026-11 语义定稿后，默认列表按 trimmed 过滤、完整历史（listTimelineMessages）才展示；
-     * 若镜像不同步，合并会把「索引里已裁剪」的行从日志镜像再读回来（SLOG-8 的 8 条就是这么来的）。
-     */
-    const trimEntry = cachedLogMessages.get(sessionId);
-    if (trimEntry) {
-      const cut = new Set(deletable.map(String));
-      const next = trimEntry.messages.map((m) =>
-        cut.has(String(m.id)) ? ({ ...m, hidden: 1, trimmed: 1 } as SessionLogRecord) : m,
-      );
-      // 只改标志、不改条数：totalCount / allIds 原样保留（partial 状态不变）
-      storeLogCacheEntry(
+    out.examinedSessions++;
+    lastExamined = sessionId;
+    try {
+      const result = await runSession(
         sessionId,
-        buildLogCacheEntry(next, trimEntry.totalCount, trimEntry.allIds),
+        Math.min(TRIM_MAX_BATCHES_PER_SESSION, batchBudget),
       );
+      trimRemainingCandidates.set(sessionId, result.remaining);
+      batchBudget -= result.used;
+    } catch (e) {
+      trimRemainingCandidates.set(sessionId, 1);
+      out.failedSessions++;
+      // 单个会话失败不该拖垮整轮维护：如实计数 + 留下原因，下一轮继续（游标已轮转）
+      console.warn(`[Index] 会话 ${sessionId} 裁剪失败（下一轮重试）:`, e);
     }
-    out.deletedMessages += deletable.length;
-    console.log(
-      `[Index] 会话 ${sessionId} 裁剪索引 ${deletable.length} 条（rust；软删除 hidden=1；均在 JSONL 中；附件消息已跳过）`,
-    );
-  } catch (e) {
-    console.warn(`[Index] 会话 ${sessionId} 裁剪失败（跳过）:`, e);
-    out.skippedSessions++;
   }
-}
-return out;
+  // 跨重启的轮转：记住"检查到哪"，下次从它的下一位开始（否则重启会让后面的会话永远轮不到）
+  if (lastExamined) persistTrimRotation(lastExamined);
+  return out;
 }
 
 /**
@@ -3514,6 +3704,12 @@ export function isHiddenStateAuthoritative(sessionId: string): boolean {
      * 它们本来就会把镜像读进来，此时隐藏集合是完整的。
      */
     if (raw.messages.isLoaded(sessionId) && !raw.messages.isTruncated(sessionId)) return true;
+    /**
+     * 2026-12 根因修复：索引分页本身携带 `hidden` 列，**索引就是隐藏状态的权威**。
+     * 以前这里要求"整份消息镜像已加载"才算权威；现在 UI/上下文都走 `messages.page`，
+     * 再要求镜像加载会让压缩在水位达标时静默不触发（真机表现为“快满了却不压”）。
+     */
+    if (typeof (raw.messages as { messagesPage?: unknown }).messagesPage === "function") return true;
     return false;
   } catch {
     /* 判据本身出错 ⇒ 按未知处理（宁可晚一拍弹横幅，也不许误报「快满了」） */
@@ -5206,10 +5402,16 @@ export interface MessageDeleteOutcome {
  * （`rust-port.ts:530–543` 的注释），而 `messages.delete` 本来就不在
  * `RETRYABLE_WRITE_COMMANDS` 白名单里 —— 所以换通道**不改变**重试行为。
  */
-export type MessageDeleteMode = "hard" | "soft" | "trim";
+export type MessageDeleteMode = "hard" | "soft";
 
+/**
+ * `messages.delete` 的参数形状（**唯一生成点**）。
+ *
+ * 2026-12：`"trim"` 模式已删除 —— 索引裁剪改走专用命令 `messages.trim`
+ * （只接受 `session_id` + ids，只做 `hidden = 1, trimmed = 1`）。保留三种模式
+ * 等于给"裁剪"留了第二条写路径，而两条写路径迟早会漂移（本仓库反复付过这个代价）。
+ */
 export function messageDeleteParams(ids: string[], mode: MessageDeleteMode): Record<string, unknown> {
-  if (mode === "trim") return { ids, trim: true };
   if (mode === "soft") return { ids, soft: true };
   return { ids, confirm_bulk: true };
 }

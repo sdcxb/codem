@@ -317,7 +317,7 @@ describe("O-28：后台/微信回合的助手消息「看得见也有记录」",
         .join(", ")}）`,
     ).toBeGreaterThan(0);
 
-    const inv = checkVisibleRecordedInvariant(SESSION_ID);
+    const inv = await checkVisibleRecordedInvariant(SESSION_ID);
     expect(
       inv.violations.map((v) => `${v.type}:${v.messageId}`),
       "维护自检报的就是这一项（真机：本次新产生 3 条）",
@@ -373,7 +373,7 @@ describe("O-28：后台/微信回合的助手消息「看得见也有记录」",
     expect(assistants.length).toBeGreaterThan(0);
     expect(assistants.every((m) => (m.toolCalls?.length ?? 0) === 0)).toBe(true);
 
-    const inv = checkVisibleRecordedInvariant(SESSION_ID);
+    const inv = await checkVisibleRecordedInvariant(SESSION_ID);
     expect(inv.violations.map((v) => `${v.type}:${v.messageId}`)).toEqual([]);
   });
 });
@@ -389,21 +389,21 @@ describe("O-28：后台/微信回合的助手消息「看得见也有记录」",
  * `user` / `assistant` 两类行 —— 而收窄的**边界**必须同时钉住：放宽一点点都不许。
  */
 describe("O28-6：不变量口径对 system 行的收窄（只放宽 system，别的角色一条都不许放过）", () => {
-  it("O28-6a: system 行没有事件**不是**违规（三条路径一致地不把它当一等公民）", () => {
+  it("O28-6a: system 行没有事件**不是**违规（三条路径一致地不把它当一等公民）", async () => {
     const S = "o28-6a-session";
     seedSession(S);
     seedRawMessage(S, "err-1", "system", "Agentic 循环异常终止: too_many_errors", "error");
-    const inv = checkVisibleRecordedInvariant(S);
+    const inv = await checkVisibleRecordedInvariant(S);
     expect(inv.violations.map((v) => v.messageId)).toEqual([]);
   });
 
-  it("O28-6b: 反向对照 —— user / assistant 行**没有**事件的仍然一条都不许放过", () => {
+  it("O28-6b: 反向对照 —— user / assistant 行**没有**事件的仍然一条都不许放过", async () => {
     const S = "o28-6b-session";
     seedSession(S);
     seedRawMessage(S, "u-no-event", "user", "有正文却没有事件", "done");
     seedRawMessage(S, "a-no-event", "assistant", "有正文却没有事件", "done");
     seedRawMessage(S, "a-empty-no-tool", "assistant", "", "done");
-    const inv = checkVisibleRecordedInvariant(S);
+    const inv = await checkVisibleRecordedInvariant(S);
     expect(inv.violations.map((v) => String(v.messageId)).sort()).toEqual([
       "a-empty-no-tool",
       "a-no-event",

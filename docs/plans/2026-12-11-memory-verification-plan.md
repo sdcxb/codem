@@ -289,6 +289,10 @@ listTimelinePage(sessionId, opts): Promise<MessagePage>
 - ChatPanel 主对话窗口达到 200 后旧逻辑会“加载但不前进”；已改为到上限明确收口 + 指向完整历史，并有判据。
 - ChatPanel 的 `warmSessionMessageMirror` 已改为 O(1) `messages.count`，打开会话不再加载整份消息索引。
 
+### 后续（2026-12-12）
+
+上一版列的“镜像 64MiB/5000 行、维护跳过超大会话”已被用户否决并推翻。根治方案与执行证据见：[2026-12-12-unbounded-session-architecture.md](./2026-12-12-unbounded-session-architecture.md)。trim/backfill/context/内部读者已改分页；不再按会话大小跳过。
+
 ### 尚未关闭的残余（不掩盖）
 
 1. **大日志峰值**：`hydrateSessionLog` 已加 **64MiB 硬护栏**：超过就不在渲染进程 `readSessionMessages`，标 `failed`（界面“读不到”，不是空会话），正文走 `messages.page`。64MiB 以内的日志仍可能有较大的 `allIds`（FTS keep_ids），尚未改成引擎侧重建。

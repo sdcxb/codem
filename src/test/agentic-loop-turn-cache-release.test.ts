@@ -31,7 +31,32 @@ let loopRef: any = null;
 let seenDuringTurn: { msgCache: boolean; raw: boolean } | null = null;
 let storedMessages: any[] = [];
 let listCalls = 0;
-let spy: ReturnType<typeof vi.spyOn> | null = null;
+let pageCalls = 0;
+let fullSpy: ReturnType<typeof vi.spyOn> | null = null;
+let pageSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+/** 与 `listMessagesPage` 同契约的最小分页实现（keyset + 升序 + hasMore/total） */
+function pageOf(
+  rows: any[],
+  opts: { limit: number; beforeTimestamp?: number; beforeId?: string },
+) {
+  const visible = rows.filter((r) => Number(r.hidden ?? 0) !== 1);
+  const candidates =
+    opts.beforeTimestamp === undefined
+      ? visible
+      : visible.filter((r) => {
+          const ts = Number(r.timestamp ?? 0);
+          const id = String(r.id ?? "");
+          return ts < opts.beforeTimestamp! || (ts === opts.beforeTimestamp && id < opts.beforeId!);
+        });
+  const items = candidates.slice(-Math.max(1, Math.floor(opts.limit)));
+  return {
+    items,
+    hasMore: candidates.length > items.length,
+    oldestTimestamp: items.length > 0 ? Number(items[0].timestamp ?? 0) : null,
+    total: visible.length,
+  };
+}
 
 class ProbeProvider {
   id = "cache-probe";
@@ -75,17 +100,26 @@ async function drain(loop: any, sessionId = SESSION): Promise<any[]> {
 describe("回合结束释放整会话缓存（2026-12 剩余 P0）", () => {
   beforeEach(() => {
     listCalls = 0;
+    pageCalls = 0;
     storedMessages = [{ id: "m1", role: "user", content: "你好", timestamp: 1, hidden: false }];
     const storage: any = MessageStorage;
-    spy = vi.spyOn(storage, "listMessages").mockImplementation(() => {
+    fullSpy = vi.spyOn(storage, "listMessages").mockImplementation(() => {
       listCalls += 1;
       return storedMessages;
     });
+    pageSpy = vi.spyOn(storage, "listMessagesPage").mockImplementation(
+      async (_sid: string, opts: any) => {
+        pageCalls += 1;
+        return pageOf(storedMessages, opts);
+      },
+    );
   });
 
   afterEach(() => {
-    spy?.mockRestore();
-    spy = null;
+    fullSpy?.mockRestore();
+    pageSpy?.mockRestore();
+    fullSpy = null;
+    pageSpy = null;
     loopRef = null;
   });
 
@@ -138,7 +172,8 @@ describe("回合结束释放整会话缓存（2026-12 剩余 P0）", () => {
     const events = await drain(loop);
 
     expect(events.some((e) => e.type === "end"), "第二回合必须正常完成（清理不许破坏复用）").toBe(true);
-    expect(listCalls, "两回合各全量读一次（缓存不跨回合，行为与修前一致）").toBe(2);
+    expect(listCalls, "全量 listMessages 不许出现在回合里（buildMessages 只走有界分页）").toBe(0);
+    expect(pageCalls, "两回合各读一次探针页（缓存不跨回合）").toBeGreaterThanOrEqual(2);
     expect(loop.msgCache, "第二回合结束同样必须释放").toBeNull();
     expect(loop._lastRawMessagesForIteration).toBeNull();
   });

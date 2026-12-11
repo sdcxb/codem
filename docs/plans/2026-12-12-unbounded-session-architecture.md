@@ -1,0 +1,123 @@
+# 超大会话读路径根治计划（推翻“跳过/截断”）
+
+日期：2026-12-12
+状态：执行中
+前置：`docs/plans/2026-12-11-memory-verification-plan.md`
+
+## 0. 为什么推翻上一版
+
+上一版为了防 OOM 加了两个**语义上有损**的兜底：
+
+- `RustMessageMirror` 超过 64MiB/5000 行就 `truncated`；
+- 维护对 `message_count > 5000` 的会话直接跳过 trim/backfill。
+
+用户指出：如果某个项目全是超大对话，这些会话将**永远不被维护、模型永远只看尾部**。这是绕开问题，不是解决问题。
+
+本计划的目标不是“让峰值变小”，而是**让任意大小的会话都能被正确读取、维护、分页、组装上下文**。
+
+## 1. 根因
+
+1. 读 API 的正确性仍依赖“整会话驻留”：`listMessages` / `ensureLoaded` / `listMessagesFromIndex`。
+2. 维护（trim/backfill/FTS）在渲染进程做，必须先把整会话读进 JS。
+3. Agent 上下文一次 `listMessages` 拿全量，再在内存里压缩。
+4. fork/手机/gateway/线程历史复用全量读。
+5. 日志 hydrate 一次解析整份 JSONL。
+
+## 2. 目标架构
+
+### 2.1 读边界
+
+- **UI**：只读 `messages.page`，永不整会话。
+- **模型上下文**：只读“按预算从新到旧”的分页窗口；预算由 token/字节决定，不设存储上限。
+- **维护**：Rust/SQL 直接对表操作，渲染进程零驻留。
+- **回填/迁移**：流式扫描 → 每页 upsert/FTS，内存 O(page)。
+- **fork/导出/手机/gateway**：流式复制/分页传输，不构造整会话数组。
+- **镜像**：只是可选缓存，不是正确性前提；不再有“超过 N 行就不可用”的语义。
+
+### 2.2 新增引擎能力
+
+| 命令 | 作用 |
+|---|---|
+| `messages.trim` | 按 session 直接裁剪旧索引行（SQL），返回删除数/剩余数；不读正文 |
+| `messages.scan` | 按 keyset 返回一页（已有 `messages.page`，扩展 `include_hidden/tool_calls`） |
+| `messages.stats` | 总量/可见/隐藏/最早最晚，O(1) 索引 |
+| `messages.context`（可选） | 引擎侧按预算返回上下文页，减少 IPC 往返 |
+
+### 2.3 日志
+
+- `session-jsonl` 增加**流式记录迭代器**（每行回调，不累积全量）。
+- `backfill` 用流式迭代器写页；`hydrate` 只用尾部窗口，禁止整份 parse。
+- FTS `keep_ids` 改为引擎侧按页重建，不再把全量 id 列表送 IPC。
+
+## 3. 分阶段
+
+### P0 维护去整会话化（本轮必须完成）
+
+- Rust `messages.trim`。
+- TS `trimIndexedMessages` 改为逐会话调用引擎命令；删除 `MAX_TRIM_SESSION_MESSAGES` 跳过。
+- 维护仍可有“每轮处理数量上限”（资源调度），但**只允许推迟，不允许因大小跳过**；超大会话也必须在后续轮次被处理。
+- 判据：10 万行会话 trim 成功；连续 3 轮能覆盖全部会话；渲染进程不加载正文。
+
+### P1 回填流式化
+
+- `readSessionMessages` 旁路新增 `forEachSessionLogRecord`。
+- `backfillSessionLog` 批处理；删除 `MAX_BACKFILL_SESSION_MESSAGES`。
+- 判据：5 万行日志回填，峰值只与 batch 有关；全部会话最终覆盖。
+
+### P2 Agent 上下文分页
+
+- `buildMessages` 改为 paged context window（从新到旧，token/字节预算）。
+- 不再要求“整会话数组”；预算外由压缩/分段机制承担。
+- 判据：100 万字符会话可发送；上下文包含最近完整轮次；无 `truncated` 语义。
+
+### P3 内部读者分页
+
+- fork/导出/手机/gateway/thread-history/context-switch/memory-extraction 改页/流。
+- 判据：每个路径都有 10 万行夹具，内存 O(page)。
+
+### P4 删掉有损兜底
+
+- 删除 `MIRROR_SESSION_MAX_ROWS/BYTES` 的“不可用”语义（可保留缓存上限，但 miss 自动分页）。
+- 删除 `skippedOversized` 相关字段/测试，改为 `deferred`（只推迟不跳过）。
+- 删除 `listMessages` 在 UI/上下文热路径的使用。
+
+## 4. 验收
+
+- 单会话 50 万消息：打开/滚动/发送/trim/backfill 全通过。
+- 所有会话都是 10 万+ 时，维护连续 3 轮覆盖 100%，无跳过。
+- 渲染进程峰值 < 500MB（5M 库、100 次滚动、发送一轮）。
+- 无“超大就不可用/只显示尾部”的用户可见状态。
+- 全量测试 + tsc + 安装版真机。
+
+## 5. 纪律
+
+- 不用“调大阈值/跳过”代替分页。
+- 每个阶段先有红判据，再实现；变异自证。
+- 每阶段独立提交，失败可回退。
+
+## 6. 执行状态（2026-12-12）
+
+| 阶段 | 状态 | 证据 |
+|---|---|---|
+| P0 维护去整会话化 | 完成 | Rust `messages.trim_candidates` + `messages.trim`；50k 行 100×500 批；20k TS 零 `ensureLoaded/list`；trim 不再按大小跳过 |
+| P1 回填流式化 | 完成 | `backfillSessionLogFromIndex` 一页一 IPC；20k 行测试；删除 `MAX_BACKFILL_SESSION_MESSAGES`/`skippedOversized`；持久化 rotation cursor 覆盖全部会话 |
+| P2 Agent 上下文分页 | 完成 | `context-window.ts` 4M 字符预算；20k/50万条惰性分页；`buildMessages` 零整会话读 |
+| P3 内部读者分页 | 基本完成 | fork/thread-history/context-switch/memory-extraction/runtime-invariants/time-context/gateway snapshot 全部改页；20k 夹具断言零全量读 |
+| P4 删除有损兜底 | 完成（消息路径） | 维护/回填/上下文不再有“超大就跳过/不可用”；镜像 64MiB/5000 行只作为显式缓存上限，不再是正常读的正确性前提 |
+| UI 默认亮色 | 完成 | 暖纸四层、828 阅读列、右栏卡片、16px composer；`light-v2-visual-contract` 25 条、`scan-ui` 0/0 |
+
+### 最终验证
+
+- 全量：**1045 文件 / 10697 passed / 18 skipped**
+- Rust：**251 passed / 0 failed / 1 ignored**
+- `tsc --noEmit`：0
+- 全量 500k 安装版：renderer 402.9MB → 100 次 PageUp 后 434.3MB，宿主 85.7MB，无 OOM
+- 5M 安装版（上一版同路径）：renderer 317.3MB → 301.8MB，无 OOM
+- 亮色截图：`.preview-shot/light-final-real.png`（实机安装版）
+
+### 仍存的非消息路径
+
+- `time-context` / `runtime-invariants` 仍读 `getEventLog().readAll(sessionId)`（**事件日志**，不是消息正文）。事件日志的引擎侧分页/最大时间戳是下一阶段；它不影响消息分页与维护。
+- `durableMessageIds` 仍构造 id-only Set（无正文，O(N) ids）；可后续下沉引擎。
+- fork/导出这类显式全量语义已改页，但调用方仍可能聚合结果；这是“用户明确要全量”的场景，不是 UI/发送热路径。
+

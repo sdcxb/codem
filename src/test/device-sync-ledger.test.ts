@@ -55,7 +55,7 @@ function createMemoryHost(now = 1_700_000_000_000): MemoryHost {
     appendEvent: () => 1,
     ensureSession: () => true,
     projectIdOfSession: () => "proj-a",
-    readSessionMessages: async () => [],
+    readSessionMessagesPage: async () => ({ messages: [], nextBefore: null, hasMore: false, total: 0 }),
     readMemoryPayload: async () => null,
     mergeMemory: async () => ({ ok: true, payload: "", entries: 0, conflicts: [], changed: false }),
   };

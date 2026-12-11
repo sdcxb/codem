@@ -15,6 +15,7 @@
  *   —— 这两条是**不同的事实**，任何判重都不许把它们当成一条（否则就是"新事实永远写不进去"）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { saveMemory, setSetting, setSettingJSON } from "../core/storage/settings";
@@ -87,14 +88,11 @@ function engineForExtraction(
   const provider = { id: "test", isConfigured: () => true, complete: async () => ({ content: "[]" }) };
   (engine as unknown as { providers: unknown }).providers = { get: () => provider };
   (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-  vi.spyOn(MessageStorage, "listMessages").mockImplementation(
-    () =>
-      Array.from({ length: messageCount }, (_, i) => ({
+  mockPagedMessageStorage(() => Array.from({ length: messageCount }, (_, i) => ({
         id: `m${i}`,
         role: i % 2 ? "assistant" : "user",
         content: "x",
-      })) as never,
-  );
+      })));
   const prompts: string[] = [];
   let call = 0;
   vi.spyOn(engine, "spawnForked").mockImplementation((async (_sid: string, _sys: string, prompt: string) => {
@@ -146,8 +144,7 @@ describe("MEM-DEDUP：写入前查重（换了个说法也必须挡住）", () =
     expect(bucket(svc, PROJ_A), "第一条正常写入").toHaveLength(1);
 
     /* 第二轮：消息涨够了（模拟又聊了几轮），模型又提了一遍同一件事（换了说法） */
-    const msgs = MessageStorage.listMessages as unknown as { mockImplementation: (fn: () => unknown) => void };
-    msgs.mockImplementation(() =>
+    mockPagedMessageStorage(() =>
       Array.from({ length: 20 }, (_, i) => ({ id: `n${i}`, role: i % 2 ? "assistant" : "user", content: "x" })),
     );
     await engine.extractMemoriesFromSession(SESSION, PROJ_A);
@@ -325,8 +322,7 @@ describe("MEM-EXTRACT-LIMIT：每轮条数上限 + 限频（用户报的「每�
     const { engine } = engineForExtraction(svc, SESSION, [JSON.stringify([])], 12);
     await engine.extractMemoriesFromSession(SESSION, PROJ_A);
 
-    const msgs = MessageStorage.listMessages as unknown as { mockImplementation: (fn: () => unknown) => void };
-    msgs.mockImplementation(() =>
+    mockPagedMessageStorage(() =>
       Array.from({ length: 17 }, (_, i) => ({ id: `n${i}`, role: i % 2 ? "assistant" : "user", content: "x" })),
     );
     await engine.extractMemoriesFromSession(SESSION, PROJ_A);

@@ -37,10 +37,33 @@ const listMessagesMock = vi.fn();
 const deleteMessagesByIdsMock = vi.fn();
 const createMessageMock = vi.fn();
 
+/** 把 `listMessagesMock` 的夹具当成 `messages.page` 的一页（keyset：从新到旧翻页） */
+function pageOfFixture(rows: any[], opts: { limit?: number; beforeTimestamp?: number; beforeId?: string } = {}) {
+  const visible = (Array.isArray(rows) ? rows : []).filter((r) => Number(r?.hidden ?? 0) !== 1);
+  const candidates =
+    opts.beforeTimestamp === undefined
+      ? visible
+      : visible.filter((r) => {
+          const ts = Number(r?.timestamp ?? 0);
+          const id = String(r?.id ?? "");
+          return ts < opts.beforeTimestamp! || (ts === opts.beforeTimestamp && id < String(opts.beforeId ?? ""));
+        });
+  const limit = Math.max(1, Math.floor(Number(opts.limit) || 50));
+  const items = candidates.slice(-limit);
+  return {
+    items,
+    hasMore: candidates.length > items.length,
+    oldestTimestamp: items.length > 0 ? Number(items[0]?.timestamp ?? 0) : null,
+    total: visible.length,
+  };
+}
+
 vi.mock("../core/storage/message", () => ({  isHiddenStateAuthoritative: () => true,
 
   listMessages: (...a: unknown[]) => listMessagesMock(...a),
   listVisibleMessages: (...a: unknown[]) => listMessagesMock(...a),
+  /* ★ 2026-12：压缩改走有界分页窗口（`messages.page`）——同一份夹具按 keyset 分页 */
+  listMessagesPage: async (_sid: string, opts: any = {}) => pageOfFixture(listMessagesMock(_sid) ?? [], opts),
   deleteMessagesByIds: (...a: unknown[]) => deleteMessagesByIdsMock(...a),
   /** ★ 全量审计：手动压缩回执会读它（mock 必须覆盖被消费的公开面） */
   getLastDeleteReport: vi.fn(() => ({ requested: 0, unresolved: 0, sessions: [], softDeleteResponded: true })),

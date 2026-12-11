@@ -24,6 +24,10 @@ import "./styles/skin-dream.css";
 import "./styles/codem-ui.css";
 /* unslop v2 覆盖层：最后加载，且每条规则都带 [data-ui="v2"] 前缀（判据 ui-layer.test.ts）。 */
 import "./styles/unslop-v2.css";
+/* 亮色 v4 暖纸工作台：必须在 unslop-v2 之后（它覆盖 v2 的几何/面/排版）。
+   每条选择器都带 `:root[data-ui="v2"][data-theme="light"]` 前缀 ⇒ 暗色档零命中
+   （判据 light-v2-visual-contract.test.ts 的「作用域闸」与「暗色未受影响」）。 */
+import "./styles/light-refresh.css";
 
 // 全局错误捕获 — 静默记录到 console（App.tsx 另有 console 级监听）。
 // 之前用 alert() 弹原生对话框：任何未捕获错误都会阻塞打断用户操作，

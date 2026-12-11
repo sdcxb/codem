@@ -17,7 +17,6 @@ import type { ToolDef, ToolContext, ToolExecuteResult } from "../tools";
 import { isSensitiveReadPath } from "../../security/sensitive-read";
 import type { Attachment } from "../../types";
 import { useAppStore } from "../../../store";
-import { useProjectStore } from "../../store";
 import * as MessageStorage from "../../storage/message";
 import { getAttachmentContent } from "../../storage/message";
 
@@ -45,28 +44,7 @@ function extractAttachmentsFromStore(): Map<string, { attachment: Attachment; me
     console.warn("[read_attachment] Failed to extract attachments from store:", err);
   }
 
-  // 2. Fallback: load from database for the current session (covers cases where in-memory store is stale)
-  if (result.size === 0) {
-    try {
-      const session = useProjectStore.getState().currentSession;
-      if (session) {
-        const messages = MessageStorage.listMessages(session.id);
-        for (const msg of messages) {
-          if (msg.attachments && Array.isArray(msg.attachments)) {
-            for (const att of msg.attachments) {
-              if (!result.has(att.id)) {
-                result.set(att.id, { attachment: att as Attachment, messageId: msg.id });
-              }
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[read_attachment] Failed to load attachments from DB:", err);
-    }
-  }
-
-  // 3. Cross-session reuse: load all attachments from the DB (for when the LLM
+  // 2. Cross-session reuse: load attachments from the attachment index (for when the LLM
   // references a file from a previous session). This is the Wegent-style
   // "attachment library" pattern — attachments persist beyond a single chat.
   try {

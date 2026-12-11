@@ -306,7 +306,7 @@ describe("维护路径覆盖（rust 模式）", () => {
     await settle();
 
     expect(out.deletedMessages, "只裁日志里有的那条（m1）").toBe(1);
-    const del = port.__writes().filter((w) => w.command === "messages.delete").at(-1);
+    const del = port.__writes().filter((w) => w.command === "messages.trim").at(-1);
     expect((del?.params as Record<string, unknown>)?.ids).toEqual(["m1"]);
   });
 
@@ -327,6 +327,6 @@ describe("维护路径覆盖（rust 模式）", () => {
 
     expect(out.deletedMessages).toBe(0);
     expect(out.skippedSessions).toBe(1);
-    expect(port.__writes().some((w) => w.command === "messages.delete")).toBe(false);
+    expect(port.__writes().some((w) => w.command === "messages.trim")).toBe(false);
   });
 });

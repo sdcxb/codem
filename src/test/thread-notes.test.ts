@@ -128,7 +128,7 @@ afterEach(() => {
 });
 
 describe("NOTE-1：80% 水位提醒只注入一次，且笔记进入压缩/换段标记", () => {
-  it("NOTE-1a：同一水位段只提醒一次；回落到线下后再次跨线可再提醒", () => {
+  it("NOTE-1a：同一水位段只提醒一次；回落到线下后再次跨线可再提醒", async () => {
     expect(maybeBuildWaterNotesReminder(SESSION_A, 0.5), "低于 80% 不提醒").toBeNull();
 
     const first = maybeBuildWaterNotesReminder(SESSION_A, 0.81);
@@ -156,7 +156,7 @@ describe("NOTE-1：80% 水位提醒只注入一次，且笔记进入压缩/换�
     );
     expect(saved.isError).toBe(false);
 
-    const result = performSegmentSwitch(SESSION_A, { keepCount: 2, now: 1_000 });
+    const result = await performSegmentSwitch(SESSION_A, { keepCount: 2, now: 1_000 });
     expect(result.switched).toBe(true);
 
     const timeline = listTimelineMessages(SESSION_A);
@@ -199,19 +199,19 @@ describe("NOTE-1：80% 水位提醒只注入一次，且笔记进入压缩/换�
     }
   });
 
-  it("NOTE-1d：notes 不可用（坏数据）⇒ 换段仍成功，handoff 回退为旧版内容（不阻断）", () => {
+  it("NOTE-1d：notes 不可用（坏数据）⇒ 换段仍成功，handoff 回退为旧版内容（不阻断）", async () => {
     seedSession(SESSION_A, 6);
     setSetting(threadNotesStorageKey(SESSION_A), "{坏数据");
     __resetThreadNotesCache();
 
-    const result = performSegmentSwitch(SESSION_A, { keepCount: 2, now: 1_000 });
+    const result = await performSegmentSwitch(SESSION_A, { keepCount: 2, now: 1_000 });
     expect(result.switched, "笔记不可用不许阻断换段").toBe(true);
     const marker = listTimelineMessages(SESSION_A).find((m) => m.id === result.epochId)!;
     expect(String(marker.content)).toContain("[段切换 handoff]");
     expect(String(marker.content), "没有可用笔记就不许编造笔记段").not.toContain("会话笔记");
   });
 
-  it("NOTE-1e：摘要 4–8KB 上限生效，且从最旧开始省略（最新状态保留）", () => {
+  it("NOTE-1e：摘要 4–8KB 上限生效，且从最旧开始省略（最新状态保留）", async () => {
     for (let i = 1; i <= 40; i += 1) {
       appendThreadNote(SESSION_A, { text: `n${i} ` + "细节".repeat(100) });
     }
@@ -222,7 +222,7 @@ describe("NOTE-1：80% 水位提醒只注入一次，且笔记进入压缩/换�
     expect(digest, "必须标 untrusted").toContain("untrusted");
   });
 
-  it("NOTE-1-wiring：80% 提醒走尾部易变上下文；压缩 marker 读取 notes 摘要", () => {
+  it("NOTE-1-wiring：80% 提醒走尾部易变上下文；压缩 marker 读取 notes 摘要", async () => {
     const loop = read("src/core/llm/agentic-loop.ts");
     expect(loop, "loop 必须调用唯一的会话笔记提醒入口").toContain(
       "maybeBuildWaterNotesReminder(sessionId, water.ratio)",
@@ -254,7 +254,7 @@ describe("NOTE-2：跨回合 / 重启可读；坏数据空 + warn", () => {
     expect(notes[0].tag).toBe("goal");
   });
 
-  it("NOTE-2b：坏 JSON ⇒ 空笔记 + warn（不抛、不部分恢复）", () => {
+  it("NOTE-2b：坏 JSON ⇒ 空笔记 + warn（不抛、不部分恢复）", async () => {
     setSetting(threadNotesStorageKey(SESSION_A), "{这不是 JSON");
     __resetThreadNotesCache();
 
@@ -266,7 +266,7 @@ describe("NOTE-2：跨回合 / 重启可读；坏数据空 + warn", () => {
     expect(warned, "坏数据必须 warn（不能静默当成没有笔记）").toBe(true);
   });
 
-  it("NOTE-2b-version：版本不符 ⇒ 空 + warn；其它会话的信封也不会被误读", () => {
+  it("NOTE-2b-version：版本不符 ⇒ 空 + warn；其它会话的信封也不会被误读", async () => {
     setSetting(
       threadNotesStorageKey(SESSION_A),
       JSON.stringify({
@@ -358,7 +358,7 @@ describe("NOTE-3：上限裁最旧、会话隔离", () => {
 });
 
 describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回退）", () => {
-  it("NOTE-5a：改正文与标签，updatedAt 单调递增、rev+1、createdAt 不变；清缓存后仍读到新值", () => {
+  it("NOTE-5a：改正文与标签，updatedAt 单调递增、rev+1、createdAt 不变；清缓存后仍读到新值", async () => {
     const first = appendThreadNote(SESSION_A, { text: "目标：旧目标", tag: "goal", now: 1_000 });
     const id = first.note.id;
     const before = readThreadNote(SESSION_A, id)!;
@@ -401,7 +401,7 @@ describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回�
     if (!none.ok) expect(none.error).toBe("invalid");
   });
 
-  it("NOTE-5b：正文超 4,000 字符截断并标记；标签截断到 40", () => {
+  it("NOTE-5b：正文超 4,000 字符截断并标记；标签截断到 40", async () => {
     const note = appendThreadNote(SESSION_A, { text: "短" }).note;
     const long = "长".repeat(THREAD_NOTES_MAX_NOTE_CHARS + 50);
     const updated = updateThreadNote(SESSION_A, note.id, { text: long, tag: "标".repeat(80) });
@@ -417,7 +417,7 @@ describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回�
     expect(persisted.tag).toHaveLength(40);
   });
 
-  it("NOTE-5b-limit：编辑后总字节超上限 ⇒ 整次失败、原内容与其它笔记一个字都不动", () => {
+  it("NOTE-5b-limit：编辑后总字节超上限 ⇒ 整次失败、原内容与其它笔记一个字都不动", async () => {
     /* 中文按 UTF-8 3 字节：5×4000 字 = 60,000 字节；第 6 条 1,000 字 = 3,000 字节 ⇒ 63,000 */
     for (let i = 0; i < 5; i += 1) {
       appendThreadNote(SESSION_A, { text: `${i}` + "长".repeat(THREAD_NOTES_MAX_NOTE_CHARS - 1) });
@@ -444,7 +444,7 @@ describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回�
     expect(persisted.text, "失败后磁盘也只能是旧内容").toBe(small.text);
   });
 
-  it("NOTE-5c：空正文 / 未知 id / 别的会话 id 都如实失败（不抛、不静默成功）", () => {
+  it("NOTE-5c：空正文 / 未知 id / 别的会话 id 都如实失败（不抛、不静默成功）", async () => {
     const a = appendThreadNote(SESSION_A, { text: "A 的笔记" }).note;
     expect(updateThreadNote(SESSION_A, a.id, { text: "   " }).ok, "空正文不许保存").toBe(false);
 
@@ -461,7 +461,7 @@ describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回�
     expect(readThreadNote(SESSION_A, a.id)!.text, "A 的笔记一个字都不许动").toBe("A 的笔记");
   });
 
-  it("NOTE-5d：坏数据（坏 JSON）下编辑返回 not_found + corrupt，不抛、不覆盖原值", () => {
+  it("NOTE-5d：坏数据（坏 JSON）下编辑返回 not_found + corrupt，不抛、不覆盖原值", async () => {
     setSetting(threadNotesStorageKey(SESSION_A), "{坏数据");
     __resetThreadNotesCache();
 
@@ -480,7 +480,7 @@ describe("NOTE-5：用户编辑（落库 / 上限 / 失败可见 / 坏数据回�
 });
 
 describe("NOTE-6：用户删除（立即落库 / 只删指定 id / 可见失败）", () => {
-  it("NOTE-6a：删除后不可读（清缓存后也不复活）；其它笔记保留", () => {
+  it("NOTE-6a：删除后不可读（清缓存后也不复活）；其它笔记保留", async () => {
     const a = appendThreadNote(SESSION_A, { text: "要删的" }).note;
     const b = appendThreadNote(SESSION_A, { text: "要留的" }).note;
 
@@ -497,7 +497,7 @@ describe("NOTE-6：用户删除（立即落库 / 只删指定 id / 可见失败�
     expect(listThreadNotes(SESSION_A).map((n) => n.id)).toEqual([b.id]);
   });
 
-  it("NOTE-6b：删除不存在 / 别的会话的 id、坏数据 ⇒ 可见失败且不误删", () => {
+  it("NOTE-6b：删除不存在 / 别的会话的 id、坏数据 ⇒ 可见失败且不误删", async () => {
     const b = appendThreadNote(SESSION_B, { text: "B 的笔记" }).note;
 
     const missing = deleteThreadNote(SESSION_A, "tn-nope");
@@ -520,7 +520,7 @@ describe("NOTE-6：用户删除（立即落库 / 只删指定 id / 可见失败�
 });
 
 describe("NOTE-TOOL-4/5：notes_update / notes_delete 的契约与行为", () => {
-  it("NOTE-TOOL-4：update/delete 都不是只读、都 defer、都有 outputSchema；delete 是破坏性", () => {
+  it("NOTE-TOOL-4：update/delete 都不是只读、都 defer、都有 outputSchema；delete 是破坏性", async () => {
     const registry = createDefaultToolRegistry();
     for (const id of ["notes_update", "notes_delete"]) {
       const c = registry.getContract(id);
@@ -603,7 +603,7 @@ describe("NOTE-TOOL-4/5：notes_update / notes_delete 的契约与行为", () =>
 });
 
 describe("NOTE-4：笔记不进系统稳定前缀（只在尾部）", () => {
-  it("NOTE-4a：稳定前缀入口（prompt.ts）完全不感知笔记", () => {
+  it("NOTE-4a：稳定前缀入口（prompt.ts）完全不感知笔记", async () => {
     const prompt = read("src/core/prompt/prompt.ts");
     expect(prompt).not.toContain("thread-notes");
     expect(prompt).not.toContain("notesDigest");
@@ -639,7 +639,7 @@ describe("NOTE-4：笔记不进系统稳定前缀（只在尾部）", () => {
 });
 
 describe("NOTE-TOOL：工具契约与输出（append 写 / read+list 只读 / 全部 defer）", () => {
-  it("NOTE-TOOL-1：契约语义正确，且全部走 shouldDefer", () => {
+  it("NOTE-TOOL-1：契约语义正确，且全部走 shouldDefer", async () => {
     const registry = createDefaultToolRegistry();
     const append = registry.getContract("notes_append");
     expect(append.readOnly, "notes_append 真的会写会话状态，不能标只读").toBe(false);

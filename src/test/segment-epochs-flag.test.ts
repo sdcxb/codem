@@ -60,7 +60,7 @@ describe("segmentEpochs 灰度开关", () => {
     vi.restoreAllMocks();
   });
 
-  it("FLAG-1: 默认 false（旧配置里没有该键也一样；DEF-1 锁定）", () => {
+  it("FLAG-1: 默认 false（旧配置里没有该键也一样；DEF-1 锁定）", async () => {
     setSettingJSON("codem-context-config", { compactionThreshold: 0.7 });
     const cm = new ContextManager();
     expect(
@@ -69,7 +69,7 @@ describe("segmentEpochs 灰度开关", () => {
     ).toBe(false);
   });
 
-  it("FLAG-1b: 显式 {segmentEpochs:false} 时回到旧路径（不切段、无分隔锚点/段号 chip 输入）", () => {
+  it("FLAG-1b: 显式 {segmentEpochs:false} 时回到旧路径（不切段、无分隔锚点/段号 chip 输入）", async () => {
     const cm = new ContextManager({ segmentEpochs: false });
     const cfg = cm.getConfig();
     expect(cfg.segmentEpochs, "显式关闭必须真的生效（灰度回滚的入口）").toBe(false);
@@ -98,15 +98,15 @@ describe("segmentEpochs 灰度开关", () => {
      *    （ChatPanel 的「已整理 · 第 N 段」chip 以 `segmentCount > 1` 为条件，因此也不出现）。
      */
     seedPlainHistory(4);
-    expect(segmentDividerAnchors(SESSION), "没有 switch epoch ⇒ 不许有分隔锚点").toHaveLength(0);
-    expect(segmentDiagnostics(SESSION)).toMatchObject({
+    expect(await segmentDividerAnchors(SESSION), "没有 switch epoch ⇒ 不许有分隔锚点").toHaveLength(0);
+    expect(await segmentDiagnostics(SESSION)).toMatchObject({
       segments: 1,
       switches: 0,
       messages: 4,
     });
   });
 
-  it("FLAG-2: updateConfig 持久化该键，新实例读回（显式 false 回滚也能存住）", () => {
+  it("FLAG-2: updateConfig 持久化该键，新实例读回（显式 false 回滚也能存住）", async () => {
     const cm = new ContextManager();
     cm.updateConfig({ segmentEpochs: false });
 
@@ -117,7 +117,7 @@ describe("segmentEpochs 灰度开关", () => {
     expect(fresh.getConfig().segmentEpochs, "新实例（=重启后的形态）要读得回来").toBe(false);
   });
 
-  it("FLAG-3: 设置面板里的开关真的绑定到该字段，且保存走 cm.updateConfig", () => {
+  it("FLAG-3: 设置面板里的开关真的绑定到该字段，且保存走 cm.updateConfig", async () => {
     const src = readFileSync(join(process.cwd(), "src/components/ContextMonitor.tsx"), "utf8");
     /* 光有字符串不够：注释/文案也会命中。这里钉**两个表达式**（读值 + 写值）。 */
     expect(src, "读值必须绑定 segmentEpochs").toContain("checked={ctxConfig.segmentEpochs === true}");

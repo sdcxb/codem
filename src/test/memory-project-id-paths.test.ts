@@ -32,6 +32,7 @@
  * "源码里含某字符串"式断言。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockPagedMessageStorage } from "./paged-message-fixture";
 
 const { mockExecuteCommand, memFs } = vi.hoisted(() => ({
   mockExecuteCommand: vi.fn(),
@@ -353,9 +354,7 @@ describe("O-46：项目身份在 executor / 后台路径上必须来自 session 
     (engine as unknown as { memory: MemoryService }).memory = svc;
     (engine as unknown as { providers: unknown }).providers = { get: () => ({ id: "test", isConfigured: () => true }) };
     (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-    vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-      Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-    );
+    mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
     vi.spyOn(engine, "spawnForked").mockResolvedValue("[]");
     engine.agents = { get: () => ({ id: "build", name: "build", description: "", systemPrompt: "" }) } as never;
     engine.skills = {
@@ -417,9 +416,7 @@ describe("O-46：项目身份在 executor / 后台路径上必须来自 session 
       (engine as unknown as { memory: MemoryService }).memory = svc;
       (engine as unknown as { providers: unknown }).providers = { get: () => ({ id: "test", isConfigured: () => true }) };
       (engine as unknown as { profileManager: unknown }).profileManager = { resolveSlot: () => null };
-      vi.spyOn(MessageStorage, "listMessages").mockReturnValue(
-        Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, role: i % 2 ? "assistant" : "user", content: "x" })) as never,
-      );
+      mockPagedMessageStorage(() => Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, role: i % 2 ? "assistant" : "user", content: "x" })));
       vi.spyOn(engine, "spawnForked").mockResolvedValue("[]");
       engine.agents = { get: () => ({ id: "build", name: "build", description: "", systemPrompt: "" }) } as never;
       engine.skills = {

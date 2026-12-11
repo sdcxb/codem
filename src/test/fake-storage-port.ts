@@ -523,6 +523,37 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
       }
       return n;
     }
+    /**
+     * `messages.trim`（**写**命令，2026-12 引擎侧索引裁剪）。
+     *
+     * 与真实现（`repo.rs::messages_trim`）逐条对齐：
+     * - 作用域是**单个会话**（`session_id`），不会误裁别的会话；
+     * - 只把 `hidden = 0` 的行改成 `hidden = 1, trimmed = 1` ——
+     *   已压缩（`hidden=1, trimmed=0`）的行**绝不能**被升级成裁剪（否则历史复活、压缩失效）；
+     * - 行留在表里（软标记，`message_feedback` 外键目标）。
+     *
+     * 为什么假端口必须实现它：`trimIndexedMessages` 现在完全靠引擎算候选/写标记，
+     * 假端口缺这条命令会让**整条裁剪在测试里不可达**（SLOG-4/5/6、TRIM-* 全都会变成
+     * "未实现的命令"），那不是产品行为。
+     */
+    if (command === "messages.trim") {
+      const sid = String(params?.session_id ?? "");
+      if (!sid) throw new Error("fake-port: messages.trim 缺少 session_id");
+      const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
+      if (ids.length === 0) throw new Error("fake-port: messages.trim 的 ids 不能为空");
+      const target = table("messages");
+      let hidden = 0;
+      for (const id of new Set(ids)) {
+        const idx = target.findIndex(
+          (r) => String(r.id) === id && String(r.session_id) === sid,
+        );
+        if (idx < 0) continue;
+        if (Number(target[idx].hidden ?? 0) !== 0) continue; // 已隐藏/已压缩：不动
+        target[idx] = { ...target[idx], hidden: 1, trimmed: 1 };
+        hidden++;
+      }
+      return hidden;
+    }
     if (command === "messages.rebuild_index") {
       /**
        * ⚠️ 参数形状必须与**线上契约**一致（第 14 轮修正）：
@@ -1152,6 +1183,90 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
        * 而它是"确实写穿了"的判据）。
        */
       /**
+       * `messages.trim_candidates`（2026-12：索引裁剪的**读**侧，O(page) 候选）。
+       *
+       * 与 `repo.rs::messages_trim_candidates` 逐条对齐：
+       * - 候选 = "比第 `keep` 新的**可见**行更旧"的行（`hidden = 0` 且 `trimmed ≠ 1`）；
+       * - 时间升序、keyset 游标 `(timestamp, id) > (after_timestamp, after_id)`；
+       * - `with_total` 为真时 `total` 是整会话剩余候选数，否则明确为 `null`；
+       * - 每行只有 id/timestamp（没有正文）。
+       *
+       * 这是**读**命令：不写 `writeLog`（`__writes()` 只该出现真实写命令）。
+       */
+      if (command === "messages.trim_candidates") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.trim_candidates 缺少 session_id");
+        const keepRaw = Number(params?.keep ?? 0);
+        if (!Number.isFinite(keepRaw) || keepRaw < 0) {
+          throw new Error("fake-port: messages.trim_candidates 的 keep 必须 ≥ 0");
+        }
+        const keep = Math.floor(keepRaw);
+        const limitRaw = Number(params?.limit ?? 0);
+        if (!Number.isFinite(limitRaw) || limitRaw <= 0) {
+          throw new Error("fake-port: messages.trim_candidates 的 limit 必须是正整数");
+        }
+        const limit = Math.min(Math.floor(limitRaw), 500);
+        const withTotal = params?.with_total !== false;
+        const hasCursor =
+          params?.after_timestamp !== undefined || params?.after_id !== undefined;
+        if (
+          hasCursor &&
+          (params?.after_timestamp === undefined || params?.after_id === undefined)
+        ) {
+          throw new Error(
+            "fake-port: 裁剪游标必须同时给 after_timestamp 与 after_id",
+          );
+        }
+        const afterTs = hasCursor ? Number(params?.after_timestamp) : null;
+        const afterId = hasCursor ? String(params?.after_id) : null;
+        const cmp = (a: Row, b: Row): number => {
+          const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+          if (dt !== 0) return dt;
+          const ai = String(a.id ?? "");
+          const bi = String(b.id ?? "");
+          return ai < bi ? -1 : ai > bi ? 1 : 0;
+        };
+        const visible = table("messages")
+          .filter(
+            (r) =>
+              String(r.session_id) === sid &&
+              Number(r.hidden ?? 0) === 0 &&
+              Number(r.trimmed ?? 0) !== 1,
+          )
+          .map(cloneRow)
+          .sort(cmp);
+        // 保留窗口的边界 = 第 keep 新的可见行。
+        // keep=0 ⇒ 没有保留窗口（全部可见行都是候选）；可见行不足 keep ⇒ 没有候选。
+        // ⚠️ 这两种情形不能都写成 cutoff=null：那会让"恰好只剩 keep 条"的会话
+        //    在下一轮把**保留窗口**也裁掉（TRIM-P0-2 第 4 轮实测会多裁 10 条）。
+        let candidates: Row[];
+        if (keep === 0) {
+          candidates = visible.slice();
+        } else if (visible.length <= keep) {
+          candidates = [];
+        } else {
+          const cutoff = visible[visible.length - keep];
+          candidates = visible.filter((r) => cmp(r, cutoff) < 0);
+        }
+        if (afterTs !== null && afterId !== null) {
+          candidates = candidates.filter((r) => {
+            const ts = Number(r.timestamp ?? 0);
+            const id = String(r.id ?? "");
+            return ts > afterTs || (ts === afterTs && id > afterId);
+          });
+        }
+        const total = withTotal ? candidates.length : null;
+        const items = candidates.slice(0, limit).map((r) => ({
+          id: String(r.id),
+          timestamp: Number(r.timestamp ?? 0),
+        }));
+        return {
+          items,
+          has_more: candidates.length > limit,
+          total,
+        } as unknown as T;
+      }
+      /**
        * `messages.page`（WS2/WS3 的 keyset 分页读）。
        *
        * 与 Rust 侧契约逐条对齐（见 `repo.rs::messages_page` 的实现）：
@@ -1562,6 +1677,26 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           trim: params?.trim === true,
           affected_rows: written + cascaded,
           count_clamped: false,
+        } as unknown as T;
+      }
+      /**
+       * `messages.trim`（结构化回报，2026-12）：真实现只回计数，不回正文。
+       *
+       * 形状与 `repo.rs::messages_trim` 逐字对齐：
+       * `{ hidden, written, requested, unchanged, session_id }`。
+       * 调用点在 `trimIndexedMessages` 里读 `hidden` —— 假端口少给这个字段，
+       * 测试里就会退化成"裁了但计数 0"（正是 PC-7 要防的假绿）。
+       */
+      if (command === "messages.trim") {
+        const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
+        const sid = String(params?.session_id ?? "");
+        const hidden = persist(command, params);
+        return {
+          hidden,
+          written: hidden,
+          requested: ids.length,
+          unchanged: Math.max(0, ids.length - hidden),
+          session_id: sid,
         } as unknown as T;
       }
       if (command === "crud.count") {

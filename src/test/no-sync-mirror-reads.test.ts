@@ -110,14 +110,10 @@ const DATA_LAYER_FILES = new Set([
    */
   "src/core/storage/goal-domain.ts",
   /**
-   * 多设备同步的**两个端口实现**（任务 A/B/C）：它们各只有一处整会话读 ——
-   * 宿主侧把会话时间线交给 `sync.snapshot`（分页 ≤200 条/≤2MB，业务层只拿页），
-   * 客户端侧在写快照前建一次「已有消息 id」集合做幂等（不重复写）。
-   * 两者都是"数据层适配器"而不是业务逻辑：纯逻辑在 `gateway-sync.ts` /
-   * `sync-engine.ts` 里，那里一次整会话读都没有。登记在这张表里是为了让
-   * 「无界读只能出现在数据层」这条边界不因"多设备同步"开一个暗门。
+   * 多设备同步的**客户端**端口：写快照前建一次「已有消息 id」集合做幂等。
+   * 宿主侧（`gateway-sync-host.ts`）已改为 keyset 分页（`readSessionMessagesPage`），
+   * 不再需要这条豁免 —— 它已经不在本清单里，出现整会话读会被 SYNC-1 直接判红。
    */
-  "src/core/remote/gateway-sync-host.ts",
   "src/core/storage/sync-local-store.ts",
 ]);
 
@@ -140,28 +136,29 @@ const BASELINE: Record<string, number> = {
    * 就是新增依赖，SYNC-1 会直接判红。
    */
   "src/core/knowledge/flashcard-store.ts": 4,
-  "src/core/llm/index.ts": 3,
+  "src/core/goal/goal.ts": 3,
   "src/core/storage/account.ts": 4,
   "src/core/storage/project.ts": 4,
   "src/core/storage/prompt-draft.ts": 4,
-  "src/core/goal/goal.ts": 3,
-  "src/core/llm/agentic-loop.ts": 3,
   "src/core/llm/feedback.ts": 3,
-  "src/core/llm/runtime-invariants.ts": 3,
+  "src/core/llm/runtime-invariants.ts": 2,
   "src/core/llm/tools/show-todo.ts": 3,
   "src/core/storage/agent-profile-storage.ts": 3,
   "src/App.tsx": 1,
-  "src/core/llm/time-context.ts": 2,
+  "src/core/llm/time-context.ts": 1,
   "src/core/remote/desktop-engine.ts": 1,
   "src/core/provider/session-persistence-sqlite-provider.ts": 2,
   "src/core/agent/preset-discovery.ts": 1,
   "src/core/llm/compaction-control.ts": 1,
   "src/core/llm/postmortem.ts": 1,
-  "src/core/llm/tools/read-attachment.ts": 1,
   "src/core/llm/tools/session-search.ts": 1,
   "src/core/provider/ui-trajectory-provider.ts": 1,
-  "src/core/session/tools.ts": 1,
-  "src/core/storage/session-log-bridge.ts": 1,
+  /**
+   * 2026-12：`session-log-bridge.ts` 的整会话 `listMessages(` **已删除** ——
+   * 回填改走 `messages.page`（`listMessagesPage`）分页读，不再需要消息镜像。
+   * 按"基线只能变小"的规则，这一行随迁移一起删掉；将来若又出现 `listMessages(`，
+   * SYNC-1 会把它当成新依赖直接判红。
+   */
   "src/core/storage/settings.ts": 1,
   "src/core/storage/v2-session.ts": 1,
   /**

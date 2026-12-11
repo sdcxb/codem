@@ -15,10 +15,11 @@
  *
  * ## 判据
  *
- * 1. 镜像**未加载**（真端口同形的异步窗口）→ 回填必须**等到就绪再干活**，
- *    并把日志真的建出来（`backfilled > 0`）；
- * 2. 镜像**永远不就绪** → 不许冒充"回填 0 条"：`skippedUnreadable` 必须计上，
- *    维护汇总行也要看得见；
+ * 1. 镜像**未加载**（真端口同形的异步窗口）→ 回填**不需要**镜像（分页读直接走引擎），
+ *    必须把日志真的建出来（`backfilled > 0`）；
+ * 2. 镜像**永远不就绪** → 也不再是跳过理由（旧契约已随"整份 listMessages"一起删除）；
+ *    真正失败的是**分页读失败 / 批次写失败**：那时 `skippedUnreadable` 必须计上，
+ *    维护汇总行也要看得见（'没跑完'与'0 条'分得开）；
  * 3. 已经在日志里的消息**不许重复回填**（幂等，这条是原有契约，防回归）。
  */
 
@@ -122,7 +123,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("BF：权威日志回填必须先等消息镜像就绪", () => {
+describe("BF：权威日志回填的读取契约（分页读不需要消息镜像）", () => {
   it("BF-1: 镜像未加载（异步窗口）→ 仍然要把日志建出来（修前这里是静默的 0 条）", async () => {
     const { files } = installTauri();
     const port = install({ asyncLoad: true });
@@ -130,35 +131,61 @@ describe("BF：权威日志回填必须先等消息镜像就绪", () => {
     expect(port.messages.isLoaded(SID), "夹具前提：镜像确实还没就绪").toBe(false);
 
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
-    const out = await backfillAllSessions({ mirrorWaitMs: 2000 });
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+    const out = await backfillAllSessions();
 
-    expect(out.skippedUnreadable, "等到了就绪 → 不该有会话被跳过").toBe(0);
+    expect(out.skippedUnreadable, "分页读不需要镜像 ⇒ 不该有会话被跳过").toBe(0);
     expect(out.backfilled, "两条消息都要回填进日志").toBe(2);
     expect(logFiles(files), "权威日志必须真的被建出来（这是'库坏了能重建'的唯一输入）").toHaveLength(1);
     expect(files.get(logFiles(files)[0])).toContain("bf-1");
     expect(files.get(logFiles(files)[0])).toContain("bf-2");
   });
 
-  it("BF-2: 镜像**永远不就绪** → 不许冒充「回填 0 条」，要单独计数并上报", async () => {
+  it("BF-2: 镜像**永远不就绪**也不再是跳过理由（分页读直接走引擎）", async () => {
     const { files } = installTauri();
     const port = install({ asyncLoad: false });
-    // 把这个会话的消息通道钉成"永远加载不完"
+    // 把这个会话的消息镜像通道钉成"永远加载不完"（旧实现在这里会跳过）
     const m = port.messages as unknown as { isLoaded: (s: string) => boolean; ensureLoaded: (s: string, cb?: () => void) => void };
     m.isLoaded = () => false;
     m.ensureLoaded = () => {};
 
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
     await waitForSessionsDomain();
-    vi.useFakeTimers();
-    const pending = backfillAllSessions({ mirrorWaitMs: 1500 });
-    await vi.advanceTimersByTimeAsync(2000);
-    const out = await pending;
-    vi.useRealTimers();
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+    const out = await backfillAllSessions();
+
+    expect(out.skippedUnreadable, "镜像没就绪不是回填失败：分页读不走镜像").toBe(0);
+    expect(out.backfilled, "**镜像永远不就绪也必须回填**（否则超大会话又变成'没有权威副本'）").toBe(2);
+    expect(logFiles(files), "日志必须真的被建出来").toHaveLength(1);
+  });
+
+  it("BF-2b: 索引**分页读失败**时如实计数（不许冒充「回填 0 条」）", async () => {
+    const { files } = installTauri();
+    const port = install({ asyncLoad: false });
+    const data = port.data as unknown as {
+      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    const original = data.command.bind(port.data);
+    data.command = (async (cmd: string, params?: Record<string, unknown>) => {
+      if (cmd === "messages.page") throw new Error("IPC 分页读失败");
+      return original(cmd, params);
+    }) as typeof data.command;
+
+    await waitForSessionsDomain();
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+    const out = await backfillAllSessions();
 
     expect(out.backfilled, "没读到就不该声称回填了东西").toBe(0);
-    expect(out.skippedUnreadable, "必须能说出'这个会话本次没回填'").toBe(1);
-    expect(logFiles(files), "镜像不可读时不许凭空造日志").toHaveLength(0);
+    expect(out.skippedUnreadable, "必须能说出'这个会话本次没做完'").toBe(1);
+    expect(logFiles(files), "分页读失败时不许凭空造日志").toHaveLength(0);
   });
 
   it("BF-3: 幂等 —— 已在日志里的消息不重复回填（原有契约，防回归）", async () => {
@@ -166,12 +193,15 @@ describe("BF：权威日志回填必须先等消息镜像就绪", () => {
     install({ asyncLoad: true });
 
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
-    const first = await backfillAllSessions({ mirrorWaitMs: 2000 });
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+    const first = await backfillAllSessions();
     expect(first.backfilled).toBe(2);
     const afterFirst = files.get(logFiles(files)[0])!;
 
-    const second = await backfillAllSessions({ mirrorWaitMs: 2000 });
+    const second = await backfillAllSessions();
     expect(second.backfilled, "第二次不该重复写").toBe(0);
     expect(files.get(logFiles(files)[0]), "日志内容一个字都不该变").toBe(afterFirst);
   });
@@ -220,8 +250,11 @@ describe("BF：权威日志回填必须先等消息镜像就绪", () => {
     expect(port.messages.isLoaded(SID)).toBe(false);
 
     await waitForSessionsDomain();
-    const { backfillAllSessions } = await import("../core/storage/session-log-bridge");
-    const out = await backfillAllSessions({ mirrorWaitMs: 2000 });
+    const { backfillAllSessions, __resetBackfillSweepCursorForTests } = await import(
+      "../core/storage/session-log-bridge"
+    );
+    __resetBackfillSweepCursorForTests();
+    const out = await backfillAllSessions();
 
     expect(out.skippedUnreadable).toBe(0);
     expect(out.backfilled, "全新根目录下也必须回填（os error 3 = '还没有日志'，不是读失败）").toBe(2);
@@ -230,24 +263,33 @@ describe("BF：权威日志回填必须先等消息镜像就绪", () => {
 
   it("BF-4: 维护汇总行把「未回填的会话数」打出来（'没跑' 与 '0 条' 分得开）", async () => {
     /*
-     * ⚠️ 这条走**真维护**，并且用**真定时器**：维护链里有大量真实的异步等待
-     * （审计等镜像 4 秒 + 回填等镜像 5 秒），假定时器驱动不了它
-     * —— 第 61 轮已经在 `RVL-W4` 上踩过一次（会直接挂到超时）。所以这里单独给 30 秒预算。
+     * ⚠️ 这条走**真维护**，并且用**真定时器**（维护链里有大量真实异步等待），
+     * 所以这里单独给 30 秒预算。
+     *
+     * 2026-12（回填改分页后）：让 `messages.page` 失败（而不是让消息镜像不就绪）——
+     * 镜像已不参与回填，"本次没做完"的唯一来源就是索引分页读/批次写。
      */
     const { files } = installTauri();
     const port = install({ asyncLoad: false });
-    const m = port.messages as unknown as { isLoaded: (s: string) => boolean; ensureLoaded: (s: string, cb?: () => void) => void };
-    m.isLoaded = () => false;
-    m.ensureLoaded = () => {};
+    const data = port.data as unknown as {
+      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    const original = data.command.bind(port.data);
+    data.command = (async (cmd: string, params?: Record<string, unknown>) => {
+      if (cmd === "messages.page") throw new Error("IPC 分页读失败");
+      return original(cmd, params);
+    }) as typeof data.command;
 
     await waitForSessionsDomain();
+    const { __resetBackfillSweepCursorForTests } = await import("../core/storage/session-log-bridge");
+    __resetBackfillSweepCursorForTests();
     const { runDatabaseMaintenance } = await import("../core/storage/maintenance");
     const res = await runDatabaseMaintenance({});
 
     expect(res.backfillSkippedUnreadable, "结果里必须带上这个数字").toBe(1);
     const logs = (console.log as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((c) => String(c[0] ?? ""));
     const summary = logs.find((l) => l.includes("维护完成")) ?? "";
-    expect(summary, "汇总行必须写出'未回填'（否则与'回填 0 条'长得一样）").toContain("未回填");
-    expect(logFiles(files), "没就绪就不该有日志文件").toHaveLength(0);
+    expect(summary, "汇总行必须写出'未回填完'（否则与'回填 0 条'长得一样）").toContain("未回填完");
+    expect(logFiles(files), "分页读失败就不该有日志文件").toHaveLength(0);
   }, 30000);
 });

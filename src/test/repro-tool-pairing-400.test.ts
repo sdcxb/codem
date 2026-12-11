@@ -27,6 +27,32 @@ const { mockListMessages } = vi.hoisted(() => ({ mockListMessages: vi.fn() }));
 import { AgenticLoop } from "../core/llm/agentic-loop";
 import { messagesToLLMMessages } from "../core/storage/message";
 
+/**
+ * 最小分页夹具：与 `MessageStorage.listMessagesPage` 同契约（keyset + 时间升序 +
+ * `hasMore` + `total`）。`buildMessages` 现在只走分页读，不再 `listMessages` 整读。
+ */
+function pageOf(
+  rows: any[],
+  opts: { limit: number; beforeTimestamp?: number; beforeId?: string },
+) {
+  const visible = rows.filter((r) => Number(r.hidden ?? 0) !== 1);
+  const candidates =
+    opts.beforeTimestamp === undefined
+      ? visible
+      : visible.filter((r) => {
+          const ts = Number(r.timestamp ?? 0);
+          const id = String(r.id ?? "");
+          return ts < opts.beforeTimestamp! || (ts === opts.beforeTimestamp && id < opts.beforeId!);
+        });
+  const items = candidates.slice(-Math.max(1, Math.floor(opts.limit)));
+  return {
+    items,
+    hasMore: candidates.length > items.length,
+    oldestTimestamp: items.length > 0 ? Number(items[0].timestamp ?? 0) : null,
+    total: visible.length,
+  };
+}
+
 // 最小脚本 provider — 不实际调用
 class ScriptedProvider {
   id = "mock-provider";
@@ -48,10 +74,13 @@ describe("buildMessages: tool_calls 与 tool 结果数量必须精确配对（�
       maxIterations: 10,
       model: "mock-model",
     });
-    // 注入 mock MessageStorage：listMessages 返回 DB 原始格式，
+    // 注入 mock MessageStorage：listMessagesPage 返回分页，
     // messagesToLLMMessages 用真实实现（保证转换一致性）
     messageStorage = {
       listMessages: mockListMessages,
+      listMessagesPage: vi.fn(async (_sid: string, opts: any) =>
+        pageOf(mockListMessages() as any[], opts),
+      ),
       messagesToLLMMessages,
     };
     (loop as any).getMessageStorage = () => messageStorage;

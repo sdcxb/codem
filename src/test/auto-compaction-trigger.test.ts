@@ -22,7 +22,7 @@ import { AgenticLoop } from "../core/llm/agentic-loop";
 import { createDefaultToolRegistry } from "../core/llm/tools";
 import { getTokenTracker } from "../core/llm/token-tracker";
 import { getContextManager } from "../core/context/context";
-import { createMessage, listMessages, listTimelineMessages } from "../core/storage/message";
+import { createMessage, listMessages, listTimelineMessages, warmSessionMessageCounts } from "../core/storage/message";
 import { getSession, listSessions } from "../core/storage/session";
 import { epochActionForLoop } from "../core/context/segment-switch";
 
@@ -163,9 +163,14 @@ class OverflowProvider {
     return [];
   }
 }
-beforeEach(() => {
+beforeEach(async () => {
   port = createFakeStoragePort();
   setStoragePort(port as unknown as StoragePort);
+  /**
+   * 2026-12：隐藏状态权威现在由 `messages.count`（或真实端口的分页能力）回答；
+   * 假端口没有真实分页方法，所以先按生产路径 warm 一次计数，再跑压缩判据。
+   */
+  await warmSessionMessageCounts(SESSION);
   getTokenTracker().setContextWindow(WINDOW);
   /**
    * 2026-11-06：`segmentEpochs` 默认改为 true（用户授权）。
@@ -514,7 +519,7 @@ describe("AUTOCOMPACT：自动压缩的触发路径", () => {
         `前提：若无守卫，这一刻确实切得动（时间线必须 > keepCount=${keepCount}）`,
       ).toBeGreaterThan(keepCount);
 
-      const second = (loop as any).trySwitchSegment(SESSION);
+      const second = await (loop as any).trySwitchSegment(SESSION);
       expect(second.switched, "同一轮第二次触发不许再换段").toBe(false);
       expect(second.reason, "必须如实报告原因").toBe("already switched this turn");
       expect(switchCount(), "时间线只许有第一条 switch marker").toBe(1);

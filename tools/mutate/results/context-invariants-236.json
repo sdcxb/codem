@@ -1,8 +1,8 @@
 {
   "wave": "context-invariants-236",
   "description": "第 236 波·不变量与 notes/memory 回归（2026-11-07 独立复核）：D3 要求自动 switch 不调用 handoff_to_new_session；24 P1 收尾要求手动压缩 marker 也拼 notes；24 P2 混合检索的语义权重必须真的参与排序。三条各打一条变异。",
-  "runAt": "2026-11-07T15:35:48.864Z",
-  "specFingerprint": "ca2a2b154f744d9de4e4c49437390a7f7f44af36",
+  "runAt": "2026-12-11T06:00:17.347Z",
+  "specFingerprint": "c814e5c005ca050e60e81dc07e4e61efa158621a",
   "files": [
     "src/core/llm/agentic-loop.ts",
     "src/components/ContextMonitor.tsx",
@@ -21,8 +21,8 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "  private trySwitchOnCompletion(sessionId: string, completed: boolean): SegmentSwitchResult | null {\n    if (!completed) return null;",
-          "to": "  private trySwitchOnCompletion(sessionId: string, completed: boolean): SegmentSwitchResult | null {\n    if (!completed) return null;\n    const __mutHandoff = this.tools.get(\"handoff_to_new_session\");\n    if (__mutHandoff) void __mutHandoff.execute({ task: \"switch-mutation\" }, { sessionId, cwd: \"\" } as any);"
+          "from": "  private async trySwitchOnCompletion(sessionId: string, completed: boolean): Promise<SegmentSwitchResult | null> {\n    if (!completed) return null;",
+          "to": "  private async trySwitchOnCompletion(sessionId: string, completed: boolean): Promise<SegmentSwitchResult | null> {\n    if (!completed) return null;\n    const __mutHandoff = this.tools.get(\"handoff_to_new_session\");\n    if (__mutHandoff) void __mutHandoff.execute({ task: \"switch-mutation\" }, { sessionId, cwd: \"\" } as any);"
         }
       ],
       "tests": [
@@ -33,7 +33,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 9354
+      "ms": 4999
     },
     {
       "id": "MUT-2 手动压缩不拼会话笔记（回到「压完不知道干到哪」）",
@@ -53,7 +53,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 10676
+      "ms": 5138
     },
     {
       "id": "MUT-3 混合检索语义权重归零（hybrid 形同虚设）",
@@ -73,7 +73,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 5599
+      "ms": 2345
     }
   ]
 }

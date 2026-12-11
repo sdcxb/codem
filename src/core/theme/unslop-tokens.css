@@ -21,19 +21,21 @@
  * ## 取值口径（与 DESIGN-DIRECTION 的差异只有一处：对比度校准）
  *
  * - 表面阶梯、线、accent、状态色取 DESIGN-DIRECTION §颜色；
- * - `--ui-text-muted` / 状态色 / 亮色 accent 按**实算对比度**上调或压深一档，
- *   因为方向稿给的是设计初值，正文与 15% 淡底上的小字必须 ≥4.5:1（`ui-token-canonical.test.ts` 守）：
+ * - `--ui-text-muted` / 状态色 / accent 文字色按**实算对比度**上调或压深一档，
+ *   因为方向稿给的是设计初值，正文与 8%/15% 淡底上的小字必须 ≥4.5:1（`ui-token-canonical.test.ts` 守）：
  *     · 暗色 muted `#7c817b` → `#888c87`（在 5 个表面上 4.52–5.58）；
  *     · 暗色 danger `#d47c74` → `#d98c85`、warning `#c08a4e` → `#c69660`（自身 20% 淡底上过线）；
- *     · 亮色 accent `#8a6a2f` → `#6d5423`（自身 20% 淡底上 4.6，且 accent-ink 5.75）；
+ *     · 亮色 muted `#62626e` → `#6a646d`（暖面 + 淡紫选中面 `#ece7fb` 上 4.76）；
+ *     · 亮色 accent 文字 `#4d3ac4`（在暖面与 8%/15% 淡底上 5.19–7.60，填充白字 6.40）；
  *     · 亮色 success/danger/info/warning 各压深一档。
- *   调色板的**色相**不变（琥珀 / 灰绿 / 砖红 / 钢蓝），只调明度。
+ *   调色板的**色相**由冷中性改为暖纸（r > g > b），亮色档的 amber 历史到此为止。
  *
  * ## 只改颜色，不改几何
  *
  * Batch 0 的验收之一是「打开 v2 后布局指纹不变」。因此这里**不**动
  * `--radius-*` / `--space-*` / `--control-*` / `--fs-*`（几何与字号在 Batch 1B 换，
- * 那批的验收允许元素高度变化并逐张过截图）。
+ * 那批的验收允许元素高度变化并逐张过截图）。亮色 v4 的几何在
+ * `src/styles/light-refresh.css`（只在该档生效）。
  *
  * ## 优先级
  *
@@ -85,32 +87,40 @@
   --ui-backdrop-strong: rgba(0, 0, 0, 0.72);
 }
 
-/* ========== 亮色 v3 ========== */
-/* 冷中性工作台 + 紫罗兰语义焦点。设计稿的层次来自：
-   外壳 → 内容面 → 白卡片 → 淡紫选中/模型 chip → 语义状态。
-   紫色只承担品牌、当前项与主操作；不作为大面积卡片背景。 */
+/* ========== 亮色 v4：暖纸工作台 ========== */
+/* 亮色档的层次来自**同屏三张纸**，而不是一整张白屏：
+     画布（暖灰 `--ui-bg`）→ 侧栏/右栏（微暖 `--ui-sidebar`）→ 内容面（近白 `--ui-surface`）
+     → 卡片（纯白 `--ui-surface-raised`）。
+   几何（壳层 16/22px 圆角、卡片 12px、输入卡 16px）不在这里定义 —— 本文件只负责颜色，
+   几何在 `src/styles/light-refresh.css`（Batch 0 判据禁止令牌文件里出现 radius/space/fs 令牌）。
+   紫色只承担品牌、当前项与主操作；不作为大面积卡片背景。
+
+   取值口径：色相从冷中性改成**暖纸**（r > g > b，往米色偏），文字/线仍是暖墨。
+   对比度按实算校准（`ui-token-canonical.test.ts` 守）：正文 ≥7、次级在阅读面 ≥6、muted 在
+   五档表面 ≥4.5、accent 文字在 8%/15% 淡底上 ≥4.5。暖面比冷面略暗 ⇒ muted 取 #6a646d
+   （在最暗的选中面 #ece7fb 上 4.76，仍过线）。 */
 :root[data-ui="v2"][data-theme="light"] {
-  --ui-bg: #f3f3f5;
-  --ui-sidebar: #f1f1f4;
-  --ui-surface: #fafafa;
+  --ui-bg: #f2efe8;
+  --ui-sidebar: #f7f3eb;
+  --ui-surface: #fffdf8;
   --ui-surface-raised: #ffffff;
-  --ui-surface-active: #e6e5f3;
+  --ui-surface-active: #ece7fb;
 
-  --ui-line: rgba(24, 24, 32, 0.09);
-  --ui-line-strong: rgba(24, 24, 32, 0.16);
+  --ui-line: rgba(33, 30, 24, 0.10);
+  --ui-line-strong: rgba(33, 30, 24, 0.18);
 
-  --ui-text: #18181f;
-  --ui-text-secondary: #5b5b66;
-  --ui-text-muted: #62626e;
-  --ui-text-dim: #9a9aa4;
+  --ui-text: #17151c;
+  --ui-text-secondary: #56515c;
+  --ui-text-muted: #6a646d;
+  --ui-text-dim: #9b948b;
 
-  --ui-accent: #6049d8;
-  --ui-accent-hover: #705cf0;
+  --ui-accent: #5a46d6;
+  --ui-accent-hover: #6a56ea;
   --ui-accent-ink: #ffffff;
-  --ui-accent-text: #4f3fc4;
+  --ui-accent-text: #4d3ac4;
   --ui-accent-text-hover: #3f31b8;
-  --ui-primary: #6049d8;
-  --ui-primary-hover: #705cf0;
+  --ui-primary: #5a46d6;
+  --ui-primary-hover: #6a56ea;
   --ui-primary-ink: #ffffff;
   --text-on-accent: #ffffff;
 
