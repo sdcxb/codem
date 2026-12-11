@@ -1810,6 +1810,58 @@ export interface MirrorMessageRow {
   metadata?: string | null;
 }
 
+/**
+ * `messages.page` 的一行（WS2 keyset 分页）。
+ *
+ * 字段与镜像行完全一致（`normalizeForQuery` 的产物），另外在
+ * `includeToolCalls: true` 时带 `tool_calls`。
+ */
+export interface MessagesPageItem extends MirrorMessageRow {
+  /** 只在 `includeToolCalls: true` 时出现；形状与 `tool_calls.list` 相同（args/metadata 是 JSON 文本） */
+  tool_calls?: MessagesPageToolCall[];
+}
+
+/** 工具调用行的线协议形状（与 `tool_calls.list` 逐字段相同，content 类字段是 JSON 文本） */
+export interface MessagesPageToolCall {
+  id: string;
+  tool: string;
+  args: string | null;
+  result: string | null;
+  status: string | null;
+  metadata: string | null;
+}
+
+/**
+ * `messages.page` 的一页。
+ *
+ * `hasMore` / `total` / `oldestTimestamp` **必须**来自引擎：
+ * 不许用"返回行数 == limit"或数组长度推算（那正是"历史静默变少"的入口）。
+ */
+export interface MessagesPage {
+  /** 时间**升序**的一页（与 `messages.list` 的返回顺序一致） */
+  items: MessagesPageItem[];
+  /** 是否还有更旧的消息；被字节预算截断时也为 true */
+  hasMore: boolean;
+  /** 本页最旧一行的时间戳（下一页的 `beforeTimestamp`）；空页为 null */
+  oldestTimestamp: number | null;
+  /** 与 `includeHidden` **同口径**的整个会话行数（不是本页行数） */
+  total: number;
+}
+
+/** `messagesPage` 的入参（camelCase；线协议在方法内部转成 snake_case） */
+export interface MessagesPageOptions {
+  /** 1..500；默认 50（引擎严格校验，越界会抛 StorageError，不做静默夹取） */
+  limit?: number;
+  /** 上一页的 `oldestTimestamp`；必须与 `beforeId` 同时提供 */
+  beforeTimestamp?: number;
+  /** 上一页的 `items[0].id`；必须与 `beforeTimestamp` 同时提供 */
+  beforeId?: string;
+  /** 默认 false（压缩隐藏的行默认不返回） */
+  includeHidden?: boolean;
+  /** 默认 false（工具结果可能是整页最大的字段） */
+  includeToolCalls?: boolean;
+}
+
 class RustMessageMirror {
   private bySession = new Map<string, MirrorMessageRow[]>();
   private byId = new Map<string, MirrorMessageRow>();
@@ -3078,6 +3130,89 @@ export class RustStoragePort implements StoragePort {
       offset += items.length;
     }
     return rows;
+  }
+
+  /**
+   * 按 `(timestamp, id)` **keyset 游标**读一页会话消息（`messages.page`，WS2）。
+   *
+   * ## 与 `queryMessages` 的分工
+   *
+   * `queryMessages` 是"拉全量"的内部按需读（offset 翻到底，给维护/自检用）；
+   * 这里返回**一页 + 游标**，供 UI 首屏/上翻使用：
+   * - 首屏：`messagesPage(sessionId, { limit: 50 })`；
+   * - 上翻：`messagesPage(sessionId, { limit: 50, beforeTimestamp: page.oldestTimestamp!, beforeId: page.items[0].id })`。
+   *
+   * 游标语义由引擎的 `(timestamp, id)` 复合比较决定，所以并发插入/删除不会
+   * 造成跳行或重读（offset 分页会）。`hasMore` / `total` / `oldestTimestamp`
+   * 一律取引擎返回值，这里**不做**"行数 == limit"之类的推算。
+   *
+   * 失败（参数越界、游标只给一半、IPC 错误）照常抛 `StorageError`：
+   * 绝不能返回空数组冒充"没有更多"。尤其是**老引擎不认识这条命令**时，
+   * Rust 的 `dispatch` 会回 `UNSUPPORTED`，这里原样抛给调用方
+   * （调用方据此显示"读不到/能力缺失"，而不是"这个会话没有历史"）。
+   */
+  async messagesPage(
+    sessionId: string,
+    opts: MessagesPageOptions = {},
+  ): Promise<MessagesPage> {
+    if (!sessionId) {
+      throw new StorageError("OTHER", "messages.page 需要非空的 session_id");
+    }
+    const hasTimestamp = opts.beforeTimestamp !== undefined;
+    const hasId = opts.beforeId !== undefined;
+    if (hasTimestamp !== hasId) {
+      throw new StorageError(
+        "OTHER",
+        "messages.page 的 beforeTimestamp 与 beforeId 必须同时提供（复合游标不能猜边界）",
+      );
+    }
+    // 线协议字段名是 snake_case（Rust 侧 `messages_page` 的参数），这里集中转换一次。
+    const raw = await this.data.command<{
+      items?: unknown;
+      has_more?: unknown;
+      oldest_timestamp?: unknown;
+      total?: unknown;
+    }>("messages.page", {
+      session_id: sessionId,
+      limit: opts.limit ?? 50,
+      ...(opts.beforeTimestamp !== undefined && opts.beforeId !== undefined
+        ? { before_timestamp: opts.beforeTimestamp, before_id: opts.beforeId }
+        : {}),
+      include_hidden: opts.includeHidden ?? false,
+      include_tool_calls: opts.includeToolCalls ?? false,
+    });
+    /*
+     * **严格解包**：缺字段/类型不对就抛，不兜底。
+     * 尤其 `hasMore`：兜底成 false 会把"还有历史"静默变成"没有更多"，
+     * 正是本计划要消灭的那类静默缺失。
+     */
+    if (!raw || !Array.isArray(raw.items)) {
+      throw new StorageError("OTHER", "messages.page 返回了无法识别的结果（缺少 items 数组）");
+    }
+    const hasMore = raw.has_more;
+    if (typeof hasMore !== "boolean") {
+      throw new StorageError("OTHER", "messages.page 的返回缺少布尔字段 has_more");
+    }
+    const total = raw.total;
+    if (typeof total !== "number" || !Number.isFinite(total)) {
+      throw new StorageError("OTHER", "messages.page 的返回缺少数字字段 total");
+    }
+    const oldest = raw.oldest_timestamp ?? null;
+    if (oldest !== null && typeof oldest !== "number") {
+      throw new StorageError("OTHER", "messages.page 的 oldest_timestamp 必须是 number 或 null");
+    }
+    return {
+      items: raw.items.map((r) => {
+        // 镜像行只搬白名单字段，`tool_calls` 要在归一化之后单独接回来
+        const row: MessagesPageItem = this.messages.normalizeForQuery(r);
+        const calls = (r as { tool_calls?: unknown } | null)?.tool_calls;
+        if (Array.isArray(calls)) row.tool_calls = calls as MessagesPageToolCall[];
+        return row;
+      }),
+      hasMore,
+      oldestTimestamp: oldest,
+      total,
+    };
   }
 
   /**

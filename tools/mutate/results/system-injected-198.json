@@ -1,8 +1,8 @@
 {
   "wave": "system-injected-198",
   "description": "第 198 波：系统提醒（nudge / 压缩标记等机器注入的 user 消息）不许被当成用户自己说的话 —— 用户真机直报「重开对话，它们在我头像后面、和我发的一样的格式」。判据 SYSINJ-1..5（含一道防止「新加提醒没人认」的棘轮）。",
-  "runAt": "2026-11-01T07:33:19.628Z",
-  "specFingerprint": "f0026875ec0a6951229dfa66a6eb8650b972102a",
+  "runAt": "2026-12-11T03:25:48.108Z",
+  "specFingerprint": "8e475379ffc8c073ba47f979eb4add68bfc2df51",
   "files": [
     "src/components/MessageBubble.tsx",
     "src/core/storage/session.ts",
@@ -37,7 +37,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3730
+      "ms": 2970
     },
     {
       "id": "MUT-2 判定不认系统提醒（只认委派注入）",
@@ -57,7 +57,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3774
+      "ms": 2933
     },
     {
       "id": "MUT-3 提醒名单里删掉一个前缀（新加提醒没人认的形态）",
@@ -65,8 +65,8 @@
       "patches": [
         {
           "file": "src/core/storage/session.ts",
-          "from": "  \"verify-nudge-\",\n  \"completion-nudges-\",",
-          "to": "  \"completion-nudges-\","
+          "from": "  \"verify-nudge-\",\n  \"document-check-nudge-\",\n  \"completion-nudges-\",",
+          "to": "  \"document-check-nudge-\",\n  \"completion-nudges-\","
         }
       ],
       "tests": [
@@ -77,7 +77,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3812
+      "ms": 2951
     },
     {
       "id": "MUT-4 轮次边界又按 role === \"user\" 断轮（提醒被当成新一轮的开始）",
@@ -97,7 +97,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3813
+      "ms": 2920
     },
     {
       "id": "MUT-5 滚动条标记又按 role === \"user\" 收（多出一串假的 User 标记）",
@@ -117,7 +117,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3758
+      "ms": 3001
     },
     {
       "id": "MUT-6 反向对照：只改一行说明注释",
@@ -137,7 +137,7 @@
       "observedRed": false,
       "ok": true,
       "exitCode": 0,
-      "ms": 3715
+      "ms": 2895
     }
   ]
 }

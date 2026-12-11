@@ -38,8 +38,8 @@
       "patches": [
         {
           "file": "src/core/storage/session.ts",
-          "from": "  \"verify-nudge-\",\n  \"completion-nudges-\",",
-          "to": "  \"completion-nudges-\","
+          "from": "  \"verify-nudge-\",\n  \"document-check-nudge-\",\n  \"completion-nudges-\",",
+          "to": "  \"document-check-nudge-\",\n  \"completion-nudges-\","
         }
       ],
       "tests": ["src/test/system-injected-message.test.ts"],

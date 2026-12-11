@@ -20,6 +20,7 @@
 
 import { appendFile, readTextWindow, listDirectory, writeFile, deleteFile, renameFile } from "../file-api";
 import { reportPersistFailure } from "./persist-failure";
+import { formatBytes } from "../utils/bytes";
 import type { Message } from "../../store";
 
 /**
@@ -595,11 +596,17 @@ export function appendSessionDelta(
  * - `cb` 返回 `false` 表示"够了，别再读了"（`isSessionDeleted` 找到墓碑就停）；
  * - 读失败**照原样抛出**（调用方决定怎么如实上报），不吞成"没有数据"。
  *
+ * ## 回调元信息里的 `size`（WS4）
+ *
+ * 读第一窗时就拿到了整份文件的大小（Rust 返回体的 `size`），顺手传给回调 ——
+ * 这样"日志太大，别把全文读进内存"这类判据**不需要额外一次 stat / 预读**，
+ * 见 `compactSessionLog` 的 `MAX_COMPACT_SOURCE_BYTES`。
+ *
  * @returns 读到的行数（`stopped` = 是否被回调提前叫停）
  */
 export async function forEachLogLine(
   path: string,
-  cb: (line: string, meta: { unterminated: boolean }) => boolean | void,
+  cb: (line: string, meta: { unterminated: boolean; size: number }) => boolean | void,
 ): Promise<{ lines: number; stopped: boolean }> {
   let offset = 0;
   let lines = 0;
@@ -623,7 +630,7 @@ export async function forEachLogLine(
         if (i === last && parts[i] === "") continue;
         const unterminated = w.eof && i === last && !endsWithNewline;
         lines++;
-        if (cb(parts[i], { unterminated }) === false) return { lines, stopped: true };
+        if (cb(parts[i], { unterminated, size: w.size }) === false) return { lines, stopped: true };
       }
     }
     offset = w.nextOffset;
@@ -859,6 +866,279 @@ export async function readSessionMessages(sessionId: string): Promise<{
 }
 
 /**
+ * 流式统计日志里**活着的消息数** —— 只留 id，**正文一个字符都不留**（WS4，2026-12）。
+ *
+ * ## 为什么需要它（启动维护的驻留无界）
+ *
+ * `maintenance.ts::detectSessionsBehindLog` 要对账「索引行数 vs 日志唯一 id 数」。
+ * 原来的做法是 `ensureSessionLogHydrated(sessionId)` 把整份日志读进
+ * `cachedLogMessages`（`readSessionMessages` 的完整解析结果）——于是**一次启动维护
+ * 就把被轮转到的会话的全部正文永久留在渲染进程**里（真机 669 个会话 / 267 MB 日志时
+ * heap 一度 1 GB）。对账只需要“数量”，却付了“全文驻留”的代价。
+ *
+ * 本函数把这件事拆成**一次分窗流式扫描**：
+ *
+ * - 每行只在栈上存在一瞬（窗口 ≤8 MB）；需要的话只把 `id` 放进 Set；
+ * - 结果与 `readSessionMessages(...).messages.length` **逐条等价**（去重后写者胜、
+ *   墓碑删除、残尾抢救都走同一套规则）—— 由判据 `WS4-COUNT` 与它做差分对照；
+ * - `id` 集合的大小天然有界于“这个会话有多少条消息”，与正文体积无关。
+ *
+ * ## 口径
+ *
+ * 与 `messages.count.total` 对齐：**含 hidden / trimmed**（压缩与索引裁剪都是软删除，
+ * 行留在库里）。所以这里**不**过滤 `hidden` / `trimmed` 标记，只处理墓碑。
+ *
+ * ## 三态（“读不到”绝不等于 0）
+ *
+ * - `readable: true` ⇒ `count` 是**可信数量**（0 也是可信的：日志确实没有消息）；
+ * - `readable: false` ⇒ 读失败（IPC / 权限 / 格式版本太新），`count` 恒为 0 但**没有意义**。
+ *   调用方必须看 `readable`，把这种情况当成“零条日志”会得出“索引比日志多”的假结论，
+ *   从而永久漏掉真正落后的会话（第 52 轮的教训）。
+ *
+ * ## 为什么不是“读文件行数”
+ *
+ * 日志是 append-only：同一条消息更新一次就多一行（流式回复每个 flush 一行），
+ * 还有墓碑行、delta 行。行数 ≠ 唯一消息数，拿行数对账会把**正常的老会话**
+ * 全判成“索引落后”（然后每次启动都重建一遍索引）。所以这里必须按 id 去重。
+ */
+export interface SessionLogLiveCount {
+  /** 读取是否成功（false = 读不到；`count` 此时没有意义，绝不当成 0） */
+  readable: boolean;
+  /** 去重、去墓碑后的活消息数（`readable=false` 时恒为 0，调用方必须先看 readable） */
+  count: number;
+  /** 诊断：扫描到的非空行数（不是消息数，见上方“为什么不是读文件行数”） */
+  lines: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+  /** 读失败原因（`readable=false` 时非 null） */
+  error: Error | null;
+}
+
+/**
+ * 行首快路径的取样字符数。
+ *
+ * 写侧（`appendSessionMessage` / `appendSessionDelta`）固定把 `v` / `id` / `kind`
+ * 放在最前面（`JSON.stringify` 保持对象字面量顺序），所以前 512 个字符足够判出
+ * “这是快照 / delta、id 是什么、行格式版本是多少”。取不到才回退整行 `JSON.parse`。
+ *
+ * 这样**常见行不需要把正文解析成对象**（大工具结果行动辄几 MB），
+ * 而“不整行解析”正是本 API 对内存的意义所在。
+ */
+const LOG_LINE_HEADER_CHARS = 512;
+
+/**
+ * 这一行里是否**嵌着第二条记录的开头**（残尾粘连，旧日志才有；写侧已加换行守卫）。
+ *
+ * ## 为什么必须检查（否则会数出一个真实不存在的 id）
+ *
+ * 粘连行的形状是「截断的前缀 + 完整记录」：
+ * ```text
+ * {"v":1,"id":"mX","cont{"v":1,"id":"m4",...}
+ * ```
+ * 行首 512 字符里能匹配出 `id: "mX"` —— 但 `readSessionMessages` 根本不会把 `mX`
+ * 当成一条消息（整行 JSON 解析失败 → `salvageGluedRecord` 只救回 **m4**）。
+ * 若快路径直接采信前缀，计数就会多出一条 `mX`，与权威读路径不一致。
+ *
+ * 判据取「第二个 `{"v":` / `{"id":` / `{"kind":"delta"`」：
+ * - 合法记录里的**正文字符串**不可能出现裸的 `{"`（JSON 会把引号转义成 `\"`）；
+ * - 工具参数是**嵌套对象**，可能带 `id` / `v` 键 → 这类行会走慢路径（整行解析）。
+ *   这是有意的取舍：正确性优先，慢路径只是“解析一行、立刻丢”，不会驻留。
+ *
+ * 匹配到的行一律交给慢路径：整行 `JSON.parse` 失败时会走 `salvageGluedRecord`，
+ * 与 `readSessionMessages` 同一套抢救规则。
+ */
+function hasEmbeddedRecordStart(line: string): boolean {
+  return (
+    line.indexOf('{"v":', 1) >= 0 ||
+    line.indexOf('{"id":', 1) >= 0 ||
+    line.indexOf('{"kind":"delta"', 1) >= 0
+  );
+}
+
+interface LogLineHeader {
+  /** 行格式版本（缺失 = v0，与 `logRecordVersion` 同一政策） */
+  version: number;
+  /** 消息 id；delta 行没有 id（它不改变消息集合） */
+  id: string | null;
+  delta: boolean;
+}
+
+/**
+ * 从行首识别记录类型。识别不了返回 `null`（调用方回退整行解析，绝不猜）。
+ *
+ * ⚠️ 这里只抽“集合语义需要的东西”：版本、id、是否 delta。
+ * `deleted` 由 `fastHeaderDeleted` 单独判（它在墓碑行里位于行尾，不在 512 字符窗口内）。
+ */
+function parseLogLineHeader(line: string): LogLineHeader | null {
+  const prefix = line.length > LOG_LINE_HEADER_CHARS ? line.slice(0, LOG_LINE_HEADER_CHARS) : line;
+  const versionMatch = /^\s*\{\s*"v"\s*:\s*(\d+)/.exec(prefix);
+  const version = versionMatch ? Number(versionMatch[1]) : 0;
+  const idMatch = /^\s*\{\s*(?:"v"\s*:\s*\d+\s*,\s*)?"id"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(prefix);
+  if (idMatch) {
+    const raw = idMatch[1];
+    let id = raw;
+    if (raw.includes("\\")) {
+      // id 里有转义（生成的 id 是安全字符，但日志可能来自别处）：按 JSON 字符串还原
+      try {
+        id = JSON.parse(`"${raw}"`) as string;
+      } catch {
+        return null;
+      }
+    }
+    return { version, id, delta: false };
+  }
+  if (/^\s*\{\s*(?:"v"\s*:\s*\d+\s*,\s*)?"kind"\s*:\s*"delta"/.test(prefix)) {
+    return { version, id: null, delta: true };
+  }
+  return null;
+}
+
+/**
+ * 快路径上判断一条**快照行**是不是墓碑（`deleted: true`）。
+ *
+ * 写侧把 `deleted` 放在对象最后（`appendMessageTombstone` / `appendSessionTombstone`），
+ * 所以墓碑行用 `endsWith` 就能判准（行尾没有换行，`forEachLogLine` 已经切掉了）。
+ *
+ * 其余包含 `"deleted"` 字样的行（例如工具参数里恰好有个 `deleted` 键）**不猜**：
+ * 整行解析一次确认“顶层字段”才算墓碑。这正是“字符串里的引号会被 JSON 转义、
+ * 不会伪装成字段名”的反面 —— 嵌套对象是**真的字段**，必须按结构判。
+ */
+function fastHeaderDeleted(line: string): boolean {
+  if (!line.includes('"deleted"')) return false;
+  if (line.endsWith('"deleted":true}') || line.endsWith('"deleted":1}')) return true;
+  try {
+    // 与 `readSessionMessages` 同一判据：**真值**才算墓碑（它写的是 `if (record.deleted)`）
+    return Boolean((JSON.parse(line) as { deleted?: unknown }).deleted);
+  } catch {
+    return false;
+  }
+}
+
+interface SessionLogIdScan {
+  ids: Set<string>;
+  readable: boolean;
+  error: Error | null;
+  lines: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+}
+
+/**
+ * 分窗扫描日志，只收集**活消息 id**（不保留任何正文）。
+ *
+ * 去重 / 墓碑语义与 `readSessionMessages` 完全一致：
+ * - 快照行：`deleted` 为真值 ⇒ 从集合删掉该 id；否则加入（后写者胜 = Set 天然幂等）；
+ * - delta 行：不产生 id（它的作用是在**已有快照**上追加正文，不改变集合），忽略；
+ * - 坏行：跳过并计数；残尾后面的合法记录按 `salvageGluedRecord` 抢救回来。
+ *
+ * `lines` 只统计**非空行**；`skippedLines` / `tornTailLines` / `salvagedLines` 的口径
+ * 与 `readSessionMessages` 的返回值一致（诊断用）。
+ */
+async function scanSessionLogLiveIds(sessionId: string): Promise<SessionLogIdScan> {
+  const ids = new Set<string>();
+  let lines = 0;
+  let skippedLines = 0;
+  let tornTailLines = 0;
+  let salvagedLines = 0;
+  const applySnapshot = (record: { id?: unknown; deleted?: unknown }): void => {
+    if (typeof record.id !== "string") return;
+    // 与 `readSessionMessages` 同一判据：真值即墓碑（那里写的是 `if (record.deleted)`）
+    if (record.deleted) ids.delete(record.id);
+    else ids.add(record.id);
+  };
+  const path = await sessionLogPath(sessionId);
+  try {
+    await forEachLogLine(path, (line, meta) => {
+      if (!line || !line.trim()) return;
+      lines++;
+
+      // ① 快路径：只读行首，不把正文解析成对象（大工具结果行是这里的主要收益）。
+      //
+      // ⚠️ 两种**不能**信任行首的形态，一律交给慢路径（整行解析即丢，不会驻留）：
+      // - `meta.unterminated`：文件末尾没有换行的最后一行 —— 可能是合法记录，也可能是
+      //   崩在写入中途的半截记录。行首匹配到 id 不代表整行解析得出来，必须让
+      //   `JSON.parse` 给出结论（失败 ⇒ 残尾计数，与 `readSessionMessages` 一致）。
+      // - 嵌着第二条记录开头：残尾粘连（见 `hasEmbeddedRecordStart`）。
+      // - 行尾不是 `}`：合法 JSONL 记录一定以对象右括号结束；否则就是有尾随垃圾，
+      //   交给 `JSON.parse` 判（失败 ⇒ 与 `readSessionMessages` 一样按坏行处理）。
+      const header =
+        meta.unterminated ||
+        line[line.length - 1] !== "}" ||
+        hasEmbeddedRecordStart(line)
+          ? null
+          : parseLogLineHeader(line);
+      if (header) {
+        if (header.version > LINE_VERSION) throw new SessionLogVersionError(header.version);
+        if (header.delta || header.id === null) return;
+        if (fastHeaderDeleted(line)) ids.delete(header.id);
+        else ids.add(header.id);
+        return;
+      }
+
+      // ② 慢路径：行首识别不了（老格式 / 坏行 / 其它写入器）—— 与 readSessionMessages 同一套规则
+      const trimmed = line.trim();
+      let parsed: JsonlMessageRecord | null = null;
+      try {
+        parsed = JSON.parse(trimmed) as JsonlMessageRecord;
+      } catch {
+        parsed = null;
+      }
+      if (parsed === null || typeof (parsed as JsonlMessageRecord).id !== "string") {
+        if (isSessionLogDeltaRecord(parsed)) {
+          assertReadableLogVersion(parsed);
+          return;
+        }
+        if (meta?.unterminated) tornTailLines++;
+        const salvaged = salvageGluedRecord(trimmed);
+        if (salvaged) {
+          assertReadableLogVersion(salvaged.record);
+          salvagedLines++;
+          applySnapshot(salvaged.record);
+          return;
+        }
+        skippedLines++;
+        return;
+      }
+      assertReadableLogVersion(parsed);
+      applySnapshot(parsed);
+    });
+  } catch (e) {
+    if (!isFileMissingError(e)) {
+      return {
+        ids,
+        readable: false,
+        error: e instanceof Error ? e : new Error(String(e)),
+        lines,
+        skippedLines,
+        tornTailLines,
+        salvagedLines,
+      };
+    }
+    // 文件不存在 = 这个会话还没有日志（新会话 / 老会话未回填）⇒ 0 条是**定论**
+  }
+  return { ids, readable: true, error: null, lines, skippedLines, tornTailLines, salvagedLines };
+}
+
+/**
+ * 统计日志里的活消息数（**不 hydrate、不保留正文**）。语义与三态见
+ * `SessionLogLiveCount` 的长注释。
+ */
+export async function countSessionLogLiveMessages(sessionId: string): Promise<SessionLogLiveCount> {
+  const scan = await scanSessionLogLiveIds(sessionId);
+  return {
+    readable: scan.readable,
+    count: scan.readable ? scan.ids.size : 0,
+    lines: scan.lines,
+    skippedLines: scan.skippedLines,
+    tornTailLines: scan.tornTailLines,
+    salvagedLines: scan.salvagedLines,
+    error: scan.error,
+  };
+}
+
+/**
  * 追加一条墓碑（消息被删除时调用）。
  *
  * 为什么必须有：日志是权威存储、索引可重建 —— 如果删除只发生在索引里，
@@ -903,10 +1183,20 @@ export async function appendMessageTombstone(sessionId: string, messageId: strin
   return task;
 }
 
-/** 日志里已经持久化的消息 id 集合（裁剪索引前的**耐久性检查**用） */
+/**
+ * 日志里已经持久化的消息 id 集合（裁剪索引前的**耐久性检查**用）。
+ *
+ * WS4：改走 `scanSessionLogLiveIds` —— 它只留 id、正文一进即弃。
+ * 原实现 `readSessionMessages(...)` 会把整份日志的**完整消息**在内存里物化一遍
+ * （会话日志可到几百 MB，而裁剪只需要 id 集合）。语义不变：
+ * - 文件不存在 ⇒ 空集合（老会话尚未回填）；
+ * - 读失败 / 格式版本太新 ⇒ **照原样抛出**（“耐久性未知”绝不当成“日志里没有”，
+ *   否则裁剪会把索引里仅存的行删掉）。
+ */
 export async function durableMessageIds(sessionId: string): Promise<Set<string>> {
-  const { messages } = await readSessionMessages(sessionId);
-  return new Set(messages.map((m) => m.id));
+  const scan = await scanSessionLogLiveIds(sessionId);
+  if (!scan.readable) throw scan.error ?? new Error("会话日志读取失败（耐久性未知）");
+  return scan.ids;
 }
 
 /**
@@ -1174,8 +1464,17 @@ export async function compactSessionLog(
       let sessionDeleted = false;
       /** 第 94 波：压缩时也别把"粘在残尾后面的合法记录"丢掉 */
       let salvagedDuringCompact = 0;
+      /**
+       * WS4：**太大的日志不做渲染侧压缩**（见 `MAX_COMPACT_SOURCE_BYTES`）。
+       * 判据来自第一窗就带回来的 `size`，不需要额外 stat，也不用把文件读完。
+       */
+      let tooLargeToCompact = false;
       try {
-        await forEachLogLine(path, (line) => {
+        await forEachLogLine(path, (line, meta) => {
+          if (meta.size > MAX_COMPACT_SOURCE_BYTES) {
+            tooLargeToCompact = true;
+            return false; // 立刻停：一行都不再读（窗口本身 ≤8 MB，且不会再驻留）
+          }
           if (!line.trim()) return;
           linesBefore++;
           try {
@@ -1222,6 +1521,38 @@ export async function compactSessionLog(
             e,
             `会话 ${sessionId} 的日志**没有压缩**（读不出来）。日志是权威副本，` +
               `而压缩是它唯一的体积控制手段 ⇒ 它会一直是这个体积（不会被误删，但也不会变小）。`,
+          );
+        }
+        return out;
+      }
+      if (tooLargeToCompact) {
+        /**
+         * ## WS4：压缩**必须**也有内存上界
+         *
+         * 压缩的语义是"读出全部行 → 重写"，所以它天然要把整份日志留在 JS 堆里
+         * （`lastById` 存原始行、`foldedById` 存解析后的记录，峰值约为文件体积的 2–3 倍）。
+         * 一份 400 MB 的日志（= 一次大会话的工具结果）在这里就是**几百 MB 到 1 GB 的峰值**，
+         * 而压缩是每次启动维护都会跑的步骤 —— 这正是本计划要消灭的 OOM 形态。
+         *
+         * 所以超过 `MAX_COMPACT_SOURCE_BYTES` 的日志**本次不压**：
+         * - 不读全文（第一窗就停，见上面的 `return false`）；
+         * - 如实留痕（每个会话每个进程只提醒一次，避免每次启动刷同一行）；
+         * - 不写任何东西（原文件保持原样，绝不半途覆盖）。
+         *
+         * 这不是"静默跳过"：日志会明确说出"为什么没压"，与"没有可压的"分得开。
+         * 分页读取（`readSessionMessages` 的 8 MB 分窗）不受影响 —— 大日志仍然**读得出来**。
+         */
+        out.linesBefore = linesBefore;
+        if (!compactTooLargeWarned.has(sessionId)) {
+          compactTooLargeWarned.add(sessionId);
+          if (compactTooLargeWarned.size > COMPACT_TOO_LARGE_WARNED_MAX) {
+            const oldest = compactTooLargeWarned.values().next().value;
+            if (oldest !== undefined) compactTooLargeWarned.delete(oldest);
+          }
+          console.warn(
+            `[SessionJSONL] 会话 ${sessionId} 的日志超过渲染侧压缩上限 ` +
+              `（${formatBytes(MAX_COMPACT_SOURCE_BYTES)}），本次**跳过压缩**（不把全文读进内存）—— ` +
+              `日志仍可正常分页读取；这是有意的内存保护，不是「没有可压的」`,
           );
         }
         return out;
@@ -1304,6 +1635,30 @@ export async function compactSessionLog(
 
 /** 行数低于这个值不值得压缩 */
 const MIN_LOG_LINES_TO_COMPACT = 200;
+
+/**
+ * 渲染侧压缩的**源文件字节上限**（WS4）。
+ *
+ * 压缩 = 读出全部行再整体重写，峰值约为文件体积的 2–3 倍（`lastById` 存原始行、
+ * `foldedById` 存解析后的记录）。会话日志出现过 600 MB 的形态，而那正是
+ * "滚动历史把渲染进程顶到 4.1 GB"的同一种病 —— 所以给压缩设一条硬上限：
+ * 超过它**本次不压**，宁可不省空间，也不把全文读进渲染进程。
+ *
+ * ## 为什么是 64 MB（而不是更小）
+ *
+ * `session-log-large-file.test.ts` 钉住了一条既有契约：**刚超过整读护栏（50 MB）的日志
+ * 必须仍然压得下去** —— 压缩是权威日志唯一的体积控制手段，读得出来却永远压不了
+ * 就是那个"日志压缩 0 个会话"的自锁。64 MB 在保留这条契约的同时把峰值压到
+ * ≈ 130–190 MB（仍在本计划给渲染进程留的预算内）。
+ *
+ * 更大的日志（真机 600 MB 那种）不在渲染侧压缩：**读**仍然走 8 MB 分窗，不受影响；
+ * 只是不再为了省空间把全文搬进 JS 堆。这个取舍写在返回路径的日志里（不是静默跳过）。
+ */
+export const MAX_COMPACT_SOURCE_BYTES = 64 * 1024 * 1024;
+
+/** 已提醒过「日志太大、跳过压缩」的会话（有界；每个会话每进程只提醒一次） */
+const compactTooLargeWarned = new Set<string>();
+const COMPACT_TOO_LARGE_WARNED_MAX = 128;
 
 /**
  * 把单会话日志中的 delta 折成 v1 快照（一次迁移/维护用）。

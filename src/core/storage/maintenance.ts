@@ -897,14 +897,26 @@ export interface IntegrityCheckOutcome {
  * 唯一 id、索引只有 545 行，差 112 行，没有任何信号。
  *
  * 判据与"为什么这个方向只能是丢行"：见 `runDatabaseMaintenance` 里的长注释。
- * 要点：只比**日志已 hydrate** 的会话；口径对 `messages.count.total`（含 hidden，
- * 因为裁剪是软删除、行留在库里）；跳过有会话墓碑的（用户删掉的会话）。
+ * 要点：日志侧的数量走**流式计数**（不 hydrate、不驻留正文，见下面的 WS4 注释），
+ * 口径对 `messages.count.total`（含 hidden，因为裁剪是软删除、行留在库里）；
+ * 跳过有会话墓碑的（用户删掉的会话）。
  */
 /**
- * 「索引落后于权威日志」的对账要逐个 hydrate 日志；669 个会话 / 267 MB 日志时
- * 启动维护会把整批正文读进内存（真机 heap 一度 1 GB）。它不是首屏必需：
- * 大库每次启动只轮转扫描固定数量，游标持久化，最终覆盖全部会话；
- * 小库仍然一次全扫，保持判据与既有行为。
+ * ## WS4（2026-12）：对账**不再把日志正文读进渲染进程**
+ *
+ * 旧实现这一步是 `ensureSessionLogHydrated(sessionId)`：为了得到“日志里有多少条”，
+ * 把整份日志 `readSessionMessages` 解析进 `cachedLogMessages`（每个被扫到的会话的
+ * **全部正文**常驻）。真机 669 个会话 / 267 MB 日志时 renderer heap 一度 1 GB ——
+ * 对账只需要“数量”，却付了“全文驻留”的代价。
+ *
+ * 现在两条路，都**不新增驻留**：
+ * - 该会话已被别的读者（进会话 / 重建）hydrate 过 ⇒ 直接用内存镜像里的条数
+ *   （`logLiveMessageCount`，零 IO、零新增内存）；
+ * - 没有可信镜像 ⇒ `countSessionLogLiveMessages` 分窗流式数 id（8 MB 一窗，
+ *   只留 id 集合、正文一进即弃），**读不到返回 `readable:false` 而不是 0**
+ *   （“读不到”绝不当成“日志是空的”，否则会永久漏掉真正的落后）。
+ *
+ * 大库仍然只轮转扫描固定数量（`BEHIND_LOG_SCAN_LIMIT`），其余下次继续。
  */
 const BEHIND_LOG_SCAN_LIMIT = 5;
 const BEHIND_LOG_CURSOR_KEY = "codem-maintenance-behind-log-cursor";
@@ -933,7 +945,7 @@ async function detectSessionsBehindLog(): Promise<
   const { hasStoragePort, getStoragePort } = await import("./port");
   if (!hasStoragePort()) return [];
 
-  const [{ listSessionLogs, isSessionDeleted }, msgMod] = await Promise.all([
+  const [{ listSessionLogs, isSessionDeleted, countSessionLogLiveMessages }, msgMod] = await Promise.all([
     import("./session-jsonl"),
     import("./message"),
   ]);
@@ -986,7 +998,7 @@ async function detectSessionsBehindLog(): Promise<
         );
       }
       /**
-       * ② 这里**必须自己去把日志读一遍**，不能等别人先 hydrate。
+       * ② 取「日志里的活消息数」—— **不 hydrate、不把正文读进内存**（WS4）。
        *
        * 第一版是"只比已 hydrate 的会话"，看着保守，实际会在**最该发现问题的形态**上瞎掉：
        * **索引为空**的会话（正是"索引丢光了"那种）在回填里会走
@@ -994,16 +1006,36 @@ async function detectSessionsBehindLog(): Promise<
        * 于是对账永远看不到它、永远不告警。
        * （这是我在真机夹具上撞出来的：日志 3 条 / 索引 0 行，第一版检测不到。）
        *
-       * `ensureSessionLogHydrated` 幂等去重（同一会话每进程只读一次），
-       * 所以这里的"主动读"不会放大成本。
+       * 所以这一步仍然"自己把日志读一遍"，只是读法换成了**流式计数**：
+       * - 已有可信镜像（别处 hydrate 过）⇒ 直接读条数，零 IO、零新增内存；
+       * - 否则 `countSessionLogLiveMessages` 分窗扫、只留 id 集合（正文一进即弃）。
+       * 两种形态都**不会**把整份日志的正文留在 `cachedLogMessages` 里。
        */
-      if (msgMod.sessionLogReadState(sessionId) === "pending") {
-        await new Promise<void>((resolve) => msgMod.ensureSessionLogHydrated(sessionId, () => resolve()));
+      let logIds: number | null;
+      const readState = msgMod.sessionLogReadState(sessionId);
+      if (readState === "hydrated") {
+        logIds = msgMod.logLiveMessageCount(sessionId);
+      } else {
+        const logScan = await countSessionLogLiveMessages(sessionId);
+        if (logScan.readable) {
+          logIds = logScan.count;
+        } else {
+          /**
+           * ③ 读不到 ≠ 0（三态）：没有可信集合就跳过，**不许**猜。
+           *
+           * 旧实现这里靠 `sessionLogReadState !== "hydrated"` 判断（读失败会变 failed）；
+           * 现在计数不经过 message.ts 的读状态，所以由计数 API 自己给出三态，
+           * 并在日志里如实留痕（否则"日志读不出来"会静默变成"对账没发现问题"）。
+           */
+          console.warn(
+            `[Maintenance] 会话 ${sessionId} 的日志读不到` +
+              `（${logScan.error?.message ?? "原因未知"}）→ 跳过本次索引/日志对账` +
+              `（读不到当 0 会漏掉真正的落后）`,
+          );
+          logIds = null;
+        }
       }
-      // ③ 读过之后仍不是 hydrated（= 读失败）：没有可信集合，跳过（不许瞎猜）
-      if (msgMod.sessionLogReadState(sessionId) !== "hydrated") continue;
-      // ④ 日志里的活消息数（`null` = 不知道，**不许**当成 0）
-      const logIds = msgMod.logLiveMessageCount(sessionId);
+      // ④ `null` = 不知道（**不许**当成 0）；0 = 这个会话日志里确实没有消息
       if (logIds === null || logIds === 0) continue;
       // ⑤ 引擎报的该会话总行数（含 hidden）
       const counted = await structuredCommand<{ total?: number; count?: number }>(
@@ -2213,7 +2245,15 @@ export async function runDatabaseMaintenance(
         const marker = await indexRebuildNeeded();
         if (marker.needed) {
           console.log(`[Maintenance] 检测到索引重建标记（原因：${marker.reason || "未知"}）—— 从权威日志重建索引`);
-          const rebuilt = await bridge.rebuildIndexFromSessionLogs();
+          /**
+           * WS4：`refreshMirror:false` —— 重建只写索引、不改日志，所以**不需要**把
+           * 全部重建会话的正文读回 `cachedLogMessages`。这条路径在"崩溃后首次启动"时
+           * 会对**每个**有日志的会话跑一遍；旧行为（默认 true）等于把所有会话的全文
+           * 一次性常驻渲染进程（正是那个 1 GB heap 的形态之一）。
+           */
+          const rebuilt = await bridge.rebuildIndexFromSessionLogs(undefined, {
+            refreshMirror: false,
+          });
           result.rebuiltIndexMessages = rebuilt.messages;
           result.skippedDeletedSessions = rebuilt.skippedDeleted;
           result.rebuildWithoutProject = rebuilt.withoutProject;
@@ -2258,7 +2298,14 @@ export async function runDatabaseMaintenance(
           let repaired = 0;
           for (const b of behind) {
             try {
-              const r = await bridge.rebuildIndexFromSessionLogs(b.sessionId);
+              /**
+               * WS4：`refreshMirror:false` —— 修复索引**不需要**把该会话的正文读回
+               * `cachedLogMessages`。重建只写索引、不改日志，所以即便镜像已存在，
+               * 它仍是日志的正确投影；镜像不存在时更不该为了修索引而整份驻留。
+               */
+              const r = await bridge.rebuildIndexFromSessionLogs(b.sessionId, {
+                refreshMirror: false,
+              });
               repaired += r.messages;
             } catch (e) {
               console.warn(`[Maintenance] 会话 ${b.sessionId} 的重建失败（下次维护再试）:`, e);

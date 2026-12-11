@@ -35,7 +35,7 @@ import { pruneStaleToolResults } from "../llm/context-fold";
 import { getTokenTracker, estimateToolDefinitionTokens } from "../llm/token-tracker";
 import { peekLLMEngine } from "../llm";
 import { readRequestContext, messageSetFingerprint } from "../llm/request-context";
-import { listVisibleMessages, isHiddenStateAuthoritative } from "../storage/message";
+import { readVisibleMessagesWithoutLoad, isHiddenStateAuthoritative, warmSessionMessageCounts } from "../storage/message";
 import { useAppStore } from "../../store";
 
 /**
@@ -131,6 +131,16 @@ const WATER_CACHE_MAX = 32;
 export function __resetWaterLevelCache(): void { waterCache.clear(); lastExactWater.clear(); }
 const waterCache = new Map<string, { sig: string; result: ContextWaterLevel }>();
 
+/**
+ * 计数刷新/失败重试的**最小间隔**（毫秒）。
+ *
+ * 水位是高频读数（消息变化后 2 秒节流一拍、空闲 30 秒兜底一拍、面板与提示条各一份）。
+ * 而"计数未知"与"计数与读取集合不一致"都会持续到下一次 `messages.count` 回来为止 ——
+ * 若不限流，每拍都会发一次 IPC。5 秒是"自愈够快"与"一次会话最多 0.2 次/秒计数"之间的折中。
+ * 注意这是一次 O(1) 的 `COUNT(*)` 查询，**不是**整会话加载（那才是 OOM 的根因）。
+ */
+const COUNT_REFRESH_MIN_INTERVAL_MS = 5_000;
+
 function waterSignature(visible: any[], contextWindow: number, overheadTokens: number, requestKey: string): string {
   let size = 0;
   for (const m of visible) {
@@ -185,10 +195,38 @@ export function readContextWaterLevel(sessionId: string): ContextWaterLevel {
    * 真机形态：启动后日志已 hydrate（149 条，含 6 万字符的大工具输出）而索引镜像还没加载 ⇒
    * 隐藏集为空 ⇒ 水位算出 99%「上下文即将满（剩 1,553 tokens）」，镜像就绪后变 5%（横幅自己消失）。
    * 与「读不到 ≠ 一条消息都没有」同一条纪律：读不到 ≠ 快满了。
+   *
+   * ## WS3/WS4 残余：判据**不再要求整份镜像**，「未知」时也不再为此加载镜像
+   *
+   * `isHiddenStateAuthoritative` 现在由 `messages.count`（O(1)）回答。这里在未知时补一次
+   * **限流的**计数刷新（让下一拍自愈），但**绝不**为了让水位好看去读整会话正文 ——
+   * 打开/切换会话时的 GB 级占用正是那条路造成的。
    */
-  if (!isHiddenStateAuthoritative(sessionId)) return UNKNOWN_WATER_LEVEL;
+  if (!isHiddenStateAuthoritative(sessionId)) {
+    void warmSessionMessageCounts(sessionId, { minIntervalMs: COUNT_REFRESH_MIN_INTERVAL_MS });
+    return UNKNOWN_WATER_LEVEL;
+  }
   try {
-    const visible = listVisibleMessages(sessionId);
+    /**
+     * 读集合**不触发整会话加载**（只用已加载的索引镜像 + 有界日志尾部窗口）。
+     * 集合是否完整由权威计数当校验和：对不上就报「未知」，不报一个基于残缺集合的假水位。
+     */
+    const readout = readVisibleMessagesWithoutLoad(sessionId);
+    const visible = readout.messages;
+    if (readout.facts && !readout.countsConsistent) {
+      /**
+       * 计数与读取集合对不上，三种真实形态：
+       * ① 索引镜像还没加载（本进程从未做过整会话读）；
+       * ② 日志缓存只有尾部窗口（>500 条 / 超字节预算）；
+       * ③ 旧日志没带 `hidden` 标记（隐藏只存在于索引里）。
+       * 这三种都会把隐藏历史算成可见、或把窗口当全量 ⇒ 读数不可信。
+       * 顺手让计数先刷新一次（限流），下一拍再判。
+       */
+      if (Date.now() - readout.facts.at > COUNT_REFRESH_MIN_INTERVAL_MS) {
+        void warmSessionMessageCounts(sessionId);
+      }
+      return UNKNOWN_WATER_LEVEL;
+    }
     const contextWindow = getTokenTracker().getContextWindow() || FALLBACK_CONTEXT_WINDOW;
     const overhead = requestOverheadTokens();
     const snapshot = readRequestContext(sessionId);

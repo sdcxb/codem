@@ -46,6 +46,13 @@ vi.mock("../core/storage/message", () => ({
   flushPendingPersist: async () => true,
   updateMessage: vi.fn(),
   createMessage: (...args: unknown[]) => createMessageMock(...args),
+  /**
+   * WS3/WS4 残余：手动压缩新增的**计数校验**（可见集是否与权威计数一致）。
+   * `null` = 本文件的夹具没有计数事实 ⇒ 不做校验（校验和由
+   * `message-mirror-warmup.test.ts` 的 WARM-5 守）。
+   */
+  getSessionMessageCountFacts: () => null,
+  warmSessionMessageCounts: async () => null,
 }));
 
 const { manualCompact } = await import("../components/ContextMonitor");

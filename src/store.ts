@@ -11,6 +11,97 @@ import { noteSaveBatch } from "./core/storage/persist-stats";
 /** 第 90 波：致命状态只上报一次（否则 AutoSave 每几秒刷一条） */
 let warnedSaveMessagesFatal = false;
 
+// ========== 消息窗口（WS3：UI 只持有有界窗口，不再整会话读） ==========
+
+/**
+ * 首屏页大小（= `DEFAULT_MESSAGE_PAGE_LIMIT`）。
+ *
+ * 单独写一份而不是 import 那个常量，是为了让"窗口大小"这一层的取舍（多少条够一屏）
+ * 与"分页 API 的缺省值"解耦：将来调窗口不需要动存储层契约。
+ */
+export const INITIAL_MESSAGE_WINDOW = 50;
+/** 内存窗口硬上限：超过就丢**最旧**的行（保留滚动锚点，见 `historyWindowTruncated`） */
+export const MESSAGE_WINDOW_LIMIT = 200;
+/** 翻页的观感延迟（既有行为：让"加载中"可见；不承担任何数据语义） */
+const LOAD_MORE_DELAY_MS = 300;
+/** 一次翻页最多补多少（同时受窗口上限约束） */
+const LOAD_MORE_MAX = 100;
+
+/** 窗口最旧一条的定位信息（向上翻页游标 + 滚动锚点） */
+export interface MessageAnchor {
+  id: string;
+  timestamp: number;
+}
+
+function anchorOf(messages: readonly Message[]): MessageAnchor | null {
+  const first = messages[0];
+  if (!first || typeof first.id !== "string" || first.id.length === 0) return null;
+  return { id: first.id, timestamp: Number(first.timestamp ?? 0) };
+}
+
+/** 时间升序（同毫秒按 id 稳定排序：与引擎 `ORDER BY timestamp, id` 同口径） */
+function sortMessagesAsc(messages: Message[]): Message[] {
+  return messages.slice().sort((a, b) => {
+    const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+    if (dt !== 0) return dt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+/**
+ * 合并一页与当前窗口：**按 id 去重**，当前窗口那侧的同 id 行优先
+ * （它可能带着本轮刚写入的流式正文，不能被库里稍旧的快照盖掉）。
+ */
+function mergeIntoWindow(pageItems: readonly Message[], current: readonly Message[]): Message[] {
+  const seen = new Set(pageItems.map((m) => m.id));
+  const extras = current.filter((m) => !seen.has(m.id));
+  return sortMessagesAsc([...pageItems, ...extras] as Message[]);
+}
+
+/**
+ * 首屏页与**本次读开始之后新加的行**合并：页里有的以页为准，页里没有的只保留
+ * `knownBefore` 里没有的 id（= 加载期间新加的流式/用户消息）。
+ *
+ * 为什么不保留页外的其它行：`loadMessages` 的语义是"重置到尾页"（压缩/删除后
+ * 旧行必须消失）；保留全部旧窗口会让已压缩的消息复活（本仓库最贵的一类缺陷）。
+ * 但加载开始之后才出现的行还没落进这次快照，丢掉它等于把用户刚发的消息或
+ * 正在看的回答吞掉（`status` 判断不够：用户消息一进来就是 done）。
+ */
+function mergePageKeepingNewRows(
+  pageItems: readonly Message[],
+  current: readonly Message[],
+  knownBefore: ReadonlySet<string>,
+): Message[] {
+  const seen = new Set(pageItems.map((m) => m.id));
+  const addedDuringLoad = current.filter(
+    (m) =>
+      !seen.has(m.id) &&
+      // 加载开始后才出现的行（用户刚发 / 刚投递）—— 页里还没有它们
+      (!knownBefore.has(m.id) ||
+        // 或者本来就在窗口里、但仍在流式/等待中 —— 正文还在长，不能被旧快照盖掉
+        m.status === "streaming" ||
+        m.status === "pending"),
+  );
+  return sortMessagesAsc([...pageItems, ...addedDuringLoad] as Message[]);
+}
+
+/** 窗口上限：默认丢最旧的行；返回被丢掉的行数（不许静默） */
+function capMessageWindow(
+  messages: Message[],
+  drop: "oldest" | "newest" = "oldest",
+): { messages: Message[]; evicted: number } {
+  if (messages.length <= MESSAGE_WINDOW_LIMIT) return { messages, evicted: 0 };
+  const evicted = messages.length - MESSAGE_WINDOW_LIMIT;
+  return {
+    messages: drop === "newest" ? messages.slice(0, MESSAGE_WINDOW_LIMIT) : messages.slice(evicted),
+    evicted,
+  };
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * 第 91 波（存储压力）：每条消息上次写库时的"内容指纹"。
  *
@@ -232,6 +323,34 @@ interface AppState {
    * `hasMoreMessages` **保持为 true**，因为"读不到"不构成"没有"的证据。
    */
   loadMoreReadUnavailable: boolean;
+  /**
+   * 会话的真实消息总数（来自 `messages.page` 的 `total`；`null` = 这次没读到，未知）。
+   *
+   * 不许用 `messages.length` 冒充：窗口是有界的（≤200），数组长度不是历史条数。
+   * 完整历史面板/历史计数必须读这个值。
+   */
+  historyTotal: number | null;
+  /**
+   * 当前窗口**最旧一条**的定位（id + timestamp）。
+   *
+   * 用途有两个：① 向上翻页的 `before_*` 游标；② 滚动锚点 —— 窗口丢最旧行时
+   * 界面据它决定是否调整滚动位置，而不是让历史"悄悄换掉"。
+   */
+  historyWindowAnchor: MessageAnchor | null;
+  /**
+   * 已加载过的**最旧位置**（单调向更早推进）。
+   *
+   * 与 `historyWindowAnchor` 分开：窗口会因为上限丢掉最旧行，若游标跟着窗口走，
+   * 下一次翻页会反复取同一段（读了又被丢 = 死循环）。游标只前进，不因窗口裁剪回退。
+   */
+  historyLoadCursor: MessageAnchor | null;
+  /**
+   * 窗口是否**丢过历史**（超出上限被裁掉，或本次加载合并时发生过逐出）。
+   *
+   * `true` 时界面必须如实说明"窗口只保留最近 N 条"，不许把 `messages.length`
+   * 当成全部历史；`hasMoreMessages` 只表示"引擎那边还有更早的"。
+   */
+  historyWindowTruncated: boolean;
   stepProgress: StepProgress | null;
   agentActivities: AgentActivity[];
   streamStartTime: number | null;
@@ -285,8 +404,17 @@ interface AppState {
   setCurrentModel: (m: string) => void;
   setCwd: (d: string) => void;
   clearMessages: () => void;
-  loadMessages: (sessionId: string) => void;
-  loadMoreMessages: (sessionId: string, count?: number) => void;
+  /**
+   * 打开会话：只读**尾部一页**（`INITIAL_MESSAGE_WINDOW` 条），不再整会话读。
+   *
+   * 返回 `Promise` 供用例/调用方等待落定；UI 调用点可以忽略（不 await），
+   * 期间 `messagesLoading` 为真，界面显示"正在读取历史消息…"。
+   */
+  loadMessages: (sessionId: string) => Promise<void>;
+  /**
+   * 向上翻页：用 `before_timestamp/before_id` 取上一页；**不再** `listMessages(sessionId)`。
+   */
+  loadMoreMessages: (sessionId: string, count?: number) => Promise<void>;
   /**
    * 把消息写进持久层。
    *
@@ -358,6 +486,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   messagesReadUnavailable: false,
   messagesLoading: false,
   loadMoreReadUnavailable: false,
+  historyTotal: null,
+  historyWindowAnchor: null,
+  historyLoadCursor: null,
+  historyWindowTruncated: false,
   stepProgress: null,
   agentActivities: [],
   streamStartTime: null,
@@ -372,7 +504,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   addMessage: (msg) => {
     set((s) => {
       if (s.messages.some((m) => m.id === msg.id)) return s;
-      return { messages: [...s.messages, msg] };
+      /**
+       * 流式/回合消息从**底部**长出来：超出窗口上限时丢最旧的行。
+       *
+       * 这是"窗口上限"真正的用武之地（`loadMore` 是从顶部补更早的，两边的裁剪方向
+       * 见 `loadMoreMessages` 的注释）。丢掉的行仍在库里，`hasMoreMessages` 不会被
+       * 这次裁剪改写；`historyWindowTruncated` 如实标记"窗口不完整"。
+       */
+      const grown = [...s.messages, msg];
+      const { messages, evicted } = capMessageWindow(grown);
+      return {
+        messages,
+        historyWindowAnchor: anchorOf(messages),
+        historyWindowTruncated: s.historyWindowTruncated || evicted > 0,
+        // 被挤出窗口的行仍在库里：`hasMoreMessages` 是真事实（可再翻回来），不许被裁剪改写
+        hasMoreMessages: s.hasMoreMessages || evicted > 0,
+        // 新消息落库后总数 +1（`null` = 未知，继续未知，不编造）
+        historyTotal: s.historyTotal === null ? null : s.historyTotal + 1,
+      };
     });
   },
 
@@ -465,123 +614,244 @@ export const useAppStore = create<AppState>((set, get) => ({
   hasActiveSessions: () => get().activeSessions.size > 0,
   setCurrentModel: (m) => set({ currentModel: m }),
   setCwd: (d) => set({ cwd: d }),
-  clearMessages: () => set({ messages: [], loadedSessionId: null, messagesReadUnavailable: false, messagesLoading: false, loadMoreReadUnavailable: false, streamingMsgId: null, stepProgress: null, agentActivities: [], streamStartTime: null }),
+  clearMessages: () => set({
+    messages: [],
+    loadedSessionId: null,
+    messagesReadUnavailable: false,
+    messagesLoading: false,
+    loadMoreReadUnavailable: false,
+    hasMoreMessages: false,
+    isLoadingMore: false,
+    historyTotal: null,
+    historyWindowAnchor: null,
+    historyLoadCursor: null,
+    historyWindowTruncated: false,
+    streamingMsgId: null,
+    stepProgress: null,
+    agentActivities: [],
+    streamStartTime: null,
+  }),
 
-  loadMessages: (sessionId) => {
-    const applyMessages = (messages: ReturnType<typeof MessageStorage.listMessages>) => {
-      const INITIAL_LIMIT = 10;
-      const totalCount = messages.length;
-      const initialMessages = totalCount > INITIAL_LIMIT ? messages.slice(totalCount - INITIAL_LIMIT) : messages;
-      set({
-        messages: initialMessages,
-        // P0-1：列表归属是**这份数据的属性**，与列表在同一次 set 里落定 ——
-        // 分开写会留下"列表已是 B 的、归属还写着 A"的窗口，而 saveMessages 的守卫
-        // 正是按这个字段判定的。
-        loadedSessionId: sessionId,
-        hasMoreMessages: totalCount > INITIAL_LIMIT,
-        isLoadingMore: false,
-        // 第 48 轮：首屏重读时把上一次翻页的"读不到"标记清掉 ——
-        // 它是**上一次读**的结论，跟着会话/这次读走，不许跨会话残留
-        // （否则切到别的会话还会顶着一行"更早的消息读不到"）。
-        loadMoreReadUnavailable: false,
-        /**
-         * 第 47 轮补（UI/UX 审计 P1）：**"读不到"与"确实没有历史"必须分开**。
-         *
-         * ⚠️ 判据**不是**"返回了空" —— 空本身分不出下面两种：
-         * - 这个会话**真的没有消息**（新建的、或用户删光了）→ 欢迎页是对的；
-         * - **读没有真的发生**（端口未注册 / 该会话的消息镜像还没接手 / 被上限截断）
-         *   → 欢迎页是**错的**：用户会以为自己 27 条消息的会话被清空了
-         *   （仓库自己记过一次真机事故就是这个形态），之后输入的每句话都追加进
-         *   这个他以为"空"的会话。
-         *
-         * 所以判据取"**读路径是否处于可用状态**"（`isMessagesReadUnavailable`，
-         * 与读路径自己决定是否路由到镜像的判据同源），而不是"结果是不是空"。
-         *
-         * 第 50 轮：这里原来诚实交代了一个残留缺口 —— "端口就绪、镜像也加载了、
-         * 但 JSONL 权威日志还没 hydrate 时可能仍然为空，而这里会说'读到了'"。
-         * 那个缺口现在**关掉了**：`sessionLogReadState` 把日志读取也分成三态，
-         * 见下面 `messagesLoading` 的注释。
-         */
-        messagesReadUnavailable:
-          totalCount === 0 &&
-          !MessageStorage.isMessagesReadPending(sessionId) &&
-          MessageStorage.sessionLogReadState(sessionId) !== "pending" &&
-          (MessageStorage.isMessagesReadUnavailable(sessionId) ||
-            MessageStorage.sessionLogReadState(sessionId) === "failed"),
-        /**
-         * 第 49 轮：**"还没到"与"读不到"分开渲染**。
-         *
-         * 真机实测（打包版，277 条消息的会话）：启动后第 225~379ms 界面渲染的是
-         * 「暂时读不到这个会话的历史消息」—— 而那一刻只是启动时按会话惰性加载的正常过程
-         * （154ms 后消息就出来了）。每次启动对着一条真有 277 条的会话说一次"读不到"，
-         * 用户会以为存储坏了；更糟的是"狼来了"喊多了，真正的"读不到"就没人信了。
-         *
-         * ## 第 50 轮补上另一半：**权威日志也在"还没到"里**
-         *
-         * 上面那条只覆盖"**索引镜像**在途"。而 `listMessages` 合并的是**索引 + 权威日志**，
-         * 空结果还有第二个来源：**日志还没 hydrate**（`sessionLogReadState === "pending"`）。
-         * 那时若索引也刚好为空（被裁 / 崩溃丢掉写入 —— 日志是权威副本、索引只是可重建的
-         * 查询索引，这正是这套架构要救的场景），读出来就是 `[]`，
-         * 界面渲染**欢迎页**："开始新对话"—— 用户会以为自己那个有内容的会话被清空了。
-         *
-         * 现在两种"还没到"都算 `messagesLoading`，并在下面订阅它们就绪后重读；
-         * 只有"索引可用、日志已读过、结果确实为空"才是真的空会话（欢迎页）。
-         */
-        messagesLoading:
-          totalCount === 0 &&
-          (MessageStorage.isMessagesReadPending(sessionId) ||
-            MessageStorage.sessionLogReadState(sessionId) === "pending"),
-      });
-      return totalCount;
-    };
+  loadMessages: async (sessionId) => {
     /**
-     * 迟到的读**不得**覆盖已切换的会话（P0-1 的同一类时序问题）。
+     * ## WS3：首屏只取**尾部一页**（50 条），不再整会话读
      *
-     * `onSessionMessagesReady` / `reloadSessionMessages` 的回调是异步来的：
-     * 用户在等待期间切走之后，它们若照样 `applyMessages`，就等于"把 A 的历史
-     * 铺进 B 的界面"，并且还会把 `loadedSessionId` 改回 A（于是 B 的落库被守卫拒绝，
-     * 表现成"后台消息又存不进去了"）。归属不一致时直接丢弃这次结果。
+     * 改前：`MessageStorage.listMessages(sessionId)` 同步读全量（镜像 + 日志合并），
+     * 再 `slice(-10)`。对 2 万条会话，这一步就把整份历史搬进了渲染进程 ——
+     * 正是 4.1GB OOM 的数据层根因。现在：
      *
-     * 判据用"同步读那一刻的归属"（`origin`）而不是 `get().loadedSessionId`：
-     * 同一个 tick 里紧接着的第二次 `loadMessages` 会立刻改掉后者，那是**切换到别的会话**，
-     * 不是"迟到的回调"。只有跨 tick 之后归属变了才算迟到。
-     *
-     * ⚠️ `origin` 必须在下面那次同步 `applyMessages` **之后**取（它才是"同步读的结果"）。
+     * - 同步只落定"归属 + 空窗口 + 加载态"（归属与列表必须在同一次 set 里，
+     *   `saveMessages` 的跨会话守卫按它判定，见 P0-1）；
+     * - 数据由 `listMessagesPage` 的**一页**填进来，`hasMoreMessages` 来自 `page.hasMore`；
+     * - 页读失败**不**回退整会话读：如实进入"读不到"三态（`messagesReadUnavailable`），
+     *   或者（能力缺失且日志已 hydrate 时）用**有界日志尾部**兜底，绝不给全量。
      */
-    let origin: string | null = null;
-    const applyIfStillLoaded = (messages: ReturnType<typeof MessageStorage.listMessages>) => {
-      if (get().loadedSessionId !== origin) return 0;
-      return applyMessages(messages);
+    /**
+     * 切会话才清窗口；**同一会话重读**（压缩回执 / 手动重试）保留当前列表，
+     * 避免整屏闪空、也避免把正在流式的行吞掉（页应用时只保留在途行，见
+     * `mergePageKeepingNewRows` —— 已落库的旧行仍以页为准，压缩不会复活）。
+     */
+    const switching = get().loadedSessionId !== sessionId;
+    /** 本次读开始前就在窗口里的 id（页外旧行一律以页为准，不许被“合并”回来） */
+    const knownAtStart = new Set(get().messages.map((m) => m.id));
+    set({
+      ...(switching ? { messages: [] as Message[] } : {}),
+      loadedSessionId: sessionId,
+      hasMoreMessages: false,
+      isLoadingMore: false,
+      messagesLoading: true,
+      messagesReadUnavailable: false,
+      loadMoreReadUnavailable: false,
+      historyTotal: null,
+      historyWindowAnchor: null,
+      historyLoadCursor: null,
+      historyWindowTruncated: false,
+    });
+
+    /** 应用一页（首屏/重试共用）：只保留在途行、按上限裁剪、落锚点 */
+    const applyPage = (page: MessageStorage.MessagePage): void => {
+      if (get().loadedSessionId !== sessionId) return;
+      const merged = mergePageKeepingNewRows(page.items, get().messages, knownAtStart);
+      const { messages, evicted } = capMessageWindow(merged);
+      set({
+        messages,
+        hasMoreMessages: page.hasMore,
+        isLoadingMore: false,
+        messagesLoading: false,
+        messagesReadUnavailable: false,
+        loadMoreReadUnavailable: false,
+        historyTotal: page.total,
+        historyWindowAnchor: anchorOf(messages),
+        // 游标取**这一页的最旧一条**（单调向更早）；窗口裁剪不回退游标
+        historyLoadCursor: anchorOf(page.items) ?? get().historyLoadCursor,
+        historyWindowTruncated: get().historyWindowTruncated || evicted > 0,
+      });
+    };
+
+    /**
+     * 索引页为空时的**有界日志兜底**：
+     * 只取已 hydrate 日志镜像的最后 50 条（`listLogMirrorTail` 不做 IO、不复制整份数组）。
+     */
+    const applyLogTailFallback = (tail: Message[]): void => {
+      if (get().loadedSessionId !== sessionId) return;
+      const merged = mergePageKeepingNewRows(tail, get().messages, knownAtStart);
+      const { messages, evicted } = capMessageWindow(merged);
+      const live = MessageStorage.logLiveMessageCount(sessionId);
+      set({
+        messages,
+        hasMoreMessages: (live ?? tail.length) > tail.length,
+        isLoadingMore: false,
+        messagesLoading: false,
+        messagesReadUnavailable: false,
+        loadMoreReadUnavailable: false,
+        historyTotal: live ?? tail.length,
+        historyWindowAnchor: anchorOf(messages),
+        historyLoadCursor: anchorOf(tail) ?? get().historyLoadCursor,
+        historyWindowTruncated: get().historyWindowTruncated || evicted > 0,
+      });
+    };
+
+    /** 页读**失败**的定论（不伪装成"空会话"，也不退回全量读） */
+    const settleFailure = (e: unknown): void => {
+      if (get().loadedSessionId !== sessionId) return;
+      const logTail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
+      if (logTail && logTail.length > 0) {
+        console.warn(
+          `[Store] 消息分页读不可用 → 使用权威日志尾部窗口（${logTail.length} 条，sessionId=${sessionId}）:`,
+          e,
+        );
+        applyLogTailFallback(logTail);
+        return;
+      }
+      const isCapabilityGap =
+        e instanceof MessageStorage.MessagePageError &&
+        (e.code === "unsupported" || e.code === "no-port");
+      if (isCapabilityGap && MessageStorage.sessionLogReadState(sessionId) === "pending") {
+        // 还没读过日志：先让它有定论，再看日志里是否真有内容（仍然只取尾部 50 条）
+        set({ messagesLoading: true, messagesReadUnavailable: false });
+        MessageStorage.ensureSessionLogHydrated(sessionId, () => {
+          if (get().loadedSessionId !== sessionId) return;
+          const tail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
+          if (tail && tail.length > 0) {
+            console.warn(
+              `[Store] 分页能力缺失 → 使用权威日志尾部窗口（${tail.length} 条，sessionId=${sessionId}）:`,
+              e,
+            );
+            applyLogTailFallback(tail);
+            return;
+          }
+          finalizeFailure(e);
+        });
+        return;
+      }
+      finalizeFailure(e);
+    };
+
+    /** 设置"读不到"状态；`messages` 清空（归属保留，`saveMessages` 守卫不受影响） */
+    const finalizeFailure = (e: unknown): void => {
+      if (get().loadedSessionId !== sessionId) return;
+      console.error("[Store] loadMessages failed:", e);
+      set({
+        messages: [],
+        hasMoreMessages: false,
+        isLoadingMore: false,
+        messagesLoading: false,
+        messagesReadUnavailable: true,
+        loadMoreReadUnavailable: false,
+        historyTotal: null,
+        historyWindowAnchor: null,
+        historyLoadCursor: null,
+        historyWindowTruncated: false,
+      });
+    };
+
+    /** 索引页为空：先看日志尾部，其次等日志 hydrate（"还没到"≠"读不到"），最后才判空 */
+    const settleEmpty = (page: MessageStorage.MessagePage): void => {
+      if (get().loadedSessionId !== sessionId) return;
+      const logTail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
+      if (logTail && logTail.length > 0) {
+        applyLogTailFallback(logTail);
+        return;
+      }
+      const logState = MessageStorage.sessionLogReadState(sessionId);
+      /**
+       * 注意判据的顺序：**先看日志三态，再看镜像在途**。
+       *
+       * 若只按 `isMessagesReadPending` 判，会出现一个微任务死循环：日志已经 hydrated
+       * 但镜像还在加载时，`ensureSessionLogHydrated` 的回调**立即**执行 → 重读仍是空页
+       * → 又进来 → 又立即回调……刷新率 100% 的假"加载中"。
+       * 分页读本来就不依赖镜像，正确的等待对象是**日志**；镜像只在日志也 pending 时
+       * 顺带作为"还没到"的旁证。
+       */
+      const logPending = logState === "pending";
+      const mirrorPending = logPending && MessageStorage.isMessagesReadPending(sessionId);
+      if (logPending || mirrorPending) {
+        // 第 49/50 轮语义：镜像/日志"在途" → 加载中，不许渲染成"读不到"，更不许欢迎页
+        set({ messagesLoading: true, messagesReadUnavailable: false, historyTotal: page.total });
+        MessageStorage.ensureSessionLogHydrated(sessionId, () => {
+          void retryTail();
+        });
+        return;
+      }
+      if (logState === "failed") {
+        // 读日志失败 → "读不到"（不许谎报成"这个会话没有消息"）
+        set({
+          messages: [],
+          hasMoreMessages: false,
+          isLoadingMore: false,
+          messagesLoading: false,
+          messagesReadUnavailable: true,
+          loadMoreReadUnavailable: false,
+          historyTotal: page.total,
+          historyWindowAnchor: null,
+          historyLoadCursor: null,
+          historyWindowTruncated: false,
+        });
+        return;
+      }
+      // 日志已读过、确实没有可见消息 → 真·空会话（欢迎页是对的）
+      set({
+        messages: [],
+        hasMoreMessages: false,
+        isLoadingMore: false,
+        messagesLoading: false,
+        messagesReadUnavailable: false,
+        loadMoreReadUnavailable: false,
+        historyTotal: page.total,
+        historyWindowAnchor: null,
+        historyLoadCursor: null,
+        historyWindowTruncated: false,
+      });
+    };
+
+    /** 重读尾部一页（日志 hydrate 完成 / 内容恢复之后；不是整会话读） */
+    const retryTail = async (): Promise<void> => {
+      try {
+        const page = await MessageStorage.listMessagesPage(sessionId, {
+          limit: INITIAL_MESSAGE_WINDOW,
+        });
+        if (get().loadedSessionId !== sessionId) return;
+        if (page.items.length > 0) applyPage(page);
+        else settleEmpty(page);
+      } catch (e) {
+        settleFailure(e);
+      }
     };
 
     try {
-      const totalCount = applyMessages(MessageStorage.listMessages(sessionId));
-      // 上面那次同步读**就是**本次的归属；此后归属若被别的 loadMessages 改掉，
-      // 说明用户已经切走 —— 下面这些迟到的回调一律不再回写。
-      origin = sessionId;
-      console.log(`[Store] loadMessages sessionId=${sessionId} → ${totalCount} 条`);
-
-      /**
-       * 空结果 + 端口在 → 订阅一次"镜像就绪"，就绪后重读（第 33 轮修的真机缺陷）。
-       *
-       * 为什么会空：读路径的规则是"镜像未完整加载完不路由"（防读写分裂），
-       * 而进会话的第一次读正好落在加载窗口内 —— 那时日志也还没 hydrate，
-       * 两条兜底同时为空，于是 0 条；`loadMessages` 是同步单次调用，没人再读第二次。
-       * 真机实测：一个**确实有 27 条消息**的会话点开是空白，且无任何报错。
-       *
-       * 这里只订阅一次（镜像加载完成时回调），不是轮询；
-       * 重读结果为 0 就停下，不留循环。
-       */
-      if (totalCount === 0) {
+      const page = await MessageStorage.listMessagesPage(sessionId, {
+        limit: INITIAL_MESSAGE_WINDOW,
+      });
+      if (get().loadedSessionId !== sessionId) return;
+      if (page.items.length > 0) {
+        applyPage(page);
+      } else {
+        settleEmpty(page);
         /**
-         * 运行期守护（第 37 轮）：**读不到消息时先判断"是不是数据被清空了"**。
+         * 运行期守护（第 37 轮）：内容被清空时先尝试恢复。
          *
-         * 文件级取证给出的时间线：应用启动后该会话有 277 条消息，点开它的那一刻
-         * WAL 在 1 秒内从 28KB 涨到 1.75MB，紧接着整库 `messages=0`。
-         * 也就是说用户是在**使用过程中**丢数据的，而启动自检覆盖不到这段。
-         *
-         * 所以这里加一道核对：内容归零 + 水位很高 + 旧库有内容 → 立刻恢复，
-         * 让用户看不到空列表（恢复完成后重读一次）。
+         * 恢复之后**只重读这一页** —— 不再 `reloadSessionMessages` + `listMessages`：
+         * 分页读直接读引擎，镜像是不是旧的与它无关，整会话读在这里没有任何理由。
          */
         void (async () => {
           try {
@@ -591,23 +861,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             ]);
             const heal = await guardContentBeforeSessionOpen(await legacyDbPath());
             if (heal.kind === "restored") {
-              /*
-               * 恢复完成后必须**作废镜像并重拉**，否则界面停在空列表上 ——
-               * 真机实测过这个形态：数据已经救回（`messages=821`），
-               * 但镜像里那份"空快照"仍是 `loaded`，读路径继续返回空集合。
-               *
-               * 另外要把项目/会话列表也重新读一遍：清空时被删掉的会话此刻才回来，
-               * `currentSession` 可能指向一个已失效的对象。
-               */
-              MessageStorage.reloadSessionMessages(sessionId, () => {
-                const again = MessageStorage.listMessages(sessionId);
-                if (again.length > 0) {
-                  applyIfStillLoaded(again);
-                  console.warn(
-                    `[Store] 内容被清空后已恢复并重拉镜像（上次水位 ${heal.previous?.messages} 条）→ 显示 ${again.length} 条`,
-                  );
-                }
-              });
+              console.warn(
+                `[Store] 内容被清空后已恢复并重读尾部窗口（上次水位 ${heal.previous?.messages} 条）`,
+              );
+              await retryTail();
               // 清空时被删掉的会话此刻才回来，项目/会话列表要重新读一遍
               void import("./core/store").then(({ useProjectStore }) => {
                 useProjectStore.getState().loadFromDB();
@@ -617,151 +874,126 @@ export const useAppStore = create<AppState>((set, get) => ({
             console.warn("[Store] 运行期内容核对未完成（不影响使用）:", e);
           }
         })();
-
-        try {
-          MessageStorage.onSessionMessagesReady(sessionId, () => {
-            const again = MessageStorage.listMessages(sessionId);
-            if (again.length > 0) {
-              applyIfStillLoaded(again);
-              console.log(`[Store] 消息镜像就绪后重读：sessionId=${sessionId} → ${again.length} 条`);
-            }
-          });
-        } catch {
-          /* 订阅失败保持空列表（与既有行为一致） */
-        }
-
-        /**
-         * 第 50 轮：**权威日志也要有人去读**。
-         *
-         * 上面那条订阅只等"索引镜像就绪"。可是 `listMessages` 合并的是**索引 + 日志**，
-         * 而进会话时**没有任何生产代码**调用 `hydrateSessionLog` —— 日志只在
-         * 启动维护的回填里被 hydrate 过。于是"索引为空 + 日志还没读"这个组合下，
-         * 第一次读返回空、界面渲染**欢迎页**（"开始新对话"），
-         * 而那个会话的日志里可能满满都是消息（日志是权威副本，索引只是可重建的查询索引，
-         * 索引空了正是这套架构要救的场景）。
-         *
-         * 现在空结果就主动确保日志被读一次，读到了就重读；读不到则如实变成"读不到"
-         * （`sessionLogReadState === "failed"` → 下一帧 `messagesReadUnavailable`），
-         * 不会把"读失败"说成"没有消息"。
-         */
-        MessageStorage.ensureSessionLogHydrated(sessionId, () => {
-          const again = MessageStorage.listMessages(sessionId);
-          if (again.length > 0) {
-            applyIfStillLoaded(again);
-            console.log(`[Store] 权威日志就绪后重读：sessionId=${sessionId} → ${again.length} 条`);
-          } else {
-            /*
-             * 日志读过了、确实为空 → 这才是"真的空会话"。
-             * 必须把 `messagesLoading` 落下，否则界面会永远停在"正在读取历史消息…"，
-             * 那比欢迎页更糟（用户以为卡住了，而这个会话本来就是新的）。
-             */
-            if (get().loadedSessionId === sessionId) {
-              set({ messagesLoading: false });
-            }
-          }
-        });
       }
     } catch (e) {
-      console.error("[Store] loadMessages failed:", e);
-      /*
-       * P0-1：失败分支也要写**与 `messages: []` 一致的事实** ——
-       * 这里把列表清空了，归属就必须一起清掉。留着旧的 `loadedSessionId`
-       * 会让 `saveMessages` 认为"这份空列表属于 A"，于是把一个空列表写进 A
-       * （无害但语义错），更糟的是掩盖"当前会话根本没加载"这个真实状态。
-       */
-      // 第 47 轮补：读**抛错**同样是"读不到"，不是一个空会话
-      // 第 49 轮：加载中标记一并清掉（这是"读失败"的定论，不是"还没到"）
-      set({
-        messages: [],
-        loadedSessionId: null,
-        hasMoreMessages: false,
-        isLoadingMore: false,
-        messagesLoading: false,
-        messagesReadUnavailable: true,
-      });
+      settleFailure(e);
     }
   },
 
-  loadMoreMessages: (sessionId, count = 10) => {
+  loadMoreMessages: async (sessionId, count = 10) => {
+    if (get().loadedSessionId !== sessionId) return;
+    if (get().isLoadingMore) return;
+
+    const limit = Math.min(
+      Math.max(1, Math.floor(Number.isFinite(Number(count)) ? Number(count) : 10)),
+      LOAD_MORE_MAX,
+    );
+    set({ isLoadingMore: true });
+
+    // 既有行为：300ms 的观感延迟（让"加载中"看得见；不承担数据语义）
+    await delayMs(LOAD_MORE_DELAY_MS);
+
+    /**
+     * **P0-2：迟到回调必须先校验归属。** 触发点是 ChatPanel 的滚动到底，
+     * 300ms + 一次 IPC 之后用户完全可能已切到别的会话。
+     * 不一致就丢弃，但**必须**把 `isLoadingMore` 归位，否则翻页永久卡住。
+     */
+    if (get().loadedSessionId !== sessionId) {
+      set({ isLoadingMore: false });
+      return;
+    }
+    if (get().messages.length === 0) {
+      set({ isLoadingMore: false });
+      return;
+    }
+    /**
+     * 主对话窗口已到硬上限：不再取更早页（取回来也会被裁掉，形成“加载中但永远是同一屏”）。
+     * 更早历史仍可经 FullHistoryPanel 的分页 API 查看；这里把 hasMore 关掉并保留
+     * historyWindowTruncated，界面据此给出“去完整历史”的入口，而不是静默 no-op。
+     */
+    if (get().messages.length >= MESSAGE_WINDOW_LIMIT) {
+      set({
+        isLoadingMore: false,
+        hasMoreMessages: false,
+        historyWindowTruncated: true,
+        loadMoreReadUnavailable: false,
+      });
+      return;
+    }
+
+    /**
+     * 游标用 `historyLoadCursor`（**已加载过的最旧位置**），不是 `messages[0]`：
+     * 窗口超上限会丢最旧行，若游标跟着窗口走就会反复取同一段（读了又被丢）。
+     */
+    const cursor = get().historyLoadCursor ?? get().historyWindowAnchor ?? anchorOf(get().messages);
+    if (!cursor) {
+      set({ isLoadingMore: false });
+      return;
+    }
+
     try {
-      const currentMessages = get().messages;
-      if (currentMessages.length === 0 || get().isLoadingMore) return;
-      
-      set({ isLoadingMore: true });
-      
-      // Small delay so the loading indicator is visible
-      setTimeout(() => {
+      const page = await MessageStorage.listMessagesPage(sessionId, {
+        limit,
+        beforeTimestamp: cursor.timestamp,
+        beforeId: cursor.id,
+      });
+      if (get().loadedSessionId !== sessionId) {
+        set({ isLoadingMore: false });
+        return;
+      }
+      if (page.items.length === 0 && page.hasMore) {
         /**
-         * **P0-2：这个 300ms 回调必须先校验归属。**
-         *
-         * 触发点是 `ChatPanel` 的滚动到底（`loadMoreMessages(currentSession?.id, 20)`），
-         * 而 300ms 之后用户完全可能已经切到别的会话。此时 `get().messages` 是**新会话**的列表，
-         * 而这里的 `currentMessages` / `sessionId` 还是**旧会话**的 ——
-         * 原实现直接 `set({ messages: [...newBatch, ...s.messages] })`，等于把
-         * **旧会话的历史拼进新会话的列表**（跨会话污染），并且新会话的 `hasMoreMessages`
-         * 被写成旧会话的真值。
-         *
-         * 守卫放在 store 内（调用点 `ChatPanel.tsx` 不改）：归属不一致就丢弃这次翻页，
-         * 但**必须**把 `isLoadingMore` 归 false —— 否则 `loadMoreMessages` 开头那句
-         * `if (get().isLoadingMore) return` 会让翻页永久卡死（界面上的"加载中"再也下不来）。
+         * 空页 + has_more=true：引擎没有推进（例如整页都超字节预算且未保留一行）。
+         * 这**不是**"到头了"：保持 `hasMoreMessages` 原值、标"读不到"、给重试入口，
+         * 否则用户会以为历史只有这么多（与第 48 轮同一条语义）。
          */
-        if (get().loadedSessionId !== sessionId) {
-          set({ isLoadingMore: false });
-          return;
-        }
-        /**
-         * ## 第 48 轮：翻页也必须分清「读不到」与「没有更多」
-         *
-         * 改前这里只有一条判据（`olderMessages.length === 0` → `hasMoreMessages: false`），
-         * 于是"读失败"与"真的到开头了"合并成同一件事。后果比首屏那次更重：
-         * `hasMoreMessages=false` 会**同时**关掉"滚动到底自动翻页"与"加载更多"入口
-         * （`ChatPanel` / `NbChatPanel` 都按它渲染），也就是说 ——
-         * 一次失败的读之后，用户**永远**拿不回更早的历史，而且没有任何提示、没有重试入口，
-         * 界面上看起来只是"这个会话本来就不长"。
-         *
-         * 判据与首屏同源（`isMessagesReadUnavailable`，见 `loadMessages` 的长注释），
-         * 而不是"返回了空"。**关键区别在写什么**：
-         * - 读不可用 → `hasMoreMessages` **保持 true**（"读不到"不是"没有"的证据），
-         *   置 `loadMoreReadUnavailable`，界面给出说明与重试入口；
-         * - 读可用但确实没有更早的 → 才是真的到开头了，`hasMoreMessages: false`。
-         */
-        const allMessages = MessageStorage.listMessages(sessionId);
-        const readUnavailable =
-          allMessages.length === 0 && MessageStorage.isMessagesReadUnavailable(sessionId);
-        if (readUnavailable) {
-          set({ isLoadingMore: false, loadMoreReadUnavailable: true });
-          reportActionFailure(
-            "store.loadMoreMessages",
-            new Error(`会话 ${sessionId} 的历史读路径不可用`),
-            "更早的消息这次没有读出来（这不代表没有历史）；可点「重试」或稍后再试",
-          );
-          return;
-        }
-        const currentOldestTimestamp = currentMessages[0].timestamp;
-        const olderMessages = allMessages.filter(m => m.timestamp < currentOldestTimestamp);
-
-        if (olderMessages.length === 0) {
-          set({ hasMoreMessages: false, isLoadingMore: false, loadMoreReadUnavailable: false });
-          return;
-        }
-
-        const newBatch = olderMessages.length > count 
-          ? olderMessages.slice(olderMessages.length - count) 
-          : olderMessages;
-        
-        set((s) => ({ 
-          messages: [...newBatch, ...s.messages],
-          hasMoreMessages: olderMessages.length > count,
+        set({ isLoadingMore: false, loadMoreReadUnavailable: true });
+        reportActionFailure(
+          "store.loadMoreMessages",
+          new Error(`会话 ${sessionId} 的分页返回空页但仍声明 has_more=true`),
+          "更早的消息这次没有读出来（这不代表没有历史）；可点「重试」或稍后再试",
+        );
+        return;
+      }
+      if (page.items.length === 0) {
+        // 读可用且确实翻到开头了 → 才允许收掉入口
+        set({
           isLoadingMore: false,
+          hasMoreMessages: false,
           loadMoreReadUnavailable: false,
-        }));
-      }, 300);
+          historyTotal: page.total,
+        });
+        return;
+      }
+      const merged = mergeIntoWindow(page.items, get().messages);
+      const { messages, evicted } = capMessageWindow(merged);
+      set({
+        messages,
+        hasMoreMessages: page.hasMore,
+        isLoadingMore: false,
+        loadMoreReadUnavailable: false,
+        historyTotal: page.total,
+        historyWindowAnchor: anchorOf(messages),
+        historyLoadCursor: anchorOf(page.items) ?? cursor,
+        /**
+         * 窗口超上限 ⇒ 丢最旧的行。`hasMoreMessages` 只来自引擎（"那边还有没有"），
+         * 裁剪**不**改写它；`historyWindowTruncated` 负责如实说"窗口不完整"，
+         * 界面不许拿 `messages.length` 当历史总数。
+         * 恰好达到上限但引擎仍 has_more 时也算不完整（否则 200 条会被误报成全部）。
+         */
+        historyWindowTruncated:
+          get().historyWindowTruncated ||
+          evicted > 0 ||
+          (messages.length >= MESSAGE_WINDOW_LIMIT && page.hasMore),
+      });
     } catch (e) {
+      if (get().loadedSessionId !== sessionId) {
+        set({ isLoadingMore: false });
+        return;
+      }
       /**
        * 抛错同样是"读不到"，不是"没有更多"：保持 `hasMoreMessages` 原值
        * （让重试入口还在），并把失败上报到可见通道。
-       * 原来这里只有一行 `console.error` + 归位 `isLoadingMore` ——
-       * 用户看到的是"滚上去什么都没发生"。
        */
       set({ isLoadingMore: false, loadMoreReadUnavailable: true });
       reportActionFailure("store.loadMoreMessages", e, "更早的消息没有读出来（这不代表没有历史）");

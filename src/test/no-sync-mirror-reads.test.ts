@@ -133,7 +133,12 @@ const BASELINE: Record<string, number> = {
   "src/core/storage/session.ts": 7,
   "src/core/inbox/inbox-storage.ts": 6,
   "src/core/issue/issue-storage.ts": 6,
-  "src/store.ts": 5,
+  /**
+   * WS3（2026-12）：`store.ts` 的整会话读已归 0 —— `loadMessages` 走 `messages.page`
+   * 尾部一页、`loadMoreMessages` 走 before 游标，窗口上限 200。
+   * 基线只能变小：这一行删除之后，`saveMessages`/`loadMessages` 再出现 `listMessages(`
+   * 就是新增依赖，SYNC-1 会直接判红。
+   */
   "src/core/knowledge/flashcard-store.ts": 4,
   "src/core/llm/index.ts": 3,
   "src/core/storage/account.ts": 4,

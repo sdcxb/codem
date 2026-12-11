@@ -2241,6 +2241,213 @@ pub fn messages_list(engine: &Engine, p: &Value) -> DbResult<Value> {
     })
 }
 
+/// `messages.page` 的 `limit` 硬上限（WS2 契约：1..=500）。
+///
+/// 与 `MAX_ROWS_PER_QUERY`（5000）分开：分页 API 的行数上限是**契约的一部分**，
+/// 调用方（UI 数据窗口）按它决定"一屏最多多少行"，不该被松紧不同的夹取悄悄改变。
+const MESSAGES_PAGE_MAX_LIMIT: i64 = 500;
+
+/// 会话消息的 **keyset 分页**（`messages.page`，WS2 契约）。
+///
+/// ## 与 `messages.list` 的关系：同一条读路径，不同的游标语义
+///
+/// - `messages.list` 用 `LIMIT/OFFSET`，偏移由调用方自己算 —— 翻页期间只要有消息
+///   插入/删除（流式写、压缩隐藏），下一页就会**跳行或重读**；
+/// - 这里用 `(timestamp, id)` 复合游标：查询条件是 `(timestamp, id) < (?, ?)`，
+///   结果只由"上一页最旧的那一行"决定，与插入/删除无关。
+///
+/// 两条命令的**列清单与行映射共用** `MESSAGE_SELECT` / `message_row`（列漂移已经
+/// 复发过三次，见那里的注释）；不能直接复用 `messages.list` 的实现，因为它的
+/// `OFFSET` + `ORDER BY timestamp ASC` 正是这里要避开的语义。
+///
+/// ## 参数
+///
+/// - `session_id`：必填；
+/// - `limit`：必填，**严格** 1..=500（不沿用 `limit_of` 的"超限夹住"：游标推进依赖
+///   调用方与引擎对"一页最多多少行"有同一个数）；
+/// - `before_timestamp` + `before_id`：上一页**最旧**那一行的游标，**同时给或同时不给**。
+///   只给一半会得到 `invalid` —— 单给时间戳无法表达"同一毫秒内按 id 继续往前"，
+///   替调用方猜一个边界只会重复或漏行；
+/// - `include_hidden`：**必填**（与 `messages.list` 同一约定：索引层不替调用方猜可见性；
+///   压缩隐藏的行默认不返回，完整时间线要显式要求）；
+/// - `include_tool_calls`：默认 false —— 工具结果可能是整页里最大的字段，
+///   只有调用方明确要时才随页返回（形状与 `tool_calls.list` 一致）。
+///   **false 时 `items` 里不会出现 `tool_calls` 字段**（消息列清单本身不含工具调用，
+///   不存在"总是 join 进来再丢弃"的隐藏成本）。
+///
+/// ## SQL 与字节预算
+///
+/// `ORDER BY timestamp DESC, id DESC LIMIT n+1` 多取一行判断 `has_more`，
+/// 截断后再反转成升序（与 `messages.list` 的返回顺序一致，UI 不需要两套处理）。
+/// 字节预算走 `cap_by_bytes`（16 MiB，**至少保留一行**）：先按"从新到旧"截断、
+/// 再反转，顺序反了会把最新的一行截掉。被字节截断时 `has_more = true`，
+/// 调用方用返回页的 `items[0]`（最旧）继续往前翻，不会出现空页死循环。
+///
+/// `total` 是与本次过滤条件（`include_hidden`）一致的**整个会话**行数（COUNT），
+/// 不是本页行数、也不随游标变化：`include_hidden=false` 时是**可见行数**，
+/// `include_hidden=true` 时是全部行数。历史计数用它，不要用数组长度。
+pub fn messages_page(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let limit = req_i64(p, "limit")?;
+    if !(1..=MESSAGES_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(DbError::invalid(
+            "limit",
+            format!("必须是 1..={MESSAGES_PAGE_MAX_LIMIT}，收到 {limit}"),
+        ));
+    }
+    // 与 `messages.list` 逐字同一约定：`include_hidden` 是**必填的可见性声明**。
+    // 缺了它就是参数错误 —— 不能替调用方猜"默认只看可见"（历史面板会因此静默少行）。
+    let include_hidden = p
+        .get("include_hidden")
+        .and_then(|x| x.as_bool())
+        .ok_or_else(|| DbError::missing("include_hidden（布尔，显式声明是否需要 hidden 消息）"))?;
+    let include_tool_calls = p
+        .get("include_tool_calls")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let cursor = match (opt_i64(p, "before_timestamp")?, opt_text(p, "before_id")?) {
+        (None, None) => None,
+        (Some(timestamp), Some(id)) => Some((timestamp, id)),
+        _ => {
+            return Err(DbError::invalid(
+                "before_timestamp/before_id",
+                "游标必须同时提供 before_timestamp 与 before_id（或两者都不提供）",
+            ))
+        }
+    };
+
+    engine.content_target().with_conn(|conn| {
+        let hidden_clause = if include_hidden { "" } else { " AND hidden = 0" };
+        // `total` 与页使用**同一过滤条件**：`include_hidden=false` 时总数是可见总数，
+        // 否则 UI 拿"含隐藏的总数"去对"只看可见的页"，数字永远对不上。
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM messages WHERE session_id = ?1{hidden_clause}"),
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)?;
+
+        let mut sql = format!("{MESSAGE_SELECT} WHERE session_id = ?1{hidden_clause}");
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id.clone())];
+        if let Some((timestamp, id)) = &cursor {
+            sql.push_str(" AND (timestamp, id) < (?2, ?3)");
+            vals.push(SqlValue::Integer(*timestamp));
+            vals.push(SqlValue::Text(id.clone()));
+        }
+        let limit_ph = vals.len() + 1;
+        // 多取一行判断 has_more（比再跑一次 COUNT 便宜，且与字节截断共用同一套语义）
+        sql.push_str(&format!(
+            " ORDER BY timestamp DESC, id DESC LIMIT ?{limit_ph}"
+        ));
+        vals.push(SqlValue::Integer(limit + 1));
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(vals.iter()), message_row)
+            .map_err(DbError::from)?;
+        let mut newest_first = Vec::new();
+        for r in rows {
+            newest_first.push(r.map_err(DbError::from)?);
+        }
+
+        // ① 行数：n+1 行说明还有更旧的
+        let mut has_more = newest_first.len() > limit as usize;
+        if has_more {
+            newest_first.truncate(limit as usize);
+        }
+        /*
+         * ② 工具调用挂在**字节预算之前**：它同样要过 IPC、同样在渲染进程里驻留，
+         *    不该成为"预算之外"的第三块大字段（默认关闭，只有显式要求时才带上）。
+         */
+        if include_tool_calls {
+            attach_page_tool_calls(conn, &mut newest_first)?;
+        }
+        // ③ 字节预算：按"从新到旧"截断——顺序反了会把最新的一行截掉
+        if cap_by_bytes(&mut newest_first) {
+            has_more = true;
+        }
+        // ④ 反转成升序（与 `messages.list` 的返回顺序一致）
+        newest_first.reverse();
+
+        let oldest_timestamp = newest_first
+            .first()
+            .and_then(|m| m.get("timestamp"))
+            .and_then(Value::as_i64);
+        Ok(json!({
+            "items": newest_first,
+            "has_more": has_more,
+            "oldest_timestamp": oldest_timestamp,
+            "total": total,
+        }))
+    })
+}
+
+/// 给一页消息批量挂上 `tool_calls`（`messages.page { include_tool_calls: true }`）。
+///
+/// 一次 `IN (...)` 查询按消息分组，避免"每行一条 SELECT"的 N+1：
+/// 页上限 500 行，500 条语句会比这一页本身还慢。
+/// 行的形状与 `tool_calls.list` **逐字段相同**（args/metadata 是 JSON 文本），
+/// 于是调用方不需要为两条读路径写两种解析。
+fn attach_page_tool_calls(conn: &rusqlite::Connection, items: &mut [Value]) -> DbResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = items
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(str::to_string))
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = (1..=ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT message_id, id, tool, args, result, status, metadata FROM tool_calls \
+         WHERE message_id IN ({placeholders}) ORDER BY message_id ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
+    let rows = stmt
+        .query_map(params_from_iter(ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "id": r.get::<_, String>(1)?,
+                    "tool": r.get::<_, String>(2)?,
+                    "args": r.get::<_, Option<String>>(3)?,
+                    "result": r.get::<_, Option<String>>(4)?,
+                    "status": r.get::<_, Option<String>>(5)?,
+                    "metadata": r.get::<_, Option<String>>(6)?,
+                }),
+            ))
+        })
+        .map_err(DbError::from)?;
+    let mut by_message: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let (message_id, call) = row.map_err(DbError::from)?;
+        by_message.entry(message_id).or_default().push(call);
+    }
+    for item in items.iter_mut() {
+        let id = item
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        // 形状恒定：即使没有工具调用也给空数组，调用方不必区分"缺字段"与"没有"
+        object.insert(
+            "tool_calls".to_string(),
+            Value::Array(by_message.remove(&id).unwrap_or_default()),
+        );
+    }
+    Ok(())
+}
+
 pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     let ids = p
         .get("ids")

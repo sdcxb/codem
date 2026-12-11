@@ -7,7 +7,15 @@
  * **动态 import**，循环就断开了（与 `event-log` 的处理方式一致）。
  */
 
-import { listMessages, trimIndexedMessages, hydrateSessionLog, rebuildSessionFts, waitForMessageMirrors } from "./message";
+import {
+  listMessages,
+  trimIndexedMessages,
+  hydrateSessionLog,
+  rebuildSessionFts,
+  waitForMessageMirrors,
+  sessionLogReadState,
+  releaseSessionLogCache,
+} from "./message";
 import { backfillSessionLog, listSessionLogs, flushSessionLogWrites, compactSessionLog, hiddenFlagOf } from "./session-jsonl";
 import { hydrateAttachmentsForSession } from "./attachment-files";
 import { getStoragePort, hasStoragePort } from "./port";
@@ -149,10 +157,24 @@ export async function hydrateAllAttachments(): Promise<{ warmed: number; orphans
  * 所以现在：先等就绪（`waitForMessageMirrors`，与裁剪共用同一条等待与预算），
  * 等不到的会话**单独计数**并如实上报（`skippedUnreadable`），不再混进"0 条"。
  *
+ * ## WS4（2026-12）：回填之后**不再无条件** hydrate 日志
+ *
+ * 旧实现在每个回填成功的会话后面 `await hydrateSessionLog(sessionId)`，注释写着
+ * "读路径立刻就能合并出完整历史"。但对**从未被打开过**的会话，这个合并毫无收益：
+ * 回填写入的每一行都来自 `listMessages`（索引），也就是说**索引本来就有这些行**，
+ * 不 hydrate 也能读到同一个集合；而代价是把整份日志正文常驻渲染进程
+ * （每次启动最多 `DEFAULT_BACKFILL_SWEEP_MAX` 份、每份可达几百 MB）。
+ *
+ * 现在：
+ * - 从未读过（`pending` / `failed`）⇒ **不 hydrate**（读者进入会话时由既有
+ *   `store.loadMessages → ensureSessionLogHydrated` 路径按需读）；
+ * - 已经被读者 hydrate 过（用户正开着它）⇒ 刷新一次（它本来就在内存里，不新增驻留）；
+ * - `hydrateLogMirror: true` ⇒ 旧行为（显式要求预热，留给测试/工具）。
+ *
  * @returns `backfilled` = 本次回填的消息数；`skippedUnreadable` = 因镜像没就绪而**没回填**的会话数
  */
 export async function backfillAllSessions(
-  opts: { mirrorWaitMs?: number; maxSessions?: number } = {},
+  opts: { mirrorWaitMs?: number; maxSessions?: number; hydrateLogMirror?: boolean } = {},
 ): Promise<{ backfilled: number; skippedUnreadable: number; deferredSessions: number }> {
   // 第 17 轮（L4）：原来的 `await initDatabase()` 已删 —— 它的唯一作用是"确保旧库存在"，
   // 而新架构下旧库刻意不加载（那次调用只会把 sql.js 拖进渲染进程）。
@@ -237,8 +259,25 @@ export async function backfillAllSessions(
       await rebuildSessionFts(sessionId); // 索引与日志对齐（含孤儿清理与补齐）
       await flushSessionLogWrites(); // 先把在途追加写完，避免重复回填
       total += await backfillSessionLog(sessionId, messages);
-      // 回填后把日志读进内存镜像，读路径立刻就能合并出完整历史
-      await hydrateSessionLog(sessionId);
+      /**
+       * WS4：**只在两种情况下**把日志读回内存镜像（见函数头的长注释）：
+       * - 调用方显式要求（`hydrateLogMirror: true`，旧行为）；
+       * - 这个会话**已经被读者 hydrate 过**（镜像本来就在内存里，刷新不新增驻留）。
+       *
+       * 从未打开过的会话保持 `pending`：读者进会话时按需读，启动维护不留全文。
+       * 回填契约不变：写进日志的行本来就都在索引里（`messages` 来自 `listMessages`）。
+       */
+      if (opts.hydrateLogMirror === true || sessionLogReadState(sessionId) === "hydrated") {
+        await hydrateSessionLog(sessionId);
+      } else if (sessionLogReadState(sessionId) === "failed") {
+        /**
+         * 回填**刚刚写成功**（`backfillSessionLog` 里的 `durableMessageIds` 读得出来），
+         * 说明这个会话先前那次"读失败"可能已经过时（IPC/权限瞬时故障）。
+         * 只**清掉定论标记**，让读者下次进入会话时按需重读；**不在这里 hydrate**
+         * —— 否则又变成"启动维护为了修一个失败标记把正文读进内存"。
+         */
+        releaseSessionLogCache(sessionId, "回填成功后重置可能过时的读失败标记");
+      }
     } catch (e) {
       console.warn(`[SessionLog] 会话 ${sessionId} 回填失败（跳过）:`, e);
     }
@@ -288,7 +327,18 @@ export async function countSessionLogs(): Promise<number> {
  *
  * @returns 重建的会话数与消息数（`skippedDeleted` = 因**会话墓碑**被跳过的会话数）
  */
-export async function rebuildIndexFromSessionLogs(sessionId?: string): Promise<{
+export async function rebuildIndexFromSessionLogs(
+  sessionId?: string,
+  /**
+   * WS4（2026-12）：`refreshMirror` 默认 `true`（保持既有行为）。
+   *
+   * **启动维护的两条重建路径都传 `false`**（崩溃自愈的全量重建 / 索引落后修复）：
+   * 重建只写索引、不改日志，所以**不需要**把重建后的会话正文再读进
+   * `cachedLogMessages`（日志本身没被重建改动，镜像若已存在仍是它的正确投影；
+   * 若不存在，更不该为了修复索引而把整份正文驻留）。
+   */
+  options: { refreshMirror?: boolean } = {},
+): Promise<{
   sessions: number;
   messages: number;
   /** 因"日志里有会话墓碑"被跳过的会话数（B-1：跳过必须**如实计数并上报**，不能静默） */
@@ -512,8 +562,11 @@ export async function rebuildIndexFromSessionLogs(sessionId?: string): Promise<{
         typeof r?.messages === "number" && r.messages > 0
           ? r.messages
           : batches.reduce((n, b) => n + b.messages.length, 0);
-      // 重建后把镜像换成新数据（否则镜像里还是崩溃前的旧集合）
-      for (const b of batches) await hydrateSessionLog(b.id);
+      // 重建后把镜像换成新数据（否则镜像里还是崩溃前的旧集合）。
+      // WS4：启动维护的两条重建路径都传 `refreshMirror:false` —— 不把正文读回渲染进程。
+      if (options.refreshMirror !== false) {
+        for (const b of batches) await hydrateSessionLog(b.id);
+      }
       if (out.messages > 0) {
         console.log(
           `[Database] 索引已从权威日志重建（Rust 单事务）：${out.sessions} 个会话 / ${out.messages} 条消息` +
@@ -550,9 +603,23 @@ export async function rebuildIndexFromSessionLogs(sessionId?: string): Promise<{
 
 /**
  * 压缩膨胀的追加日志（第 79 波收尾项）：对行数明显多于"唯一消息数"的会话重写日志。
- * 幂等、失败保留原文件；压缩后再 hydrate 一次，保证内存镜像同步。
+ * 幂等、失败保留原文件。
+ *
+ * ## WS4（2026-12）：压缩之后**不再无条件** hydrate
+ *
+ * 旧实现在每次压缩成功后 `await hydrateSessionLog(sessionId)`，注释写着"保证内存镜像同步"。
+ * 但启动维护会遍历**所有** >256KB 的日志（本机曾出现几百个会话），于是这一句会把
+ * **每一份被压缩日志的完整正文**读进渲染进程并常驻 —— 比回填那 8 份更重，
+ * 而且对被压缩的会话通常**没有任何读者**（用户根本没打开它）。
+ *
+ * 现在与 `backfillAllSessions` 同一条规则：
+ * - 该会话**已经被读者 hydrate 过** ⇒ 刷新镜像（压缩改写了文件，旧镜像会陈旧）；
+ * - 从未读过（`pending` / `failed`）⇒ **不 hydrate**（下次进入会话时按需读压缩后的文件）；
+ * - `hydrateLogMirror: true` ⇒ 旧行为（显式要求预热，留给测试/工具）。
  */
-export async function compactOversizedSessionLogs(): Promise<{ compactedSessions: number; linesSaved: number }> {
+export async function compactOversizedSessionLogs(
+  opts: { hydrateLogMirror?: boolean } = {},
+): Promise<{ compactedSessions: number; linesSaved: number }> {
   const out = { compactedSessions: 0, linesSaved: 0 };
   // 只碰 >256KB 的日志：600+ 个小文件逐个 stat/读窗正是启动维护慢的主因之一。
   const MIN_BYTES = 256 * 1024;
@@ -565,7 +632,13 @@ export async function compactOversizedSessionLogs(): Promise<{ compactedSessions
       if (result.compacted) {
         out.compactedSessions++;
         out.linesSaved += result.linesBefore - result.linesAfter;
-        await hydrateSessionLog(sessionId); // 镜像跟着换成压缩后的版本
+        /**
+         * WS4：只在"本来就有镜像"或调用方显式要求时刷新；不为了压缩把整份日志
+         * 读进渲染进程（见函数头的长注释）。
+         */
+        if (opts.hydrateLogMirror === true || sessionLogReadState(sessionId) === "hydrated") {
+          await hydrateSessionLog(sessionId);
+        }
       }
     } catch (e) {
       console.warn(`[SessionLog] 会话 ${sessionId} 日志压缩失败（跳过）:`, e);

@@ -43,7 +43,7 @@ describe("外置附件缓存 —— 必须有界", () => {
   it("ATT-1: 超过预算时逐出最久未使用的（且总字节不超预算）", async () => {
     const stats = mod.externalContentCacheStats();
     const budget = stats.budgetBytes;
-    // 造 5 份"各占预算 40%"的内容 → 只能留住 2 份
+    // 造 5 份"各占预算 40% 字节"的内容（记账口径 `length*2`）→ 同一时刻只能留住一份
     const each = Math.floor(budget * 0.4);
     const paths = ["p1", "p2", "p3", "p4", "p5"];
     for (const p of paths) files.set(p, "a".repeat(each));
@@ -61,7 +61,11 @@ describe("外置附件缓存 —— 必须有界", () => {
 
   it("ATT-2: 命中会把该条移到'最新使用'（LRU 语义）", async () => {
     const budget = mod.externalContentCacheStats().budgetBytes;
-    const each = Math.floor(budget * 0.4);
+    /**
+     * ⚠️ WS4：记账口径是 `content.length * 2`（UTF-16 上界），所以字符数只取预算的 22.5%：
+     * 两份 = 90% 预算（装得下）、三份 = 135%（必然逐出一份）。
+     */
+    const each = Math.floor(budget * 0.225);
     for (const p of ["a", "b", "c"]) files.set(p, "x".repeat(each));
 
     await mod.warmExternalContent("a");
@@ -106,5 +110,22 @@ describe("外置附件缓存 —— 必须有界", () => {
     const second = mod.externalContentCacheStats().bytes;
 
     expect(second, "重复预热同一条不该让占用翻倍").toBe(first);
+  });
+
+  it("ATT-5: `clearExternalContentCache` 把占用与逐出计数一起归零（清空是完整动作）", async () => {
+    const budget = mod.externalContentCacheStats().budgetBytes;
+    const each = Math.floor(budget * 0.4);
+    for (const p of ["c1", "c2", "c3"]) files.set(p, "y".repeat(each));
+    for (const p of ["c1", "c2", "c3"]) await mod.warmExternalContent(p);
+    expect(mod.externalContentCacheStats().evictions, "夹具前提：超过预算发生过逐出").toBeGreaterThan(0);
+
+    mod.clearExternalContentCache();
+
+    expect(mod.externalContentCacheStats()).toEqual({
+      entries: 0,
+      bytes: 0,
+      evictions: 0,
+      budgetBytes: budget,
+    });
   });
 });

@@ -64,9 +64,9 @@ function makeMessage(id: string, content: string, timestamp: number): Message {
   return { id, role: "user", content, timestamp, status: "done" };
 }
 
-/** A 会话的历史：30 条（> loadMessages 的 INITIAL_LIMIT=10，于是能触发 loadMoreMessages） */
+/** A 会话的历史：120 条（> 首屏页 50，于是能触发 loadMoreMessages） */
 const aHistory = (): Message[] =>
-  Array.from({ length: 30 }, (_, i) => makeMessage(`a-${i + 1}`, `A 的第 ${i + 1} 条`, 1_000 + i));
+  Array.from({ length: 120 }, (_, i) => makeMessage(`a-${i + 1}`, `A 的第 ${i + 1} 条`, 1_000 + i));
 
 /** B 会话的历史：1 条 */
 const bHistory = (): Message[] => [makeMessage("b-1", "B 的唯一一条", 5_000)];
@@ -114,11 +114,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("P0-1 跨会话污染：saveMessages 必须按归属拒绝", () => {
-  it("SO-1: loadedSessionId=A 时，无 explicit 的 saveMessages(\"B\") 不写一条，并如实上报（不静默）", () => {
-    useAppStore.getState().loadMessages(SESSION_A);
+  it("SO-1: loadedSessionId=A 时，无 explicit 的 saveMessages(\"B\") 不写一条，并如实上报（不静默）", async () => {
+    await useAppStore.getState().loadMessages(SESSION_A);
     expect(useAppStore.getState().loadedSessionId, "前置：A 已加载").toBe(SESSION_A);
-    expect(useAppStore.getState().messages.map((m) => m.id), "前置：列表是 A 的").toEqual(
-      aHistory().slice(20).map((m) => m.id),
+    expect(useAppStore.getState().messages.map((m) => m.id), "前置：列表是 A 的尾部窗口").toEqual(
+      aHistory().slice(-50).map((m) => m.id),
     );
 
     const bRowsBefore = indexedRows(SESSION_B);
@@ -148,8 +148,8 @@ describe("P0-1 跨会话污染：saveMessages 必须按归属拒绝", () => {
     expect(entry.lastMessage).toContain(SESSION_B);
   });
 
-  it("SO-2: 带 explicit 的 saveMessages(\"B\", list) 照写，且不上报失败（后台会话的正路）", () => {
-    useAppStore.getState().loadMessages(SESSION_A);
+  it("SO-2: 带 explicit 的 saveMessages(\"B\", list) 照写，且不上报失败（后台会话的正路）", async () => {
+    await useAppStore.getState().loadMessages(SESSION_A);
 
     const bRowsBefore = indexedRows(SESSION_B);
     const explicit = [
@@ -171,26 +171,27 @@ describe("P0-1 跨会话污染：saveMessages 必须按归属拒绝", () => {
 });
 
 describe("P0-2 loadMoreMessages 的 300ms 回调必须校验会话", () => {
-  it("SO-3: 回调期间切到 B → 不得把 A 的历史拼进 messages，且 isLoadingMore 归 false", () => {
-    useAppStore.getState().loadMessages(SESSION_A);
+  it("SO-3: 回调期间切到 B → 不得把 A 的历史拼进 messages，且 isLoadingMore 归 false", async () => {
+    await useAppStore.getState().loadMessages(SESSION_A);
     expect(useAppStore.getState().hasMoreMessages, "前置：A 还有更早的历史").toBe(true);
 
     /*
      * ⚠️ 假计时器必须**在**调用 `loadMoreMessages` 之前装上：
-     * 那个 300ms 回调的 timer 是在调用里创建的，先调用再装假计时器只会拿到一个
+     * 那个 300ms 延迟的 timer 是在调用里创建的，先调用再装假计时器只会拿到一个
      * 已经排进真实事件循环的 timer（测试同步跑完，回调根本不会触发 → 用例假绿）。
      */
     vi.useFakeTimers();
     try {
-      useAppStore.getState().loadMoreMessages(SESSION_A, 20);
+      const more = useAppStore.getState().loadMoreMessages(SESSION_A, 20);
       expect(useAppStore.getState().isLoadingMore, "前置：翻页中").toBe(true);
 
-      // 用户在 300ms 窗口内切到了 B
-      useAppStore.getState().loadMessages(SESSION_B);
-      expect(useAppStore.getState().messages.map((m) => m.id), "前置：列表已是 B 的").toEqual(["b-1"]);
+      // 用户在 300ms 窗口内切到了 B（分页读是异步的：一起等它落定）
+      const switched = useAppStore.getState().loadMessages(SESSION_B);
+      expect(useAppStore.getState().loadedSessionId, "前置：归属已切成 B").toBe(SESSION_B);
 
-      // 让排队的那次回调触发
-      vi.advanceTimersByTime(500);
+      // 让排队的那次回调触发，并等两边的分页读都落定
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all([more, switched]);
     } finally {
       vi.useRealTimers();
     }

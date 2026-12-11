@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useImperativeHandle } from "react";
 import { useAppStore, MessageAttachment, type Message } from "../store";
 import { useProjectStore } from "../core/store";
 import { mergeAssistantGroup } from "./assistant-group-merge";
@@ -16,7 +16,7 @@ import { getContextManager } from "../core/context/context";
 import { segmentDividerAnchors, segmentDiagnostics } from "../core/storage/thread-history";
 import { useStableMessageHandlers } from "./useStableMessageHandlers";
 import { computeHasAssistantAfter } from "../core/ui/message-suffix";
-import { computeVirtualWindow } from "../core/ui/virtual-window";
+import { computeVirtualWindow, estimateMessageHeight, captureScrollAnchor, computeOffsets, scrollTopForAnchor, type ScrollAnchor, type VirtualWindow } from "../core/ui/virtual-window";
 import { isMachineInjectedMessage } from "../core/storage/session";
 import { ContinueBar } from "./ContinueBar";
 import { GoalModeBar } from "./GoalModeBar";
@@ -29,8 +29,8 @@ import { AgentPanel } from "./AgentPanel";
 import { AgentDetail } from "./AgentDetail";
 import { SnapshotPanel } from "./SnapshotPanel";
 import { ContextMonitor } from "./ContextMonitor";
-import { readContextHistory } from "../core/storage/context-history";
-import { warmSessionMessageMirror } from "../core/storage/message";
+import { FullHistoryPanel } from "./FullHistoryPanel";
+import { warmSessionMessageCounts } from "../core/storage/message";
 import { WaterLevelBanner } from "./WaterLevelBanner";
 import { SandboxAllowPrompt } from "./SandboxAllowPrompt";
 import { SideSessionPanel } from "./SideSessionPanel";
@@ -162,7 +162,288 @@ function segmentEpochsOn(): boolean {
   }
 }
 
+/**
+ * 一条可见渲染块（单条消息，或 unified 模式下合并后的 assistant 组）。
+ *
+ * 所有渲染标记在 `chatBlocks` 里**一次算完**（见 ChatPanel 内的 useMemo）：
+ * 虚拟列表每滚一下只切片 + 渲染可视区，不再回算回合边界。
+ */
+interface ChatBlock {
+  msg: Message;
+  /** 在 displayMessages（已过滤机器提醒）里的下标：MessageBubble 的 `index` 用它 */
+  origIndex: number;
+  /** 合并组最后一员在 displayMessages 里的下标（未合并 = undefined） */
+  groupLastIdx?: number;
+  /** 本回合最后一条 assistant */
+  isLastInTurn: boolean;
+  /** 整列里还有没有更晚的 assistant（最新一条不折叠） */
+  isLatestMessage: boolean;
+  /** 本条结束了一个 Q&A 回合（下一条是用户消息，或整列到头） */
+  isTurnEnd: boolean;
+  /** 本回合里有 assistant 回应（"任务完成"徽章的前提） */
+  isTurnWithResponse: boolean;
+  /** 本回合末尾停在未验证提醒且没有回应 ⇒ 显示"待验证" */
+  turnHasUnverifiedNudge: boolean;
+  /** 是不是整列最后一块（入场动画只给它） */
+  isLatestBlock: boolean;
+  /** 在 store 的**有界窗口**里的下标（分叉/重发/编辑用它；App 侧同口径） */
+  storeIndex: number;
+}
+
+interface VirtualChatListHandle {
+  /**
+   * 把一个（可能**还没挂载**的）块滚进视口；返回 `false` = 它不在这段窗口里
+   * （调用方据此退回 DOM 查找，绝不假装"跳转成功"）。
+   */
+  scrollToBlockId: (messageId: string) => boolean;
+}
+
+/** 少于这个块数就整列渲染：小会话不值得为虚拟化引入留白（也让组件测试保持原样） */
+const CHAT_VIRTUALIZE_THRESHOLD = 30;
+/** 可视区上下各多挂几块，滚动/测量时不至于露出空白 */
+const CHAT_VIRTUALIZE_OVERSCAN = 6;
+
+interface VirtualChatListProps {
+  blocks: ChatBlock[];
+  /** `.chat-body`（真正的滚动容器）：可视窗口按它的 clientHeight 计算 */
+  scrollerRef: React.RefObject<HTMLDivElement | null>;
+  /** 会话切换：高度缓存与锚点必须重置，否则会拿上一个会话的高度算留白 */
+  sessionKey: string;
+  renderBlock: (block: ChatBlock) => React.ReactNode;
+}
+
+/**
+ * 有界窗口内的虚拟列表。
+ *
+ * ## 为什么滚动状态住在这里（而不是 ChatPanel）
+ *
+ * 改前 `chatScrollTop` 是 ChatPanel 的 state：每滚一下整列（最多上百条消息、
+ * 每条都要重算回合边界/合并组）跟着重渲染。现在滚动 → 本组件 setState →
+ * 只重建**可视区附近**这几十块；ChatPanel 与 `chatBlocks` 都不参与。
+ *
+ * 高度 = 已测量（wrapper `offsetHeight`）+ 容器的行间距（`gap`，一次测量）。
+ * 留白、偏移、锚点全部从这一份 `heights` 算出来 —— 三者同源，滚到哪都不会出现"空窗"。
+ */
+const VirtualChatList = React.forwardRef<VirtualChatListHandle, VirtualChatListProps>(
+  function VirtualChatList({ blocks, scrollerRef, sessionKey, renderBlock }, ref) {
+    /** 已测量的块高度（不含容器行间距；model 高度在下面统一 + gapPx） */
+    const heightsRef = useRef(new Map<string, number>());
+    const [measureTick, setMeasureTick] = useState(0);
+    const [scrollTick, setScrollTick] = useState(0);
+    const [viewportHeight, setViewportHeight] = useState(0);
+    /** `.messages-container` 的 row-gap：flex 间距不在 wrapper 高度里，必须计入 model */
+    const [gapPx, setGapPx] = useState(0);
+    const scrollTopRef = useRef(Number.MAX_SAFE_INTEGER);
+    const heightsMirrorRef = useRef<number[]>([]);
+    const indexByIdRef = useRef(new Map<string, number>());
+    const virtualWindowRef = useRef<VirtualWindow | null>(null);
+    const anchorRef = useRef<ScrollAnchor | null>(null);
+    const prevFirstIdRef = useRef<string | null>(null);
+    const prevLenRef = useRef(0);
+    const measureRefs = useRef(new Map<string, (el: HTMLElement | null) => void>());
+    const observersRef = useRef(new Map<string, ResizeObserver>());
+
+    const estimates = useMemo(() => blocks.map((b) => estimateMessageHeight(b.msg)), [blocks]);
+    const heights = useMemo(() => {
+      void measureTick;
+      return blocks.map((b, i) => {
+        const measured = heightsRef.current.get(b.msg.id);
+        return (measured && measured > 0 ? measured : estimates[i]) + gapPx;
+      });
+    }, [blocks, estimates, measureTick, gapPx]);
+    const virtualize = blocks.length > CHAT_VIRTUALIZE_THRESHOLD;
+    const virt: VirtualWindow = virtualize
+      ? computeVirtualWindow(heights, scrollTopRef.current, viewportHeight, CHAT_VIRTUALIZE_OVERSCAN)
+      : { start: 0, end: blocks.length, top: 0, bottom: 0, totalHeight: 0 };
+    virtualWindowRef.current = virt;
+
+    /** 视口上方那块被测量修正时，把它相对估算的差值补回 scrollTop（否则可见内容会跳） */
+    const applyHeight = (id: string, next: number) => {
+      if (!Number.isFinite(next) || next <= 0) return;
+      const prev = heightsRef.current.get(id) ?? 0;
+      if (Math.abs(prev - next) <= 1) return;
+      heightsRef.current.set(id, next);
+      const idx = indexByIdRef.current.get(id);
+      const win = virtualWindowRef.current;
+      const el = scrollerRef.current;
+      if (idx !== undefined && win && el && idx < win.start && prev > 0) {
+        el.scrollTop += next - prev;
+        scrollTopRef.current = el.scrollTop;
+      }
+      setMeasureTick((v) => v + 1);
+    };
+
+    const measureBlock = (id: string): ((el: HTMLElement | null) => void) => {
+      let cb = measureRefs.current.get(id);
+      if (cb) return cb;
+      cb = (el: HTMLElement | null) => {
+        if (!el) {
+          const ro = observersRef.current.get(id);
+          ro?.disconnect();
+          observersRef.current.delete(id);
+          return;
+        }
+        applyHeight(id, el.offsetHeight);
+        if (typeof ResizeObserver === "undefined" || observersRef.current.has(id)) return;
+        const ro = new ResizeObserver(() => applyHeight(id, el.offsetHeight));
+        ro.observe(el);
+        observersRef.current.set(id, ro);
+      };
+      measureRefs.current.set(id, cb);
+      return cb;
+    };
+
+    useImperativeHandle(ref, () => ({
+      scrollToBlockId(messageId: string) {
+        const index = indexByIdRef.current.get(messageId) ?? -1;
+        const el = scrollerRef.current;
+        if (index < 0 || !el) return false;
+        const top = Math.max(0, computeOffsets(heights)[index] - 12);
+        el.scrollTop = top;
+        scrollTopRef.current = el.scrollTop;
+        setScrollTick((t) => t + 1);
+        return true;
+      },
+    }));
+
+    // 会话切换：高度缓存/锚点清零，并回到"最新"（窗口是尾部一页，用户进来先看最新）
+    useLayoutEffect(() => {
+      heightsRef.current.clear();
+      anchorRef.current = null;
+      prevFirstIdRef.current = null;
+      prevLenRef.current = 0;
+      const el = scrollerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        scrollTopRef.current = el.scrollTop > 0 ? el.scrollTop : Number.MAX_SAFE_INTEGER;
+      } else {
+        scrollTopRef.current = Number.MAX_SAFE_INTEGER;
+      }
+      setMeasureTick((v) => v + 1);
+      setScrollTick((v) => v + 1);
+    }, [sessionKey, scrollerRef]);
+
+    // 视口高度（`.chat-body` 的 clientHeight）——隐藏面板/未布局时是 0 ⇒ 虚拟窗口 fail-open
+    useEffect(() => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      const update = () => setViewportHeight(el.clientHeight || 0);
+      update();
+      if (typeof ResizeObserver === "undefined") return;
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [scrollerRef, sessionKey]);
+
+    // 容器行间距：只在会话切换/挂载时量一次（`getComputedStyle` 不便宜，别放进滚动路径）
+    useLayoutEffect(() => {
+      const container = scrollerRef.current?.querySelector<HTMLElement>(".messages-container")
+        ?? scrollerRef.current?.firstElementChild as HTMLElement | null;
+      let next = 0;
+      try {
+        const style = container ? getComputedStyle(container) : null;
+        const raw = style?.rowGap || style?.gap || "";
+        const parsed = Number.parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed > 0) next = parsed;
+      } catch {
+        next = 0;
+      }
+      setGapPx((prev) => (Math.abs(prev - next) > 0.5 ? next : prev));
+    }, [sessionKey, scrollerRef]);
+
+    // 滚动：rAF 合并成一次重渲染。滚动状态只活在本组件里，ChatPanel 不参与。
+    useEffect(() => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      let raf = 0;
+      const onScroll = () => {
+        scrollTopRef.current = el.scrollTop;
+        anchorRef.current = captureScrollAnchor(heightsMirrorRef.current, el.scrollTop, el.clientHeight);
+        if (raf) return;
+        const run = () => { raf = 0; setScrollTick((t) => t + 1); };
+        raf = typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(run)
+          : (setTimeout(run, 16) as unknown as number);
+      };
+      el.addEventListener("scroll", onScroll, { passive: true });
+      return () => {
+        el.removeEventListener("scroll", onScroll);
+        if (!raf) return;
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+        else clearTimeout(raf as unknown as ReturnType<typeof setTimeout>);
+      };
+    }, [scrollerRef, sessionKey]);
+
+    /**
+     * 前插锚点 + 首块/高度镜像维护。
+     *
+     * ⚠️ 刻意**没有依赖数组**：每次提交（滚动、测量、折叠状态、新消息）都要维护锚点。
+     * 代价是一次 ≤200 项的扫描；收益是这些事一件都不需要 ChatPanel 重渲染。
+     */
+    useLayoutEffect(() => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      const ids = blocks.map((b) => b.msg.id);
+      const firstId = ids[0] ?? null;
+      const prevFirst = prevFirstIdRef.current;
+      const prevLen = prevLenRef.current;
+      const indexOfPrevFirst = prevFirst ? ids.indexOf(prevFirst) : -1;
+      /**
+       * "首块换了、原首块还在" = 向上翻页**前插**。
+       * 翻页前捕获的锚点（index+delta）在旧下标里；前插了 `shift` 块后，
+       * 同一条内容的新位置 = 新 heights 坐标里的 `index + shift`。
+       */
+      const prepended = virtualize && firstId !== null && prevFirst !== null && firstId !== prevFirst;
+      const anchor = anchorRef.current;
+      if (prepended && anchor) {
+        const shift = indexOfPrevFirst >= 0 ? indexOfPrevFirst : Math.max(0, blocks.length - prevLen);
+        const top = scrollTopForAnchor(heights, { index: anchor.index + shift, delta: anchor.delta });
+        if (Math.abs(top - el.scrollTop) > 1) {
+          el.scrollTop = top;
+          scrollTopRef.current = el.scrollTop;
+          setScrollTick((t) => t + 1);
+        }
+      }
+      prevFirstIdRef.current = firstId;
+      prevLenRef.current = blocks.length;
+      heightsMirrorRef.current = heights;
+      indexByIdRef.current = new Map(ids.map((id, i) => [id, i]));
+      anchorRef.current = el.clientHeight > 0
+        ? captureScrollAnchor(heights, scrollTopRef.current, el.clientHeight)
+        : null;
+    });
+
+    if (!virtualize) {
+      return <>{blocks.map((block) => renderBlock(block))}</>;
+    }
+    /**
+     * 下留白还要补一个行间距：model 高度按"每块 + 一个 gap"计，而列表**末尾**
+     * 没有"最后一块之后的 gap"；不补的话滚到底会差 10px（最后一点内容够不到）。
+     */
+    const bottomSpacer = virt.bottom + (virt.end >= blocks.length ? gapPx : 0);
+    return (
+      <>
+        {/* 上留白 = 已滚过去的块高度（含行间距；首块时没有"块+间距"之前的间距） */}
+        {virt.top > 0 && <div aria-hidden="true" style={{ height: Math.max(0, virt.top - gapPx) }} />}
+        {blocks.slice(virt.start, virt.end).map((block) => (
+          <div
+            key={block.msg.id}
+            ref={measureBlock(block.msg.id)}
+            data-virtual-block="true"
+            data-block-id={block.msg.id}
+            style={{ display: "flex", flexDirection: "column", gap: "var(--space-5)", flex: "0 0 auto", minWidth: 0 }}
+          >
+            {renderBlock(block)}
+          </div>
+        ))}
+        {bottomSpacer > 0 && <div aria-hidden="true" style={{ height: bottomSpacer }} />}
+      </>
+    );
+  },
+);
+
 export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, sidebarOpen = true, onFork, onRegenerate, onEditAndResend, onEditAndRewind, onReEdit, sessionId, connected, model, onModelChange, mode = "cli", providerId = "mimo", collaborationMode = "default", onModeChange, projectPath, currentSessionId, onCitationClick, onSourceClick, notebookId }: ChatPanelProps) {
+
   const lang = useLang();
   /*
    * 第 6 轮：**逐字段选择**，不再 `useAppStore()` 整店订阅。
@@ -176,6 +457,7 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     messages, isStreaming, activeSessions, removeGeneratedFiles, hasMoreMessages, isLoadingMore,
     loadMoreMessages, stepProgress, streamStartTime, llmStatus, displayMode, setDisplayMode,
     guidanceMessages, removeGuidanceMessage, messagesReadUnavailable, messagesLoading, loadMoreReadUnavailable,
+    historyTotal, historyWindowTruncated,
   } = useAppStore(
     useShallow((s) => ({
       messages: s.messages,
@@ -195,6 +477,10 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
       messagesReadUnavailable: s.messagesReadUnavailable,
       messagesLoading: s.messagesLoading,
       loadMoreReadUnavailable: s.loadMoreReadUnavailable,
+      /** 会话真实条数（`messages.page` 的 total；`null` = 这次没读到，未知）——不是窗口长度 */
+      historyTotal: s.historyTotal,
+      /** 窗口因上限丢过历史 ⇒ 界面必须如实说明"只保留最近 N 条" */
+      historyWindowTruncated: s.historyWindowTruncated,
     })),
   );
   const { currentSession, currentProject } = useProjectStore(
@@ -218,78 +504,57 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set());
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
+  /** 真正的滚动容器（`.chat-body`）：虚拟列表要按它的 clientHeight 算可视区 */
+  const chatBodyRef = useRef<HTMLDivElement>(null);
+  /** 虚拟列表的 imperatives：搜索/跳转到**未挂载**的消息时按块的模型高度滚过去 */
+  const virtualListRef = useRef<VirtualChatListHandle | null>(null);
 
   // P0 (dsh-navbar 精选 pin): 会话变化时加载该会话精选列表
   const activeSessionId = sessionId || currentSession?.id || "";
   /**
-   * 主对话默认展示**完整时间线**；没有完整历史数据时回退到模型消息。
+   * ## WS3：主对话只渲染**有界窗口**（store 的 `messages`）
    *
-   * `readContextHistory` 是数据层投影（含旧 hidden 行）；只依赖消息数量/最后一条
-   * 的 id+长度，避免流式每个 token 都整读一次。
+   * 改前这里在每个 `messages` 变化时都调 `readContextHistory(activeSessionId)` ——
+   * 数据层把「时间线 + 模型视图」各读一遍（同步、整会话投影）。大会话（2 万条）
+   * 光这一条就足以把渲染进程推到 GB 级；这是 4.1GB OOM 的数据层根因之一。
+   *
+   * 现在：
+   * - `sourceMessages` 就是 store 用 `messages.page` 取的**尾部窗口**（首屏 50、上限 200），
+   *   向上翻页走 `loadMoreMessages` 的 keyset 游标（与完整历史同一个引擎契约）；
+   * - 完整历史（含被压缩的 hidden / 被索引裁剪的 trimmed 行）**只**在
+   *   `FullHistoryPanel` 里按页查看 —— 主对话不再持有一份"全量时间线"；
+   * - `historyTotal` / `historyWindowTruncated` 是"窗口不是全部"的**如实标记**，
+   *   界面据此说明"内存里只保留最近 N 条"，绝不把窗口长度冒充历史条数。
    */
-  const [historyMode, setHistoryMode] = useState<"full" | "model">("full");
-  const [chatScrollTop, setChatScrollTop] = useState(Number.MAX_SAFE_INTEGER);
-  const [chatViewportHeight, setChatViewportHeight] = useState(800);
-  const [historyRefresh, setHistoryRefresh] = useState(0);
-  /**
-   * 首屏镜像未就绪时先回退到 store 消息；镜像加载完成后必须再读一拍，
-   * 否则完整时间线会永远停在首屏那 10 条（真机冒烟抓到的缺陷）。
-   * 300ms/1500ms 两拍覆盖"索引镜像加载"与"日志 hydrate"两条异步链。
-   */
-  useEffect(() => {
-    if (!activeSessionId) return;
-    const t1 = setTimeout(() => setHistoryRefresh((v) => v + 1), 300);
-    const t2 = setTimeout(() => setHistoryRefresh((v) => v + 1), 1500);
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-    };
-  }, [activeSessionId, messagesLoading]);
+  const sourceMessages = messages;
+  const lastMessage = sourceMessages[sourceMessages.length - 1];
+  /** 窗口下标 → 消息：分叉/重发/编辑都用它（App 侧按 `useAppStore().messages` 解释下标） */
+  const storeIndexById = useMemo(
+    () => new Map(sourceMessages.map((m, i) => [m.id, i])),
+    [sourceMessages],
+  );
+  const [showFullHistory, setShowFullHistory] = useState(false);
 
   /**
-   * 会话切换/新建时预热消息镜像。
+   * 会话切换/新建时预热它的**消息计数**（`messages.count`，O(1)，不读正文）。
    *
-   * 只在启动时 warm 当时的 active session 不够：新会话的镜像永远不会被加载，
-   * `isHiddenStateAuthoritative` 持续 false ⇒ 水位条/自动压缩在当前进程里“永远未知”，
-   * 重启后才突然显示满。这里在 active session 变化时补一次；已加载时只是一次 touch。
+   * ## 为什么不是预热消息镜像（WS3/WS4 残余）
+   *
+   * 旧实现是 `warmSessionMessageMirror(activeSessionId)` → `RustMessageMirror.ensureLoaded`
+   * ——**每切一个会话就把该会话的整份索引（所有消息正文）读进渲染进程**。
+   * 大会话（真机 669 个会话 / 942 MB 库）光切换就能把渲染进程推到 GB 级，这正是 WS3/WS4
+   * 要消灭的 OOM 形态；而它当初存在的唯一理由是让 `isHiddenStateAuthoritative`/水位
+   * 知道隐藏状态 —— 那件事一次 `messages.count` 就够了。
+   *
+   * 现在：
+   * - 打开/切换会话**只**发一条 O(1) 的计数命令，整份正文只由**显式全量读者**
+   *   （分叉/导出/模型建上下文）按需读取；
+   * - `isHiddenStateAuthoritative` 由计数回答，水位读数再用计数当"集合是否完整"的校验和；
+   * - 计数读失败 ⇒ 状态 `failed`（未知），水位/压缩按未知处理，绝不退回"预热镜像"。
    */
   useEffect(() => {
-    warmSessionMessageMirror(activeSessionId);
+    void warmSessionMessageCounts(activeSessionId);
   }, [activeSessionId]);
-  useEffect(() => {
-    setChatScrollTop(Number.MAX_SAFE_INTEGER);
-  }, [activeSessionId, historyMode]);
-  useEffect(() => {
-    const el = messagesContainerRef.current?.parentElement;
-    if (!el) return;
-    const update = () => setChatViewportHeight(el.clientHeight || 800);
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [activeSessionId]);
-  const lastMessage = messages[messages.length - 1];
-  const historySnapshot = useMemo(() => {
-    if (!activeSessionId) return { timeline: [] as Message[], model: [] as Message[], modelCount: 0 };
-    try {
-      return readContextHistory(activeSessionId);
-    } catch {
-      return { timeline: [] as Message[], model: [] as Message[], modelCount: 0 };
-    }
-  }, [activeSessionId, messages.length, lastMessage?.id, lastMessage?.status, historyRefresh]);
-  const timelineBase = historySnapshot.timeline.length > 0 ? historySnapshot.timeline : messages;
-  const timelineMessages = useMemo(() => {
-    if (!lastMessage || timelineBase.length === 0) return timelineBase;
-    const idx = timelineBase.findIndex((m) => m.id === lastMessage.id);
-    if (idx < 0) return [...timelineBase, lastMessage];
-    const copy = timelineBase.slice();
-    copy[idx] = lastMessage;
-    return copy;
-  }, [timelineBase, lastMessage?.id, lastMessage?.content, lastMessage?.status]);
-  const modelMessages = historySnapshot.timeline.length > 0 ? historySnapshot.model : messages;
-  const sourceMessages = historyMode === "full" ? timelineMessages : modelMessages;
-  const modelIndexById = useMemo(() => new Map(modelMessages.map((m, i) => [m.id, i])), [modelMessages]);
   useEffect(() => {
     if (!activeSessionId) { setPinnedIds(new Set()); return; }
     setPinnedIds(new Set(listPinnedIds(activeSessionId)));
@@ -566,6 +831,7 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     setShowTrajectoryPanel(false);
     setShowGitPanel(false);
     setShowSearch(false);
+    setShowFullHistory(false);
     setShowQuickPhrase(false);
     setShowDraftPicker(false);
     setShowTitleDropdown(false);
@@ -591,10 +857,11 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     try { return new Set(getSettingJSON<string[]>("codem-quick-access-favorites", [])); } catch { return new Set(); }
   });
 
-  // Auto-scroll to bottom only on initial load or new messages (not when loading history)
+  // Auto-scroll to bottom only on initial load or new messages (not when loading older pages)
   const prevMessagesLenRef = useRef(0);
+  const prevFirstMessageIdRef = useRef<string | null>(null);
+  const prevLastMessageIdRef = useRef<string | null>(null);
   const isInitialLoadRef = useRef(true);
-  const loadingHistoryRef = useRef(false);
   /*
    * 流式滚动的两个标记（2026-10-18，对标滚动物理学）：
    * - `lastUserScrollAtRef`：用户**主动**滚动/按键的时间点。流式追加时若距它 ≤150ms 就不抢视口，
@@ -628,30 +895,36 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
   }, []);
 
   useEffect(() => {
+    const firstId = messages[0]?.id ?? null;
+    const lastId = messages[messages.length - 1]?.id ?? null;
+    const prevFirstId = prevFirstMessageIdRef.current;
+    const prevLastId = prevLastMessageIdRef.current;
+    const prevLen = prevMessagesLenRef.current;
+    /**
+     * 「向上翻页**前插**」与「流式**追加**」必须分开：
+     * - 前插（首条变了、原首条还在）⇒ 阅读位置由虚拟列表用锚点保住，这里绝不抢视口；
+     * - 追加（末条变了、原末条还在）⇒ 只有用户在看最新时才跟到底。
+     *
+     * 用"旧末条是否还在"判追加（而不是 `length > prevLen`）：窗口到上限后会
+     * 一边加新行一边丢最旧行，长度不再增长，但用户仍需要跟到底。
+     */
+    const appended =
+      lastId !== null && prevLastId !== null && lastId !== prevLastId &&
+      messages.some((m) => m.id === prevLastId);
+    const prepended =
+      firstId !== null && prevFirstId !== null && firstId !== prevFirstId &&
+      messages.some((m) => m.id === prevFirstId);
+
     if (isInitialLoadRef.current && messages.length > 0) {
       isInitialLoadRef.current = false;
       prevMessagesLenRef.current = messages.length;
+      prevFirstMessageIdRef.current = firstId;
+      prevLastMessageIdRef.current = lastId;
       setTimeout(() => messagesEndRef.current?.scrollIntoView(), 100);
-    } else if (loadingHistoryRef.current) {
-      // After loading history, maintain scroll position so user can continue
-      // scrolling up to load more. Save the scroll height before the new
-      // messages were prepended, then restore the offset.
-      loadingHistoryRef.current = false;
-      prevMessagesLenRef.current = messages.length;
-      setTimeout(() => {
-        const container = messagesContainerRef.current;
-        const scrollContainer = container?.parentElement as HTMLElement | null;
-        if (scrollContainer) {
-          // Keep scroll position near the top where user was reading.
-          // Offset by ~300px so the "load more" indicator is just out of view
-          // and there's content above for the next scroll-up trigger.
-          const targetTop = 300;
-          if (scrollContainer.scrollTop < targetTop) {
-            scrollContainer.scrollTop = targetTop;
-          }
-        }
-      }, 50);
-    } else if (messages.length > prevMessagesLenRef.current) {
+      return;
+    }
+
+    if (appended && !prepended && messages.length >= prevLen - 1) {
       // 只在"用户在看最新"时自动跟到底；用户滚开就让未读提示条去提示。
       // 额外两条（2026-10-18）：① 用户刚滚过（≤150ms）不抢视口；② 流式期用 auto 瞬时对齐，
       // 避免 smooth 动画与 token 追加互相拉扯。判定逻辑在 `core/ui/scroll-pinning.ts`（判据 SCROLLPIN-*）。
@@ -674,8 +947,10 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
           messagesEndRef.current?.scrollIntoView();
         }
       }
-      prevMessagesLenRef.current = messages.length;
     }
+    prevMessagesLenRef.current = messages.length;
+    prevFirstMessageIdRef.current = firstId;
+    prevLastMessageIdRef.current = lastId;
   }, [messages, isStreaming]);
 
   // When streaming ends (task complete), scroll to the latest assistant answer
@@ -719,7 +994,8 @@ setStepTooltipLocked(false);
   useEffect(() => {
     isInitialLoadRef.current = true;
     prevMessagesLenRef.current = 0;
-    loadingHistoryRef.current = false;
+    prevFirstMessageIdRef.current = null;
+    prevLastMessageIdRef.current = null;
   }, [currentSession?.id]);
 
   // P2: Load quick phrases on mount
@@ -761,10 +1037,15 @@ setStepTooltipLocked(false);
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
         // Use larger threshold (200px) so user can keep scrolling up to trigger
-        // consecutive loads without needing to scroll back down first
-        if (scrollContainer.scrollTop < 200 && historyMode === "model" && hasMoreMessages && !isLoadingMore) {
-          loadingHistoryRef.current = true;
-          loadMoreMessages(currentSession?.id || "", 20);
+        // consecutive loads without needing to scroll back down first.
+        if (
+          scrollContainer.scrollTop < 200 &&
+          hasMoreMessages &&
+          !isLoadingMore &&
+          // 上次翻页"读不到"时不自动重试（会在滚动里刷失败）；重试由提示条的按钮触发
+          !loadMoreReadUnavailable
+        ) {
+          loadMoreMessages(activeSessionId, 20);
         }
       }, 150);
     };
@@ -774,7 +1055,7 @@ setStepTooltipLocked(false);
       scrollContainer.removeEventListener("scroll", handleScroll);
       if (scrollTimer) clearTimeout(scrollTimer);
     };
-  }, [historyMode, hasMoreMessages, isLoadingMore, loadMoreMessages, currentSession?.id]);
+  }, [activeSessionId, hasMoreMessages, isLoadingMore, loadMoreReadUnavailable, loadMoreMessages]);
 
   // Subscribe to SubagentRuntime updates — DSH-style 事件驱动
   // 对标 DSH ctx.subagents — 替代旧 SubagentManager
@@ -889,18 +1170,25 @@ setStepTooltipLocked(false);
     if (!container) return;
     const scroller = container.parentElement as HTMLElement | null;
     if (!scroller) return;
+    /** Unified mode 把连续 assistant 合成一个气泡，气泡的 data-message-id 是**组首** */
+    const groupRootId = (id: string): string | null => {
+      const idx = messages.findIndex((m) => m.id === id);
+      if (idx < 0) return null;
+      let rootIdx = idx;
+      while (rootIdx > 0 && messages[rootIdx - 1].role === "assistant") rootIdx -= 1;
+      return messages[rootIdx].id;
+    };
     let el = container.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
     if (!el) {
-      // Unified mode merges consecutive assistant messages into ONE bubble whose
-      // data-message-id is the FIRST assistant message of the group. If the match
-      // is a later member of such a group, walk back to the group root so the
-      // jump still lands on the bubble that actually contains the matched text.
-      const idx = messages.findIndex((m) => m.id === messageId);
-      if (idx >= 0) {
-        let rootIdx = idx;
-        while (rootIdx > 0 && messages[rootIdx - 1].role === "assistant") rootIdx -= 1;
-        el = container.querySelector<HTMLElement>(`[data-message-id="${messages[rootIdx].id}"]`);
-      }
+      // 合并组里的后续成员：跳到组首那个气泡（它才真正包含命中的文字）
+      const rootId = groupRootId(messageId);
+      if (rootId) el = container.querySelector<HTMLElement>(`[data-message-id="${rootId}"]`);
+      /**
+       * 虚拟窗口之外的行压根没有 DOM 节点（窗口按模型高度只挂可视区附近）。
+       * 这时按块下标滚到它的模型位置；下一拍它进入可视区后才会挂载 ——
+       * 不做这一步的话，"搜索结果点进去没反应"会被当成找不到。
+       */
+      if (!el && rootId && virtualListRef.current?.scrollToBlockId(rootId)) return;
     }
     if (!el) return;
     const target = scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
@@ -915,9 +1203,13 @@ setStepTooltipLocked(false);
       id: "history",
       label: lang === "zh" ? "完整历史" : "Full history",
       icon: <History size={16} />,
-      active: historyMode === "full",
+      /**
+       * WS3：主对话只持有**有界窗口**，所以"完整历史"不再是一个"把整会话时间线
+       * 塞进主对话"的开关 —— 它打开独立面板（按页读、含 hidden/trimmed 行）。
+       */
+      active: showFullHistory,
       disabled: !activeSessionId,
-      onSelect: () => setHistoryMode((m) => (m === "full" ? "model" : "full")),
+      onSelect: () => setShowFullHistory((v) => !v),
     },
     {
       id: "reasoning",
@@ -993,6 +1285,268 @@ setStepTooltipLocked(false);
       onSelect: () => setShowRightSidebar(!showRightSidebar),
     },
   ];
+
+  /**
+   * 渲染块（消息 / 合并后的 assistant 组 + 回合边界标记）。
+   *
+   * ## 为什么必须是 `useMemo`
+   *
+   * 改前这段（过滤机器提醒 → 合并连续 assistant → 逐条算回合边界）写在 JSX 的 IIFE 里，
+   * **每次渲染都重算整列**；而渲染每滚一下就发生一次（`chatScrollTop` 是 ChatPanel 的 state）。
+   * 现在滚动状态搬进虚拟列表组件，这段只在「消息数组 / 显示模式 / 窗口下标映射」变化时重建 ——
+   * 滚动、测量、锚点修正都不再碰它。
+   */
+  const chatBlocks = useMemo<ChatBlock[]>(() => {
+    const isUnified = displayMode === "unified";
+    /**
+     * 引擎注入的 verify/completion 提醒是给模型的，不是用户对话；
+     * 连同紧随其后的那次"补验证"回复一起从可见时间线移除，
+     * 否则用户会看到第二次 Codem 思考，像同一问题跑了两轮。
+     */
+    const displayMessages: Message[] = [];
+    let skipAssistantAfterNudge = false;
+    for (const message of sourceMessages) {
+      if (
+        message.role === "user" &&
+        isMachineInjectedMessage(message) &&
+        /^(verify-nudge-|completion-nudges-)/.test(String(message.id))
+      ) {
+        skipAssistantAfterNudge = true;
+        continue;
+      }
+      if (skipAssistantAfterNudge && message.role === "assistant") {
+        skipAssistantAfterNudge = false;
+        continue;
+      }
+      skipAssistantAfterNudge = false;
+      displayMessages.push(message);
+    }
+    /**
+     * 第 233 轮审计：先做**一次**后缀扫描，「i 之后还有没有 assistant」变成 O(1) 查询。
+     * 原来对每条 assistant 行都 `slice(i+1).some(...)` ⇒ 整列 O(n²)，而且跑在渲染体里。
+     */
+    const hasAssistantAfter = computeHasAssistantAfter(displayMessages);
+    type Entry = { msg: Message; origIndex: number; groupLastIdx?: number };
+    const entries: Entry[] = [];
+    for (let i = 0; i < displayMessages.length; i++) {
+      const msg = displayMessages[i];
+      if (!isUnified || msg.role !== "assistant") {
+        entries.push({ msg, origIndex: i });
+        continue;
+      }
+      // 组内后续成员：由组首统一渲染（原来会写一条 skip=true 的占位，等价）
+      const prevMsg = displayMessages[i - 1];
+      if (prevMsg && prevMsg.role === "assistant") continue;
+      const group: Message[] = [msg];
+      let lastIdx = i;
+      for (let j = i + 1; j < displayMessages.length; j++) {
+        if (displayMessages[j].role !== "assistant") break;
+        group.push(displayMessages[j]);
+        lastIdx = j;
+      }
+      /* 合并气泡按内容缓存（见 components/assistant-group-merge.ts 的注释）：
+         内容不变时复用同一个 Message 引用，否则 MessageBubble 的 memo 每次渲染都失效。 */
+      entries.push({ msg: mergeAssistantGroup(group), origIndex: i, groupLastIdx: lastIdx });
+      i = lastIdx;
+    }
+
+    return entries.map((entry) => {
+      // 合并组用组内最后一员的下标做回合边界判断，未合并就用自身下标
+      const effectiveIdx = entry.groupLastIdx ?? entry.origIndex;
+      // 本回合最后一条 assistant（后面没有同回合的 assistant）
+      let isLastInTurn = false;
+      if (entry.msg.role === "assistant") {
+        isLastInTurn = true;
+        for (let i = effectiveIdx + 1; i < displayMessages.length; i++) {
+          if (displayMessages[i].role === "user" && !isMachineInjectedMessage(displayMessages[i])) break;
+          if (displayMessages[i].role === "assistant") {
+            isLastInTurn = false;
+            break;
+          }
+        }
+      }
+      // 最新一条 assistant 在重开会话时也不折叠，保持可读（O(1) 后缀查询）
+      const isLatestMessage = entry.msg.role === "assistant" && !hasAssistantAfter[effectiveIdx];
+      /**
+       * 回合边界：新回合从 user 消息开始；"任务完成"徽章只出现在回合最后一条之后
+       * （下一条是用户消息，或整列到头）。
+       */
+      let isTurnEnd = false;
+      if (effectiveIdx === displayMessages.length - 1) {
+        isTurnEnd = true;
+      } else if (displayMessages[effectiveIdx + 1]?.role === "user" && !isMachineInjectedMessage(displayMessages[effectiveIdx + 1])) {
+        /* 轮次边界必须排除机器注入的提醒（SYSINJ-5）：提醒不算"新的用户回合" */
+        isTurnEnd = true;
+      }
+      // 本回合末尾若停在机器提醒（verify-nudge / completion-nudges）且后面没有 assistant 回应，
+      // 就不能显示“任务完成”。
+      let turnHasUnverifiedNudge = false;
+      for (let i = effectiveIdx + 1; i < displayMessages.length; i++) {
+        const nextMsg = displayMessages[i];
+        if (nextMsg.role === "user" && !isMachineInjectedMessage(nextMsg)) break;
+        if (nextMsg.role === "assistant") {
+          turnHasUnverifiedNudge = false;
+          continue;
+        }
+        if (
+          nextMsg.role === "user" &&
+          isMachineInjectedMessage(nextMsg) &&
+          /^(verify-nudge-|completion-nudges-)/.test(String(nextMsg.id))
+        ) {
+          turnHasUnverifiedNudge = true;
+        }
+      }
+      // 本回合有没有 assistant 回应（往回找到本回合的 user 起点）
+      let isTurnWithResponse = false;
+      if (isTurnEnd) {
+        for (let j = effectiveIdx; j >= 0; j--) {
+          if (displayMessages[j].role === "user" && !isMachineInjectedMessage(displayMessages[j])) break;
+          if (displayMessages[j].role === "assistant") { isTurnWithResponse = true; break; }
+        }
+      }
+      return {
+        msg: entry.msg,
+        origIndex: entry.origIndex,
+        groupLastIdx: entry.groupLastIdx,
+        isLastInTurn,
+        isLatestMessage,
+        isTurnEnd,
+        isTurnWithResponse,
+        turnHasUnverifiedNudge,
+        // 入场动画只给整列最后一块：滚动加载时全列跑 framer-motion 会一次创建大量动画帧
+        isLatestBlock: effectiveIdx === displayMessages.length - 1,
+        // 分叉/重发/编辑的下标必须是**store 窗口**下标（App 侧同口径）
+        storeIndex: storeIndexById.get(entry.msg.id) ?? -1,
+      } satisfies ChatBlock;
+    });
+  }, [sourceMessages, displayMode, storeIndexById]);
+
+  /** 单块的 JSX（稳定引用）：虚拟列表每滚一下只重建**可见**这几十块 */
+  const renderChatBlock = useCallback((block: ChatBlock) => {
+    const {
+      msg,
+      isLastInTurn,
+      isLatestMessage,
+      isTurnEnd,
+      isTurnWithResponse,
+      turnHasUnverifiedNudge,
+      isLatestBlock,
+    } = block;
+    const modelIdx = block.storeIndex;
+    const editable = !isSessionStreaming && modelIdx >= 0;
+    return (
+      <React.Fragment key={msg.id}>
+        {/* P0-4：换段处的淡色分隔（开关关着时组件直接返回 null） */}
+        <SegmentDivider
+          segmentSeq={segmentAnchorSeq.get(msg.id)}
+          enabled={segmentEpochsOn()}
+        />
+        {isLatestBlock ? (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.2, ease: "easeOut" }}
+          >
+            <MessageBubble
+              message={msg}
+              index={block.origIndex}
+              showReasoning={showReasoning}
+              onDeleteFiles={getDeleteFilesHandler(msg.id)}
+              isLastInTurn={isLastInTurn}
+              isLatestMessage={isLatestMessage}
+              onCitationClick={onCitationClick}
+              onSourceClick={onSourceClick}
+              onEditAndResend={onEditAndResend}
+              onEditAndRewind={onEditAndRewind}
+              pinned={pinnedIds.has(msg.id)}
+              onTogglePin={handleTogglePin}
+              onReEdit={handleReEditInternal}
+              sessionId={sessionId || currentSession?.id}
+              canEdit={editable}
+            />
+          </motion.div>
+        ) : (
+          <MessageBubble
+            message={msg}
+            index={block.origIndex}
+            showReasoning={showReasoning}
+            onDeleteFiles={getDeleteFilesHandler(msg.id)}
+            isLastInTurn={isLastInTurn}
+            isLatestMessage={isLatestMessage}
+            onCitationClick={onCitationClick}
+            onSourceClick={onSourceClick}
+            onEditAndResend={onEditAndResend}
+            onEditAndRewind={onEditAndRewind}
+            pinned={pinnedIds.has(msg.id)}
+            onTogglePin={handleTogglePin}
+            onReEdit={handleReEditInternal}
+            sessionId={sessionId || currentSession?.id}
+            canEdit={editable}
+          />
+        )}
+        {/* 对标 HTML：turn foot 只放元信息，不放“任务完成”徽章。
+            未验证是状态线的语义，放在 footer 上方，避免把未完成说成完成。 */}
+        {isTurnEnd && isTurnWithResponse && !isSessionStreaming && turnHasUnverifiedNudge && (
+          <div className="qa-turn-status-line is-warning">
+            <AlertTriangle className="icon-sm" />
+            <span>{lang === "zh" ? "待验证 · 最后一步后没有运行验证" : "Needs verification · no run after the last edit"}</span>
+          </div>
+        )}
+        {/* Task complete badge — rendered when turn has ended with assistant response. */}
+        {isTurnEnd && isTurnWithResponse && !isSessionStreaming && (
+          <div className="qa-turn-footer">
+            <span className={`task-complete-badge${turnHasUnverifiedNudge ? " is-warning" : ""}`}>
+              {turnHasUnverifiedNudge ? <AlertTriangle className="icon-sm" /> : <Check size={16} />}
+              {turnHasUnverifiedNudge
+                ? (lang === "zh" ? "待验证" : "Needs verification")
+                : (lang === "zh" ? "任务完成" : "Done")}
+            </span>
+            {onFork && modelIdx >= 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    aria-label={S.bubble.fork[lang]}
+                    title={S.bubble.fork[lang]} className="qa-turn-btn" onClick={() => onFork(modelIdx)}>
+                    <GitFork size={16} />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{S.bubble.fork[lang]}</TooltipContent>
+              </Tooltip>
+            )}
+            {onRegenerate && isTurnWithResponse && modelIdx >= 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    aria-label={S.bubble.regenerate[lang]}
+                    title={S.bubble.regenerate[lang]} className="qa-turn-btn" onClick={() => onRegenerate(modelIdx)}>
+                    <RotateCcw size={16} />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{S.bubble.regenerate[lang]}</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        )}
+      </React.Fragment>
+    );
+  }, [
+    showReasoning,
+    getDeleteFilesHandler,
+    pinnedIds,
+    handleTogglePin,
+    onCitationClick,
+    onSourceClick,
+    onEditAndResend,
+    onEditAndRewind,
+    handleReEditInternal,
+    sessionId,
+    currentSession?.id,
+    isSessionStreaming,
+    segmentAnchorSeq,
+    onFork,
+    onRegenerate,
+    lang,
+  ]);
 
   return (
     <div className="chat-panel">
@@ -1306,7 +1860,11 @@ setStepTooltipLocked(false);
       {/* 交接正文里有工作区外绝对路径时出现（只提示，不自动放行） */}
       <SandboxAllowPrompt />
 
-      <div className="chat-body" onScroll={(e) => setChatScrollTop(e.currentTarget.scrollTop)}>
+      {/*
+        `.chat-body` 是真正的滚动容器：虚拟列表按它的 clientHeight 算可视区。
+        滚动事件不再挂在这里改 ChatPanel 的 state（那会让整列历史每滚一下就重渲染一次）。
+      */}
+      <div className="chat-body" ref={chatBodyRef}>
         <div className="messages-container" ref={messagesContainerRef}>
           <RunStatusBar
             phase={runPhase}
@@ -1346,13 +1904,37 @@ setStepTooltipLocked(false);
               </button>
             </div>
           )}
-          {historyMode === "model" && hasMoreMessages && !loadMoreReadUnavailable && (
+          {hasMoreMessages && !loadMoreReadUnavailable && (
             <div className="load-more-indicator">
               {isLoadingMore ? (
                 <span className="load-more-loading">{S.chat.loading[lang]}</span>
               ) : (
                 <span>{S.chat.loadMore[lang]}</span>
               )}
+            </div>
+          )}
+          {/*
+            ## WS3：**窗口不是全部**时必须说出来（不许静默截断）
+
+            store 的内存窗口上限是 200 条（超出时丢最旧的行，行仍在引擎里）。
+            旧界面把 `messages.length` 当历史条数 ⇒ 用户会以为"这个会话只有这么多"。
+            这里用 store 的 `historyWindowTruncated`（窗口真的丢过行）来说清楚，
+            数字用 `historyTotal`（`messages.page` 的 total）；完整历史按页看。
+          */}
+          {historyWindowTruncated && (
+            <div className="load-more-indicator is-truncated" data-testid="history-window-truncated">
+              <span>
+                {lang === "zh"
+                  ? `内存里只保留最近 ${messages.length} 条${historyTotal !== null ? `（本会话共 ${historyTotal} 条）` : ""}，更早的历史不会丢 —— 可在「完整历史」里按页查看。`
+                  : `Only the latest ${messages.length} messages are kept in memory${historyTotal !== null ? ` (session total: ${historyTotal})` : ""}. Nothing is lost — page through it in Full history.`}
+              </span>
+              <button
+                type="button"
+                className="load-more-retry"
+                onClick={() => setShowFullHistory(true)}
+              >
+                {lang === "zh" ? "完整历史" : "Full history"}
+              </button>
             </div>
           )}
           {/*
@@ -1485,264 +2067,20 @@ setStepTooltipLocked(false);
               )}
             </div>
           )}
-          {/* In unified mode, merge consecutive assistant messages into one visual bubble.
-              DB keeps separate messages per iteration (for LLM context clarity),
-              but the UI merges them so the user sees one unified response. */}
-          {(() => {
-            const isUnified = displayMode === "unified";
-            // A9: 会话内搜索为弹窗式（showSearch 只控制弹窗），结果点击后跳转定位到
-            // 对应消息。背景过滤消息列表是旧「内联搜索」的遗留逻辑：它只在弹窗打开时
-            // 生效、且关闭弹窗不清理 searchQuery，会留下无法解释的残缺视图，还会破坏
-            // 合并气泡/回合边界与跳转定位——已移除，消息列表始终完整渲染。
-            // 引擎注入的 verify/completion 提醒是给模型的，不是用户对话；
-            // 连同紧随其后的那次“补验证”回复一起从可见时间线移除，
-            // 否则用户会看到第二次 Codem 思考，像同一问题跑了两轮。
-            const displayMessages: Message[] = [];
-            let skipAssistantAfterNudge = false;
-            for (const message of sourceMessages) {
-              if (
-                message.role === "user" &&
-                isMachineInjectedMessage(message) &&
-                /^(verify-nudge-|completion-nudges-)/.test(String(message.id))
-              ) {
-                skipAssistantAfterNudge = true;
-                continue;
-              }
-              if (skipAssistantAfterNudge && message.role === "assistant") {
-                skipAssistantAfterNudge = false;
-                continue;
-              }
-              skipAssistantAfterNudge = false;
-              displayMessages.push(message);
-            }
-            // Build render list: each entry is either a single message or a merged group
-            // origIndex tracks the index in displayMessages (not renderList) for correct turn-boundary detection
-            /**
-             * 第 233 轮审计：先做**一次**后缀扫描，「i 之后还有没有 assistant」变成 O(1) 查询。
-             * 原来对每条 assistant 行都 `slice(i+1).some(...)` ⇒ 整列 O(n²)。
-             */
-            const hasAssistantAfter = computeHasAssistantAfter(displayMessages);
-            const renderList: { msg: Message; skip: boolean; isLastInGroup: boolean; origIndex: number; groupLastIdx?: number }[] = [];
-            for (let i = 0; i < displayMessages.length; i++) {
-              const msg = displayMessages[i];
-              if (isUnified && msg.role === "assistant") {
-                // Check if this is the start of a consecutive assistant group
-                const prevMsg = displayMessages[i - 1];
-                const isGroupStart = !prevMsg || prevMsg.role !== "assistant";
-                if (isGroupStart) {
-                  // Collect all consecutive assistant messages
-                  const group: Message[] = [msg];
-                  let lastIdx = i;
-                  for (let j = i + 1; j < displayMessages.length; j++) {
-                    if (displayMessages[j].role !== "assistant") break;
-                    group.push(displayMessages[j]);
-                    lastIdx = j;
-                  }
-                  /* 合并气泡按内容缓存（见 components/assistant-group-merge.ts 的注释）：
-                     内容不变时复用同一个 Message 引用，否则 MessageBubble 的 memo 每次渲染都失效。 */
-                  const merged = mergeAssistantGroup(group);
-                  renderList.push({ msg: merged, skip: false, isLastInGroup: true, origIndex: i, groupLastIdx: lastIdx });
-                  // Mark intermediate messages as skipped
-                  for (let j = i + 1; j <= lastIdx; j++) {
-                    renderList.push({ msg: displayMessages[j], skip: true, isLastInGroup: j === lastIdx, origIndex: j });
-                  }
-                  i = lastIdx; // skip to end of group
-                } else {
-                  // Already handled by group start
-                  renderList.push({ msg, skip: true, isLastInGroup: false, origIndex: i });
-                }
-              } else {
-                renderList.push({ msg, skip: false, isLastInGroup: false, origIndex: i });
-              }
-            }
+          {/*
+            虚拟列表：**只挂可视区附近**的块。
 
-            const blocks = renderList.filter((e) => !e.skip);
-            const virtualize = blocks.length > 160;
-            const chatVirt = virtualize
-              ? computeVirtualWindow(
-                  blocks.map((b) => {
-                    const contentLen = typeof b.msg.content === "string" ? b.msg.content.length : 0;
-                    const tools = b.msg.toolCalls?.length ?? 0;
-                    return Math.max(96, Math.min(900, 120 + contentLen * 0.25 + tools * 40));
-                  }),
-                  chatScrollTop,
-                  chatViewportHeight,
-                  6,
-                )
-              : { start: 0, end: blocks.length, top: 0, bottom: 0, totalHeight: 0 };
-            return (
-              <>
-                {virtualize && chatVirt.top > 0 && <div aria-hidden="true" style={{ height: chatVirt.top }} />}
-                {blocks.slice(chatVirt.start, chatVirt.end).map(({ msg, origIndex, groupLastIdx }) => {
-            // For unified mode merged groups, use groupLastIdx (the last index in
-            // the group) for turn boundary detection. Otherwise use origIndex.
-            const effectiveIdx = groupLastIdx !== undefined ? groupLastIdx : origIndex;
-
-            // Determine if this is the last assistant message in the current Q&A turn.
-            let isLastInTurn = false;
-            if (msg.role === "assistant") {
-              isLastInTurn = true;
-              for (let i = effectiveIdx + 1; i < displayMessages.length; i++) {
-                if (displayMessages[i].role === "user" && !isMachineInjectedMessage(displayMessages[i])) break;
-                if (displayMessages[i].role === "assistant") {
-                  isLastInTurn = false;
-                  break;
-                }
-              }
-            }
-            // 最新一条 assistant 在重开会话时也不折叠，保持可读。
-            // ★ 第 233 轮审计：原来这里是 `displayMessages.slice(i + 1).some(...)` ⇒
-            // 单行 O(n)、整列 O(n²)，而且跑在渲染体里（流式每 100ms 一次）。
-            // 改成一次后缀扫描（O(n)）后按索引 O(1) 查询。
-            const isLatestMessage = msg.role === "assistant" && !hasAssistantAfter[effectiveIdx];
-
-            // Determine turn boundary: a new turn starts at each user message.
-            // The footer (with "task complete" badge) should appear after the last
-            // message in a turn — i.e., when the next message is a user message,
-            // or when this is the very last message in the list.
-            let isTurnEnd = false;
-            if (effectiveIdx === displayMessages.length - 1) {
-              isTurnEnd = true;
-            } else if (displayMessages[effectiveIdx + 1]?.role === "user" && !isMachineInjectedMessage(displayMessages[effectiveIdx + 1])) {
-              isTurnEnd = true;
-            }
-            // 本回合末尾若停在机器提醒（verify-nudge / completion-nudges）且
-            // 后面没有 assistant 回应，就不能显示“任务完成”。
-            let turnHasUnverifiedNudge = false;
-            for (let i = effectiveIdx + 1; i < displayMessages.length; i++) {
-              const nextMsg = displayMessages[i];
-              if (nextMsg.role === "user" && !isMachineInjectedMessage(nextMsg)) break;
-              if (nextMsg.role === "assistant") {
-                turnHasUnverifiedNudge = false;
-                continue;
-              }
-              if (
-                nextMsg.role === "user" &&
-                isMachineInjectedMessage(nextMsg) &&
-                /^(verify-nudge-|completion-nudges-)/.test(String(nextMsg.id))
-              ) {
-                turnHasUnverifiedNudge = true;
-              }
-            }
-
-            // Check if this turn has any assistant response (walk backwards to find user start)
-            let isTurnWithResponse = false;
-            if (isTurnEnd) {
-              for (let j = effectiveIdx; j >= 0; j--) {
-                if (displayMessages[j].role === "user" && !isMachineInjectedMessage(displayMessages[j])) break;
-                if (displayMessages[j].role === "assistant") { isTurnWithResponse = true; break; }
-              }
-            }
-
-            // P2: 入场动画只对最新一条消息启用 —— 历史消息/长对话滚动加载时
-            // 全部跑 framer-motion 动画会在首屏同时创建大量动画帧导致卡顿。
-            // 最新一条（新进入的回复）保留动画，其余静态渲染。
-            const isLatestMsg = (groupLastIdx ?? origIndex) === displayMessages.length - 1;
-            const modelIdx = modelIndexById.get(msg.id) ?? -1;
-            const editable = !isSessionStreaming && modelIdx >= 0;
-
-            return (
-            <React.Fragment key={msg.id}>
-            {/* P0-4：换段处的淡色分隔（开关关着时组件直接返回 null） */}
-            <SegmentDivider
-              segmentSeq={segmentAnchorSeq.get(msg.id)}
-              enabled={segmentEpochsOn()}
-            />
-            {isLatestMsg ? (
-            <motion.div
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.2, ease: "easeOut" }}
-            >
-            <MessageBubble
-message={msg}
-index={origIndex}
-showReasoning={showReasoning}
-onDeleteFiles={getDeleteFilesHandler(msg.id)}
-isLastInTurn={isLastInTurn}
-isLatestMessage={isLatestMessage}
-onCitationClick={onCitationClick}
-onSourceClick={onSourceClick}
-onEditAndResend={onEditAndResend}
-onEditAndRewind={onEditAndRewind}
-pinned={pinnedIds.has(msg.id)}
-onTogglePin={handleTogglePin}
-onReEdit={handleReEditInternal}
-sessionId={sessionId || currentSession?.id}
-canEdit={editable}
-/>
-            </motion.div>
-            ) : (
-            <MessageBubble
-message={msg}
-index={origIndex}
-showReasoning={showReasoning}
-onDeleteFiles={getDeleteFilesHandler(msg.id)}
-isLastInTurn={isLastInTurn}
-isLatestMessage={isLatestMessage}
-onCitationClick={onCitationClick}
-onSourceClick={onSourceClick}
-onEditAndResend={onEditAndResend}
-onEditAndRewind={onEditAndRewind}
-pinned={pinnedIds.has(msg.id)}
-onTogglePin={handleTogglePin}
-onReEdit={handleReEditInternal}
-sessionId={sessionId || currentSession?.id}
-canEdit={editable}
-/>
-            )}
-{/* 对标 HTML：turn foot 只放元信息，不放“任务完成”徽章。
-                未验证是状态线的语义，放在 footer 上方，避免把未完成说成完成。 */}
-            {isTurnEnd && isTurnWithResponse && !isSessionStreaming && turnHasUnverifiedNudge && (
-              <div className="qa-turn-status-line is-warning">
-                <AlertTriangle className="icon-sm" />
-                <span>{lang === "zh" ? "待验证 · 最后一步后没有运行验证" : "Needs verification · no run after the last edit"}</span>
-              </div>
-            )}
-            {/* Task complete badge — rendered when turn has ended with assistant response.
-                The isTurnEnd check now correctly handles unified mode merged groups
-                by using groupLastIdx for boundary detection. */}
-{isTurnEnd && isTurnWithResponse && !isSessionStreaming && (
-              <div className="qa-turn-footer">
-                <span className={`task-complete-badge${turnHasUnverifiedNudge ? " is-warning" : ""}`}>
-                  {turnHasUnverifiedNudge ? <AlertTriangle className="icon-sm" /> : <Check size={16} />}
-                  {turnHasUnverifiedNudge
-                    ? (lang === "zh" ? "待验证" : "Needs verification")
-                    : (lang === "zh" ? "任务完成" : "Done")}
-                </span>
-                {onFork && modelIdx >= 0 && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-          aria-label={S.bubble.fork[lang]}
-                        title={S.bubble.fork[lang]} className="qa-turn-btn" onClick={() => onFork(modelIdx)}>
-                        <GitFork size={16} />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{S.bubble.fork[lang]}</TooltipContent>
-                  </Tooltip>
-                )}
-                {onRegenerate && isTurnWithResponse && modelIdx >= 0 && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-          aria-label={S.bubble.regenerate[lang]}
-                        title={S.bubble.regenerate[lang]} className="qa-turn-btn" onClick={() => onRegenerate(modelIdx)}>
-                        <RotateCcw size={16} />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{S.bubble.regenerate[lang]}</TooltipContent>
-                  </Tooltip>
-                )}
-              </div>
-            )}
-            </React.Fragment>
-            );
-          })}
-                {virtualize && chatVirt.bottom > 0 && <div aria-hidden="true" style={{ height: chatVirt.bottom }} />}
-              </>
-            );
-          })()}
+            WS3：滚动状态（scrollTop / 高度测量 / 前插锚点）全部收在子组件里 —— 每滚一下
+            只重渲染它自己；ChatPanel 与上面 memoized 的整段历史都不重建。
+            主对话只持有 store 的**有界窗口**（首屏 50、上限 200），完整历史走 FullHistoryPanel。
+          */}
+          <VirtualChatList
+            ref={virtualListRef}
+            blocks={chatBlocks}
+            scrollerRef={chatBodyRef}
+            sessionKey={activeSessionId}
+            renderBlock={renderChatBlock}
+          />
           {isStreaming && (
             <StreamingTimer startTime={streamStartTime} lang={lang} llmStatus={llmStatus} />
           )}
@@ -1841,6 +2179,16 @@ canEdit={editable}
           <ContextMonitor sessionId={currentSession?.id || ""} visible={showContextMonitor} />
         </div>
       )}
+
+      {/*
+        WS3：**完整历史只在这里**（按页读，含 hidden/trimmed 行）。
+        面板自己取页、自己管窗口与计数；主对话不再持有全量时间线。
+      */}
+      <FullHistoryPanel
+        open={showFullHistory}
+        sessionId={activeSessionId}
+        onClose={() => setShowFullHistory(false)}
+      />
 
       {/* B1 side-session 临时会话悬浮窗 */}
       {showSideSession && (

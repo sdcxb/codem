@@ -37,11 +37,17 @@ beforeEach(async () => {
   await port.config.warmup();
   setStoragePort(port);
   port.domains.ensureLoaded("settings");
+  // 清掉上一个用例的窗口/归属：WS3 之后首屏是异步分页，上一个用例迟到的回调
+  // 若看到同一个 loadedSessionId 会把状态写回来（用例之间串味）。
+  const { useAppStore } = await import("../store");
+  useAppStore.getState().clearMessages();
   await new Promise((r) => setTimeout(r, 20));
 });
 
 afterEach(async () => {
   const { setStoragePort } = await import("../core/storage/port");
+  const { useAppStore } = await import("../store");
+  useAppStore.getState().clearMessages();
   setStoragePort(null);
   resetPersistFailures();
   vi.restoreAllMocks();
@@ -118,7 +124,7 @@ describe("消息附件的读路径（与 message_feedback 同类）", () => {
     const { port } = await seedMessageWithAttachment();
     const { useAppStore } = await import("../store");
     // 先加载消息：此刻**附件镜像还没就绪**（asyncLoad）—— 这就是真机上"有附件却看不见"的窗口
-    useAppStore.getState().loadMessages(SESSION);
+    await useAppStore.getState().loadMessages(SESSION);
     const before = useAppStore.getState().messages;
     expect(before.length, "前置：消息加载到了").toBeGreaterThan(0);
     expect(before[0].attachments ?? [], "前置：这一次读没有附件（就是缺陷形态）").toHaveLength(0);
@@ -169,11 +175,15 @@ describe("消息附件的读路径（与 message_feedback 同类）", () => {
   });
 
   it("ATT-5: 已经带附件的消息不被无意义替换（同一引用 = 没触发整表重渲染）", async () => {
-    await seedMessageWithAttachment();
+    const { port } = await seedMessageWithAttachment();
     const { useAppStore } = await import("../store");
-    useAppStore.getState().loadMessages(SESSION);
-    useAppStore.getState().refreshMessageAttachments(); // 第一次补上
+    await useAppStore.getState().loadMessages(SESSION);
+    port.domains.ensureLoaded("attachments");
+    await flush();
+    await flush();
+    expect(useAppStore.getState().refreshMessageAttachments(), "前置：第一次补上附件").toBe(1);
     const first = useAppStore.getState().messages;
+    expect(first[0]?.attachments, "前置：消息确实带附件").toHaveLength(1);
 
     const patchedAgain = useAppStore.getState().refreshMessageAttachments();
     const second = useAppStore.getState().messages;

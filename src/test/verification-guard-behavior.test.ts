@@ -34,6 +34,13 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { AgenticLoop } from "../core/llm/agentic-loop";
 import { createDefaultToolRegistry } from "../core/llm/tools";
 import { looksLikeVerificationCommand } from "../core/llm/agentic-loop";
+import {
+  classifyTurnScope,
+  classifyVerificationCommand,
+  looksLikeDocumentCheckCommand,
+  looksLikeDocumentTask,
+  verificationKindForScope,
+} from "../core/llm/change-scope";
 
 const CWD = "C:\\verify-guard";
 const SESSION = "test-verify-guard-session";
@@ -324,5 +331,316 @@ describe("「改了但没验证」守卫的行为判据（第 93 波补 §3.2）
     expect(provider.requests.length, "最终文本已点明文档交付物，不该再催测试/构建").toBe(2);
     expect(text).not.toContain("没有验证");
     expect(text).not.toContain("未经证实");
+  });
+});
+
+/**
+ * WS1（2026-12-11）：文档交付物判定的回归判据。
+ *
+ * 覆盖计划 §3.3 的验收形态：直接 docx / 先写 build_doc.py 再 docx / 含代码块与
+ * API 的 md / 「继续第 4 章」继承 / 文档 + 产品 .ts / `npm run build:doc` /
+ * `npm test` / 文档缺失。
+ *
+ * 判据口径与 VERIF-1..6 一致：**用假 provider 驱动真循环**，看模型实际收到的
+ * text_delta 与迭代次数，不看源码文本。
+ */
+describe("WS1：文档/代码交付物分类（DOC-1..DOC-9）", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function makeLoop(provider: ScriptedProvider, registry: any) {
+    return new AgenticLoop(provider as any, registry, {
+      maxIterations: 10,
+      model: "verify-guard-model",
+      securityMode: "full",
+    });
+  }
+
+  it("DOC-1: 直接写 .docx 后收尾 → 不提示测试/构建，也不出现「未经证实」", async () => {
+    const DOC = `${CWD}\\任务三_实施方案.docx`;
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: DOC, content: "doc bytes" }),
+      textIteration("文档已写入。"),
+    ]);
+    const { registry, executed } = buildRegistry();
+
+    const events = await drain(
+      makeLoop(provider, registry),
+      "写一份任务三实施方案文档（docx），按章节整理",
+    );
+    const text = textOf(events);
+
+    expect(executed).toEqual([`write:${DOC}`]);
+    expect(provider.requests.length, "直接产出文档就够，不该被推着多跑一轮").toBe(2);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+    expect(text).not.toContain("测试");
+    expect(text).not.toContain("构建");
+    expect(endResult(events).reason).toBe("completed");
+  });
+
+  it("DOC-2: 先写 build_doc.py 再产出 docx → 脚本是 helper，不算产品代码", async () => {
+    const BUILD_PY = `${CWD}\\build_doc.py`;
+    const DOC = `${CWD}\\任务三_实施方案.docx`;
+    const userMessage = "把任务三材料整理成文档：先写 build_doc.py，再生成 docx";
+
+    // 纯函数先钉分类模型（脚本归 helper，最终交付物是文档）
+    const scope = classifyTurnScope({
+      writtenPaths: [BUILD_PY, DOC],
+      userMessage,
+    });
+    expect(scope.productCode, "生成文档的脚本不该算产品代码").toEqual([]);
+    expect(scope.helperCode).toEqual([BUILD_PY.replace(/\\/g, "/")]);
+    expect(scope.documents).toEqual([DOC.replace(/\\/g, "/")]);
+    expect(scope.deliverable).toBe("document");
+    expect(verificationKindForScope(scope)).toBe("document");
+
+    /**
+     * 反向对照：脚本名字叫 build_doc.py，但用户任务是**修它的 bug** ——
+     * 不能靠名字拿免检牌（这时它仍然是产品代码）。
+     */
+    const codeFixScope = classifyTurnScope({
+      writtenPaths: [BUILD_PY],
+      userMessage: "修复 build_doc.py 的 bug",
+      assistantText: "另外 README.md 也顺手更新了。",
+    });
+    expect(codeFixScope.productCode).toEqual([BUILD_PY.replace(/\\/g, "/")]);
+    expect(codeFixScope.helperCode).toEqual([]);
+    expect(codeFixScope.deliverable, "明确代码任务不因脚本名/回执里的 .md 变成文档").toBe("code");
+
+    /**
+     * 自定义名字的生成脚本：只要它**真的被执行过**、且不在产品源码树下，
+     * 文档交付时也应归 helper（不是只有 build_doc.py 这个名字才免检）。
+     */
+    const CUSTOM_PY = `${CWD}\\scripts\\gen.py`;
+    const customScope = classifyTurnScope({
+      writtenPaths: [CUSTOM_PY, DOC],
+      userMessage,
+      opaqueText: `python scripts/gen.py --out 任务三_实施方案.docx`,
+    });
+    expect(customScope.productCode).toEqual([]);
+    expect(customScope.helperCode).toEqual([CUSTOM_PY.replace(/\\/g, "/")]);
+    expect(customScope.deliverable).toBe("document");
+
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: BUILD_PY, content: "print('doc')" }),
+      toolIteration("w2", "write", { path: DOC, content: "doc bytes" }),
+      textIteration("已生成 任务三_实施方案.docx。"),
+    ]);
+    const { registry, executed } = buildRegistry();
+
+    const events = await drain(makeLoop(provider, registry), userMessage);
+    const text = textOf(events);
+
+    expect(executed).toEqual([`write:${BUILD_PY}`, `write:${DOC}`]);
+    expect(provider.requests.length, "helper 脚本 + 文档产出，不该被催代码验证").toBe(3);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+  });
+
+  it("DOC-3: .md 里含代码示例/API/测试说明 → 文档意图不被代码词一票否决", async () => {
+    const MD = `${CWD}\\api.md`;
+    const userMessage = "写一份 API 接口文档，里面要有代码示例和测试说明，保存成 api.md";
+
+    expect(
+      looksLikeDocumentTask(userMessage),
+      "文档里出现 接口/API/代码/测试 不能把文档意图否决掉",
+    ).toBe(true);
+
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: MD, content: "# API\n\n```ts\nfoo()\n```\n" }),
+      textIteration("接口文档已生成。"),
+    ]);
+    const { registry } = buildRegistry();
+
+    const events = await drain(makeLoop(provider, registry), userMessage);
+    const text = textOf(events);
+
+    expect(provider.requests.length).toBe(2);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+  });
+
+  it("DOC-4: 「继续第4章」继承上一轮的文档交付物（会话粘性）", async () => {
+    const DOC1 = `${CWD}\\任务三_实施方案.docx`;
+    const DOC2 = `${CWD}\\任务三_实施方案_第四章.docx`;
+
+    expect(looksLikeDocumentTask("继续第4章", "document"), "上一轮是文档 ⇒ 续写继承").toBe(true);
+    expect(looksLikeDocumentTask("改一下这段", "document"), "「改一下这段」同样继承").toBe(true);
+    expect(
+      looksLikeDocumentTask("改一下这段代码", "document"),
+      "「这段代码」是代码指代，不能借文档粘性洗成文档任务",
+    ).toBe(false);
+    expect(
+      looksLikeDocumentTask("继续第4章", "code"),
+      "上一轮是代码任务时，不能凭一句「继续第4章」洗成文档任务",
+    ).toBe(false);
+
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: DOC1, content: "chapter 1-3" }),
+      textIteration("前三章已写好。"),
+      toolIteration("w2", "write", { path: DOC2, content: "chapter 4" }),
+      textIteration("第 4 章已续写。"),
+    ]);
+    const { registry, executed } = buildRegistry();
+    const loop = makeLoop(provider, registry);
+
+    const first = await drain(loop, "写一份任务三实施方案文档（docx），按章节整理");
+    const second = await drain(loop, "继续第4章");
+
+    expect(executed).toEqual([`write:${DOC1}`, `write:${DOC2}`]);
+    expect(provider.requests.length, "两轮各一次工具 + 一次收尾").toBe(4);
+    for (const text of [textOf(first), textOf(second)]) {
+      expect(text).not.toContain("没有验证");
+      expect(text).not.toContain("未经证实");
+    }
+  });
+
+  it("DOC-5: 文档 + 产品 .ts 是 mixed → 仍要求代码验证（文档不能当挡箭牌）", async () => {
+    const DOC = `${CWD}\\任务三_实施方案.docx`;
+    const TS = `${CWD}\\src\\core\\llm\\foo.ts`;
+
+    const scope = classifyTurnScope({
+      writtenPaths: [DOC, TS],
+      userMessage: "写一份任务三实施方案文档（docx），并把接口实现补上",
+    });
+    expect(scope.productCode).toEqual([TS.replace(/\\/g, "/")]);
+    expect(scope.documents).toEqual([DOC.replace(/\\/g, "/")]);
+    expect(scope.deliverable).toBe("mixed");
+    expect(verificationKindForScope(scope)).toBe("mixed");
+
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: DOC, content: "doc bytes" }),
+      toolIteration("w2", "write", { path: TS, content: "export const x = 1;\n" }),
+      textIteration("文档和代码都改完了。"),
+      textIteration("真的都改完了。"),
+    ]);
+    const { registry, executed } = buildRegistry();
+
+    const events = await drain(
+      makeLoop(provider, registry),
+      "写一份任务三实施方案文档（docx），并把接口实现补上",
+    );
+    const text = textOf(events);
+
+    expect(executed).toEqual([`write:${DOC}`, `write:${TS}`]);
+    expect(provider.requests.length, "mixed 必须被推着多跑一轮去验证代码部分").toBe(4);
+    expect(text).toContain("没有验证");
+    expect(text).toContain("未经证实");
+  });
+
+  it("DOC-6: npm run build:doc 是文档检查，不是代码验证", async () => {
+    const cmd = "npm run build:doc";
+    expect(classifyVerificationCommand(cmd), "build:doc 必须归类为文档检查").toBe("document");
+    expect(looksLikeDocumentCheckCommand(cmd)).toBe(true);
+    expect(
+      looksLikeVerificationCommand(cmd),
+      "旧名字只代表代码验证 ⇒ build:doc 不能算",
+    ).toBe(false);
+    expect(classifyVerificationCommand("npm test")).toBe("code");
+
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("b1", "bash", { command: cmd }),
+      textIteration("文档构建完成。"),
+    ]);
+    const { registry } = buildRegistry();
+
+    const events = await drain(
+      makeLoop(provider, registry),
+      "写一份任务三实施方案文档（docx），用 npm run build:doc 生成",
+    );
+    const text = textOf(events);
+
+    expect(provider.requests.length, "文档检查算验证证据，不该再催一轮").toBe(2);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+  });
+
+  it("DOC-7: npm test 仍然是代码验证（代码任务不被削弱）", async () => {
+    expect(classifyVerificationCommand("npm test"), "npm test 必须仍是代码验证").toBe("code");
+    expect(looksLikeVerificationCommand("npm test")).toBe(true);
+
+    const FILE_TS = `${CWD}\\src\\edit-matchers.ts`;
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: FILE_TS, content: "export const x = 3;\n" }),
+      toolIteration("b1", "bash", { command: "npm test" }),
+      textIteration("改完并跑过测试了。"),
+      textIteration("（变异路径的收尾）"),
+    ]);
+    const { registry, executed } = buildRegistry();
+
+    const events = await drain(makeLoop(provider, registry), "修掉 edit 的二义性");
+    const text = textOf(events);
+
+    expect(executed).toEqual([`write:${FILE_TS}`, "bash:npm test"]);
+    expect(provider.requests.length, "跑过 npm test 就正常收尾").toBe(3);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+  });
+
+  it("DOC-8: 文档任务没有任何产出 → 只做文档检查提醒，绝不提测试/构建/未经证实", async () => {
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      textIteration("文档已经写好了。"),
+      textIteration("真的写好了。"),
+    ]);
+    const { registry } = buildRegistry();
+
+    const events = await drain(
+      makeLoop(provider, registry),
+      "写一份任务三实施方案文档（docx），按章节整理",
+    );
+    const text = textOf(events);
+
+    expect(provider.requests.length, "提醒一次、推它真去产出文档").toBe(2);
+    expect(text, "必须先指出没有看到文档产出").toContain("没有看到文档产出");
+    expect(text, "第二次仍然没有产出 → 明说没有可交付文档").toContain("没有产出可交付的文档");
+    expect(text, "文档检查要落到具体动作（存在/非空/能打开/结构/占位符）").toContain("存在");
+    expect(text).toContain("打开");
+    expect(text).toContain("占位符");
+    expect(text, "文档任务绝不能说测试").not.toContain("测试");
+    expect(text, "文档任务绝不能说构建").not.toContain("构建");
+    expect(text, "文档任务绝不能说未经证实").not.toContain("未经证实");
+    expect(text).not.toContain("没有验证");
+    expect(endResult(events).reason).toBe("completed");
+  });
+
+  it("DOC-9: mixed 里代码验证之后再 build:doc → 文档构建不让代码验证失效", async () => {
+    const FILE_TS = `${CWD}\\src\\edit-matchers.ts`;
+    const DOC = `${CWD}\\任务三_实施方案.docx`;
+    const provider = new ScriptedProvider();
+    provider.setScript([
+      toolIteration("w1", "write", { path: FILE_TS, content: "export const x = 4;\n" }),
+      toolIteration("w2", "write", { path: DOC, content: "doc bytes" }),
+      toolIteration("b1", "bash", { command: "npm test" }),
+      toolIteration("b2", "bash", { command: "npm run build:doc" }),
+      textIteration("代码验证过、文档也生成了。"),
+    ]);
+    const { registry, executed } = buildRegistry();
+
+    const events = await drain(
+      makeLoop(provider, registry),
+      "修掉 edit 的二义性，并生成 docx 文档",
+    );
+    const text = textOf(events);
+
+    expect(executed).toEqual([
+      `write:${FILE_TS}`,
+      `write:${DOC}`,
+      "bash:npm test",
+      "bash:npm run build:doc",
+    ]);
+    expect(provider.requests.length, "代码验证之后再 build 文档不该被重新催验证").toBe(5);
+    expect(text).not.toContain("没有验证");
+    expect(text).not.toContain("未经证实");
+    expect(endResult(events).reason).toBe("completed");
   });
 });

@@ -134,11 +134,27 @@ export async function findExternalFileByAttachmentId(attachmentId: string): Prom
  * 但堆不会再无界增长。超预算时按 LRU 逐出最久未用的**单条**；
  * 逐出后该路径的下一次读取会走"补一次异步预取"的既有路径（返回 undefined、下次命中），
  * 也就是**退化一次、不会读到错内容**。
+ *
+ * ## 记账口径（WS4）：**UTF-16 上界**，不是字符数
+ *
+ * 原来的预算按 `content.length`（UTF-16 码元数）记，注释里叫它"字节"。
+ * 对纯 ASCII 二者恰好接近（V8 用单字节串），但中文/emoji 的正文按 2 字节/码元驻留 ——
+ * 也就是说"32MB 预算"在中文文档上可驻留到 64MB。现在统一按 `length * 2` 记账：
+ * 这是 JS 字符串内存占用的**上界**（宁可少缓存几份，也不越过预算）。
+ *
+ * 单条就超过预算时**仍保留这一条**（`size > 1` 才逐出）：否则它的每一次同步读取
+ * 都会退化成"返回 undefined + 每次重读几十 MB 文件"，比多留一份更糟。因此实际上界是
+ * `max(32MB, 最大单条正文)` —— 它**不随附件数量累积**，这正是本条要保证的性质。
  */
 const EXTERNAL_CACHE_BUDGET_BYTES = 32 * 1024 * 1024;
 const externalContentCache = new Map<string, string>();
 let externalCacheBytes = 0;
 let externalCacheEvictions = 0;
+
+/** 一条正文的字节上界（UTF-16：2 字节/码元；见上面的"记账口径"） */
+function contentBytes(content: string): number {
+  return content.length * 2;
+}
 
 /** 当前缓存占用（诊断/测试用，让"驻留有界"可断言） */
 export function externalContentCacheStats(): { entries: number; bytes: number; evictions: number; budgetBytes: number } {
@@ -159,17 +175,17 @@ function touchExternal(path: string, content: string): void {
 function putExternal(path: string, content: string): void {
   if (externalContentCache.has(path)) {
     // 覆盖：先把旧占用的字节扣掉，避免重复计数
-    externalCacheBytes -= externalContentCache.get(path)!.length;
+    externalCacheBytes -= contentBytes(externalContentCache.get(path)!);
     externalContentCache.delete(path);
   }
   externalContentCache.set(path, content);
-  externalCacheBytes += content.length;
+  externalCacheBytes += contentBytes(content);
   while (externalCacheBytes > EXTERNAL_CACHE_BUDGET_BYTES && externalContentCache.size > 1) {
     const oldest = externalContentCache.keys().next().value as string | undefined;
     if (oldest === undefined || oldest === path) break;
     const dropped = externalContentCache.get(oldest)!;
     externalContentCache.delete(oldest);
-    externalCacheBytes -= dropped.length;
+    externalCacheBytes -= contentBytes(dropped);
     externalCacheEvictions++;
   }
 }
@@ -193,10 +209,11 @@ export async function warmExternalContent(path: string): Promise<string | undefi
   return content;
 }
 
-/** 测试/会话关闭时清理缓存 */
+/** 测试/会话关闭时清理缓存（统计一并归零，让"清空"是可断言的完整动作） */
 export function clearExternalContentCache(): void {
   externalContentCache.clear();
   externalCacheBytes = 0;
+  externalCacheEvictions = 0;
 }
 
 /**

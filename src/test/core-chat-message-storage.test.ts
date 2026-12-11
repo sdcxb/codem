@@ -556,12 +556,22 @@ describe("对话核心链路 — 消息存储与加载", () => {
   });
 
   // ===== CHAT-013b: getMessageCount ==========
-  it("CHAT-013b: getMessageCount 返回正确数量", () => {
+  it("CHAT-013b: getMessageCount 返回正确数量（用权威计数，不触发整会话加载）", async () => {
     MessageStorage.createMessage(makeMessage({ id: "c1" }), SESSION_ID);
     MessageStorage.createMessage(makeMessage({ id: "c2" }), SESSION_ID);
     MessageStorage.createMessage(makeMessage({ id: "c3" }), SESSION_ID);
 
+    /**
+     * WS3/WS4 残余：`getMessageCount` 不再为了一个数字触发整会话镜像加载
+     * （旧实现走 `rustMessageSource` → `ensureLoaded`）。数字来自 O(1) 的
+     * `messages.count` 快照，所以调用方要先 warm 一次计数。
+     */
+    await MessageStorage.warmSessionMessageCounts(SESSION_ID);
     expect(MessageStorage.getMessageCount(SESSION_ID)).toBe(3);
+    expect(
+      port().messages.isLoaded(SESSION_ID),
+      "计数不依赖镜像：读计数不该把整份正文读进渲染进程",
+    ).toBe(false);
   });
 
   // ===== CHAT-014b: deleteMessagesBefore ==========

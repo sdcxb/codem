@@ -10,11 +10,11 @@ import {
 import { storageUnavailable } from "./health";
 import { isSessionDeleted } from "./session-tombstones";
 import { getEventLog, isSessionEventsReadable, whenSessionEventsLoaded } from "./event-log";
-import { getStoragePort, hasStoragePort } from "./port";
+import { getStoragePort, hasStoragePort, StorageError } from "./port";
 import type { SessionEventType } from "./event-types";
 import type { Message, ToolCall, MessageAttachment, RetrievedSource } from "../../store";
 import { safeJsonParse } from "../utils/safe-json";
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, reportActionFailure } from "./persist-failure";
 import {
   domainReadMany,
   domainReadOne,
@@ -26,7 +26,7 @@ import { applyContextCutoff, hasSwitchEpoch, type ContextEpochMessageLike } from
 const ATTACHMENT_TABLE = "attachments";
 
 /**
- * 附件正文的**同步缓存**（第 14 轮）。
+ * 附件正文的**同步缓存**（第 14 轮）—— WS4 起带**字节预算 + LRU**，不再是永不释放的 Map。
  *
  * 为什么需要它：`getAttachmentContent()` 是**同步**接口（读取路径遍布同步上下文），
  * 而正文要从引擎按 id 单独取（`attachments.content`，异步 IPC）。解法与附件外置那套
@@ -35,9 +35,96 @@ const ATTACHMENT_TABLE = "attachments";
  *
  * 为什么不整表进镜像：正文可能是几十 MB 的长文档 —— 那正是 P6 要消灭的占用
  * （域镜像对 `attachments` 只投影元数据列）。
+ *
+ * ## 为什么必须再加界（WS4）
+ *
+ * 原实现是 `Map<string, string>`：用户翻过十个长文档附件，几十 MB 就**永久**留在
+ * 渲染进程里（与 `cachedLogMessages`、外置附件缓存是同一类"驻留无界"）。
+ * 现在与 `attachment-files.ts::externalContentCache` 采用**同一套口径**：
+ * - 预算 **32MB**，按 UTF-16 上界记账（`content.length * 2`，中文/emoji 不虚报）；
+ * - 命中与写入都算"最新使用"，超预算逐出最久未用的**单条**；
+ * - 单条就超预算时**仍保留这一条**（`size > 1` 才逐出）—— 否则它的每次同步读都会
+ *   退化成"返回 undefined + 重读几十 MB 文件"，比多留一份更糟。因此真实上界是
+ *   `max(32MB, 最大单条正文)`，**不随附件数量累积**。
+ *
+ * 逐出只影响"下一次是否同步命中"：未命中仍走既有的异步预取路径（返回 undefined、
+ * 下次命中），**不会读到错内容**；get/set 语义与懒加载契约一字不改。
  */
+export const ATTACHMENT_CONTENT_CACHE_BUDGET_BYTES = 32 * 1024 * 1024;
+
+export interface AttachmentContentCacheStats {
+  entries: number;
+  bytes: number;
+  evictions: number;
+  budgetBytes: number;
+}
+
 const attachmentContentCache = new Map<string, string>();
 const attachmentWarmInFlight = new Set<string>();
+let attachmentContentCacheBytes = 0;
+let attachmentContentCacheEvictions = 0;
+let attachmentContentBudgetBytes = ATTACHMENT_CONTENT_CACHE_BUDGET_BYTES;
+
+/** 一条正文的字节上界（UTF-16：2 字节/码元；见上面的"记账口径"） */
+function attachmentContentBytes(content: string): number {
+  return content.length * 2;
+}
+
+/** 当前缓存占用（诊断/测试用，让"驻留有界"可断言） */
+export function attachmentContentCacheStats(): AttachmentContentCacheStats {
+  return {
+    entries: attachmentContentCache.size,
+    bytes: attachmentContentCacheBytes,
+    evictions: attachmentContentCacheEvictions,
+    budgetBytes: attachmentContentBudgetBytes,
+  };
+}
+
+/** 命中即"最新使用"（Map 迭代序 = 插入序，删了再插即移到末尾） */
+function touchAttachmentContent(id: string, content: string): void {
+  attachmentContentCache.delete(id);
+  attachmentContentCache.set(id, content);
+}
+
+/** 超预算时逐出最久未用的单条（`protectId` = 本次刚写入的那条，永不在本次被逐出） */
+function evictAttachmentContent(protectId?: string): void {
+  while (
+    attachmentContentCacheBytes > attachmentContentBudgetBytes &&
+    attachmentContentCache.size > 1
+  ) {
+    const oldest = attachmentContentCache.keys().next().value as string | undefined;
+    if (oldest === undefined || oldest === protectId) break;
+    const dropped = attachmentContentCache.get(oldest)!;
+    attachmentContentCache.delete(oldest);
+    attachmentContentCacheBytes -= attachmentContentBytes(dropped);
+    attachmentContentCacheEvictions++;
+  }
+}
+
+function putAttachmentContent(id: string, content: string): void {
+  if (attachmentContentCache.has(id)) {
+    // 覆盖：先把旧占用的字节扣掉，避免重复计数
+    attachmentContentCacheBytes -= attachmentContentBytes(attachmentContentCache.get(id)!);
+    attachmentContentCache.delete(id);
+  }
+  attachmentContentCache.set(id, content);
+  attachmentContentCacheBytes += attachmentContentBytes(content);
+  evictAttachmentContent(id);
+}
+
+/** 同步取（命中会刷新 LRU；逐出后返回 undefined ⇒ 调用方走"补一次预取"的既有路径） */
+function getAttachmentContentCached(id: string): string | undefined {
+  const hit = attachmentContentCache.get(id);
+  if (hit !== undefined) touchAttachmentContent(id, hit);
+  return hit;
+}
+
+/** 测试用：把预算临时改小（默认恢复 32MB），并立即按新预算收敛 */
+export function __setAttachmentContentCacheBudgetForTests(bytes?: number): void {
+  attachmentContentBudgetBytes =
+    bytes === undefined ? ATTACHMENT_CONTENT_CACHE_BUDGET_BYTES : Math.max(1, Math.floor(bytes));
+  evictAttachmentContent();
+}
 
 /** 取一次正文并填缓存（未命中时调用；失败只上报，不抛） */
 function warmAttachmentContent(id: string): void {
@@ -53,7 +140,7 @@ function warmAttachmentContent(id: string): void {
   void call
     .then((r) => {
       const content = (r as { content?: string | null })?.content;
-      if (typeof content === "string") attachmentContentCache.set(id, content);
+      if (typeof content === "string") putAttachmentContent(id, content);
     })
     .catch((e) => {
       reportPersistFailure("message.attachmentContent", e, "附件正文未取到（下次读取会再试一次）");
@@ -491,14 +578,16 @@ const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) =
      * 2026-11 语义定稿后，默认列表按 trimmed 过滤、完整历史（listTimelineMessages）才展示；
      * 若镜像不同步，合并会把「索引里已裁剪」的行从日志镜像再读回来（SLOG-8 的 8 条就是这么来的）。
      */
-    const trimMirror = cachedLogMessages.get(sessionId);
-    if (trimMirror) {
+    const trimEntry = cachedLogMessages.get(sessionId);
+    if (trimEntry) {
       const cut = new Set(deletable.map(String));
-      cachedLogMessages.set(
+      const next = trimEntry.messages.map((m) =>
+        cut.has(String(m.id)) ? ({ ...m, hidden: 1, trimmed: 1 } as SessionLogRecord) : m,
+      );
+      // 只改标志、不改条数：totalCount / allIds 原样保留（partial 状态不变）
+      storeLogCacheEntry(
         sessionId,
-        trimMirror.map((m) =>
-          cut.has(String(m.id)) ? ({ ...m, hidden: 1, trimmed: 1 } as (typeof trimMirror)[number]) : m,
-        ),
+        buildLogCacheEntry(next, trimEntry.totalCount, trimEntry.allIds),
       );
     }
     out.deletedMessages += deletable.length;
@@ -568,11 +657,11 @@ export function reloadSessionMessages(sessionId: string, onLoaded?: () => void):
   const port = rustMessagePort();
   if (!port?.messages) {
     // 端口不可用时至少保留旧行为（清日志缓存，让下一次读走权威日志）
-    cachedLogMessages.delete(sessionId);
+    dropLogCacheEntry(sessionId);
     onLoaded?.();
     return;
   }
-  cachedLogMessages.delete(sessionId);
+  dropLogCacheEntry(sessionId);
   try {
     if (port.messages.reload) {
       port.messages.reload(sessionId, onLoaded);
@@ -613,6 +702,14 @@ interface ListMessagesOptions {
   includeTrimmed?: boolean;
   /** 是否应用上下文检查点 cutoff（模型视图） */
   applyCheckpoint?: boolean;
+  /**
+   * 是否**触发整会话镜像加载**（默认 true）。
+   *
+   * `false` 只给"不许把整份正文读进渲染进程"的读者用（水位：`readVisibleMessagesWithoutLoad`）：
+   * 它只用**已经在内存里**的数据（已加载的索引镜像 + 有界日志尾部窗口），
+   * 集合不完整时由调用方用权威计数（`messages.count`）判出来，而不是靠"读空 = 没有"。
+   */
+  hydrate?: boolean;
 }
 
 function listMessagesMergedInternal(
@@ -623,6 +720,7 @@ function listMessagesMergedInternal(
   const includeHidden = options.includeHidden === true;
   const includeTrimmed = includeHidden || options.includeTrimmed === true;
   const applyCheckpoint = options.applyCheckpoint !== false;
+  const hydrate = options.hydrate !== false;
   /**
    * P5 第 10 段：工具调用**从缓存补上**（与 `getMessage` 同一来源）。
    *
@@ -643,8 +741,9 @@ function listMessagesMergedInternal(
    * 不能在索引层先 `slice(-limit)`：epoch marker 可能早于最后 N 条，
    * 先截断会让 cutoff 丢失（模型读到压缩前历史）。limit 统一在**投影之后**应用。
    */
-  const fromIndex = listMessagesFromIndex(sessionId, undefined, includeHidden);
-  const cached = cachedLogMessages.get(sessionId);
+  const fromIndex = listMessagesFromIndex(sessionId, undefined, includeHidden, hydrate);
+  // 读即"最新使用"（LRU）：只有 partial 时 cached.length 才是尾部窗口，见缓存区注释。
+  const cached = touchLogCacheEntry(sessionId)?.messages;
   /**
    * ★ 全量审计（2026-10，高）：**日志镜像为空时也必须过一遍"本进程隐藏过的 id"**。
    *
@@ -658,7 +757,7 @@ function listMessagesMergedInternal(
    * 而不是像排序分支那样落在保留集**之前**。两条路径统一按 `timestamp` 稳定排序。
    */
   if (!cached || cached.length === 0) {
-    const hiddenIds = includeHidden ? new Set<string>() : hiddenMessageIds(sessionId);
+    const hiddenIds = includeHidden ? new Set<string>() : hiddenMessageIds(sessionId, hydrate);
     const visible = hiddenIds.size === 0 ? fromIndex : fromIndex.filter((m) => !hiddenIds.has(m.id));
     const sorted = [...visible].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
     const projected = withToolCalls(
@@ -677,7 +776,7 @@ function listMessagesMergedInternal(
    *
    * 这些行是**软删除**、且 `trimIndexedMessages` 只裁 `hidden = 0` 的行，所以这个集合长期有效。
    */
-  const hiddenIds = includeHidden ? new Set<string>() : hiddenMessageIds(sessionId);
+  const hiddenIds = includeHidden ? new Set<string>() : hiddenMessageIds(sessionId, hydrate);
   const merged = new Map<string, Message>();
   for (const m of fromIndex) {
     /**
@@ -797,6 +896,392 @@ export function listTimelineMessages(sessionId: string, limit?: number): Message
   });
 }
 
+// ========== 分页读（WS2/WS3：UI 的唯一历史读法） ==========
+
+/**
+ * 默认页大小。
+ *
+ * 与 `store.loadMessages` 的首屏窗口取同一个数（50）：首屏就是**一页**，
+ * 不是"读全量再切 50"。两条路径共用这个常量，避免哪天只改了一边。
+ */
+export const DEFAULT_MESSAGE_PAGE_LIMIT = 50;
+
+/** 单页硬上限（与引擎侧 `messages.page` 的白名单上限保持一致） */
+export const MAX_MESSAGE_PAGE_LIMIT = 500;
+
+export type MessagePageErrorCode =
+  /** 端口未注册（没有数据源） */
+  | "no-port"
+  /** 端口在，但没有 `messages.page` 能力（Agent S 的引擎侧尚未就绪） */
+  | "unsupported"
+  /** 引擎返回的形状与契约不符（缺字段 / 超页） */
+  | "contract"
+  /** 这次读失败（IPC/引擎错误） */
+  | "read";
+
+/**
+ * 分页读的**可区分错误**（WS2 契约：失败不许返回空数组冒充"没有更多"）。
+ *
+ * 调用方必须按 `code` 分开处理：
+ * - `no-port` / `unsupported`：读路径**没有这个能力** → UI 显示"读不到"并给重试，
+ *   绝不能渲染成"这个会话没有历史"；
+ * - `contract`：引擎与渲染侧的契约漂移 → 同样不是"没有更多"，应上报；
+ * - `read`：这次读失败（可重试）。
+ */
+export class MessagePageError extends Error {
+  readonly code: MessagePageErrorCode;
+  /** 原始错误（诊断用；故意不放在 `cause` 上：target 是 ES2021，lib 里没有 Error.cause） */
+  readonly detail?: unknown;
+
+  constructor(code: MessagePageErrorCode, message: string, detail?: unknown) {
+    super(message);
+    this.name = "MessagePageError";
+    this.code = code;
+    this.detail = detail;
+  }
+
+  static is(e: unknown): e is MessagePageError {
+    return e instanceof MessagePageError;
+  }
+}
+
+export interface MessagePageOptions {
+  /**
+   * 本页最多几条（1..500，缺省 50）。
+   *
+   * 刻意**必填可选**而不是"省略 = 全量"：分页 API 不存在无界形态，
+   * 漏传只会退到默认页大小，不会把整会话读出来。
+   */
+  limit?: number;
+  /** 向上翻页游标：只取严格早于 `(beforeTimestamp, beforeId)` 的行 */
+  beforeTimestamp?: number;
+  /** 与 `beforeTimestamp` 成对使用；同毫秒多条消息时靠 id 保证不跳行/不重复 */
+  beforeId?: string;
+  /** 含旧压缩 hidden / 索引裁剪 trimmed 行（完整时间线视图） */
+  includeHidden?: boolean;
+  /** 是否带上工具调用（默认 false：工具结果往往很大，列表页不需要） */
+  includeToolCalls?: boolean;
+}
+
+/** 一页消息（**只有这一页**；不含整会话数组） */
+export interface MessagePage {
+  /** 时间升序的一页消息 */
+  items: Message[];
+  /** 更早的方向是否还有（由引擎给，不靠"行数 == limit"猜） */
+  hasMore: boolean;
+  /** 本页最旧一条的时间戳（空页 → null）；下一页的游标 */
+  oldestTimestamp: number | null;
+  /** 与会话过滤条件一致的总行数（includeHidden=false 时是可见行数） */
+  total: number;
+}
+
+interface MessagePageWire {
+  items?: unknown;
+  has_more?: unknown;
+  hasMore?: unknown;
+  oldest_timestamp?: unknown;
+  oldestTimestamp?: unknown;
+  total?: unknown;
+}
+
+function pageLimitOf(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_MESSAGE_PAGE_LIMIT;
+  const n = Math.floor(Number(limit));
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new MessagePageError("contract", `limit 必须是正整数（收到 ${String(limit)}）`);
+  }
+  // 夹到硬上限：调用方传 100000 也只读 500 条，绝不退回无界形态
+  return Math.min(n, MAX_MESSAGE_PAGE_LIMIT);
+}
+
+function wireNumberOrNull(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+/**
+ * 把一页的**原始行**转成 `ToolCall[]`。
+ *
+ * `include_tool_calls` 为真时引擎可能直接内联 `tool_calls`（数组或 JSON 文本）；
+ * 形状不对时**抛**而不是静默丢掉 —— 调用方明确要了工具调用，返回一份没有工具调用的
+ * 消息等于"读到了但少了一半"，比报错更难发现。
+ */
+function pageToolCallsOf(row: Record<string, unknown>): ToolCall[] | undefined {
+  const raw = row.tool_calls ?? row.toolCalls;
+  if (raw === undefined || raw === null) return undefined;
+  let list: unknown = raw;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch (e) {
+      throw new MessagePageError("contract", "messages.page 的 tool_calls 不是合法 JSON", e);
+    }
+  }
+  if (!Array.isArray(list)) {
+    throw new MessagePageError("contract", "messages.page 的 tool_calls 不是数组");
+  }
+  return list.map((entry) => {
+    const o = (entry ?? {}) as Record<string, unknown>;
+    let args: Record<string, unknown> = {};
+    try {
+      args = typeof o.args === "string" ? JSON.parse(o.args) : ((o.args as Record<string, unknown>) ?? {});
+    } catch {
+      args = {};
+    }
+    let metadata: Record<string, unknown> | undefined;
+    try {
+      metadata =
+        typeof o.metadata === "string" ? JSON.parse(o.metadata) : (o.metadata as Record<string, unknown> | undefined);
+    } catch {
+      metadata = undefined;
+    }
+    return {
+      id: String(o.id ?? ""),
+      tool: String(o.tool ?? ""),
+      args,
+      result: (o.result as string | null) ?? undefined,
+      status: (o.status as ToolCall["status"]) ?? "running",
+      ...(metadata ? { metadata } : {}),
+    } as ToolCall;
+  });
+}
+
+/**
+ * 附件**只投影元数据**（正文一律懒加载）。
+ *
+ * 页面行本身不带附件（附件住在另一张表）；这里先认内联形状（引擎/测试双可能给），
+ * 再在 `listMessagesPage` 里按页内 message id 从附件域镜像补一次。
+ * 任何形状下都**不返回正文**：正文可能几十 MB，进列表就等于把 P6 要消灭的占用请回来。
+ */
+function pageAttachmentsOf(row: Record<string, unknown>): MessageAttachment[] | undefined {
+  const raw = row.attachments;
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const textOf = (value: unknown): string | undefined =>
+    typeof value === "string" ? value : undefined;
+  return raw.map((entry) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    return {
+      id: String(a.id ?? ""),
+      name: String(a.name ?? ""),
+      type: String(a.type ?? "file") as MessageAttachment["type"],
+      content: undefined, // 懒加载
+      preview: textOf(a.preview),
+      path: textOf(a.path),
+      sandboxPath: textOf(a.sandboxPath ?? a.sandbox_path),
+      mimeType: textOf(a.mimeType ?? a.mime_type),
+      size: typeof a.size === "number" ? a.size : undefined,
+    } as MessageAttachment;
+  });
+}
+
+/** 一页原始行 → `Message`（复用整条读路径的字段映射，避免两套形状漂移） */
+function pageRowToMessage(row: unknown, includeToolCalls: boolean): Message {
+  if (row === null || typeof row !== "object") {
+    throw new MessagePageError("contract", "messages.page 的 items 里出现了非对象行");
+  }
+  const o = row as Record<string, unknown>;
+  if (typeof o.id !== "string" || o.id.length === 0) {
+    throw new MessagePageError("contract", "messages.page 的行缺少 id");
+  }
+  const timestamp = wireNumberOrNull(o.timestamp);
+  if (timestamp === null) {
+    throw new MessagePageError("contract", `messages.page 的行 ${o.id} 缺少合法 timestamp`);
+  }
+  const base = messageRowToMessage(o as Parameters<typeof messageRowToMessage>[0]) as Message;
+  const toolCalls = includeToolCalls ? pageToolCallsOf(o) : undefined;
+  const attachments = pageAttachmentsOf(o);
+  return {
+    ...base,
+    timestamp,
+    ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
+  } as Message;
+}
+
+/** 把 `messages.page` 的返回值归一化（顺序、游标、总数、附件/工具调用都在这里收口） */
+function normalizeMessagePage(
+  wire: MessagePageWire,
+  ctx: { sessionId: string; limit: number; includeHidden: boolean; includeToolCalls: boolean },
+): MessagePage {
+  if (!wire || typeof wire !== "object") {
+    throw new MessagePageError("contract", "messages.page 返回了空结果（期望结构化对象）");
+  }
+  if (!Array.isArray(wire.items)) {
+    throw new MessagePageError("contract", "messages.page 返回缺少 items 数组");
+  }
+  if (wire.items.length > ctx.limit) {
+    // 超页说明引擎没按 limit 截断 —— 继续收下会把"分页"变回无界读
+    throw new MessagePageError(
+      "contract",
+      `messages.page 返回 ${wire.items.length} 行，超过请求上限 ${ctx.limit}`,
+    );
+  }
+  const rawHasMore = wire.has_more ?? wire.hasMore;
+  if (typeof rawHasMore !== "boolean") {
+    throw new MessagePageError("contract", "messages.page 返回缺少布尔字段 has_more");
+  }
+  const total = wireNumberOrNull(wire.total);
+  if (total === null || total < 0) {
+    throw new MessagePageError("contract", "messages.page 返回缺少合法字段 total");
+  }
+  if (total < wire.items.length) {
+    throw new MessagePageError(
+      "contract",
+      `messages.page 的 total(${total}) 小于本页行数(${wire.items.length})`,
+    );
+  }
+  const items = wire.items.map((row) => pageRowToMessage(row, ctx.includeToolCalls));
+  // 引擎契约是时间升序；这里再排一次只是为了防御（只在**本页内**排序，不碰其它页）
+  items.sort((a, b) => {
+    const dt = (a.timestamp ?? 0) - (b.timestamp ?? 0);
+    if (dt !== 0) return dt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  /**
+   * 附件元数据：按**页内 message id** 补（附件域镜像没就绪时拿不到就留空，
+   * 由 `refreshMessageAttachments` 在域就绪后补 —— 与既有三态一致，不编造空附件）。
+   */
+  const withAttachments = (() => {
+    if (items.length === 0) return items;
+    const byMessage = attachmentsForSessionFromMirror(ctx.sessionId);
+    if (!byMessage) return items;
+    return items.map((m) => {
+      if (m.attachments && m.attachments.length > 0) return m;
+      const atts = byMessage.get(m.id);
+      return atts && atts.length > 0 ? { ...m, attachments: atts } : m;
+    });
+  })();
+  /**
+   * 工具调用：请求了才补。
+   *
+   * 页面命令内联了就用内联的；否则只读**已有缓存**（写路径刚写过的那些）。
+   * 这里刻意**不**对每条消息发一次 `tool_calls.list`：那会把一页变成 N 次 IPC，
+   * 正是分页要避免的形态。未缓存的工具调用由展开时按需取。
+   */
+  const finalItems = ctx.includeToolCalls
+    ? withAttachments.map((m) => {
+        if (m.toolCalls && m.toolCalls.length > 0) return m;
+        const cached = toolCallCache.get(m.id);
+        return cached && cached.length > 0 ? { ...m, toolCalls: cached } : m;
+      })
+    : withAttachments;
+  const oldestWire = wireNumberOrNull(wire.oldest_timestamp ?? wire.oldestTimestamp);
+  const oldestTimestamp =
+    finalItems.length > 0 ? finalItems[0].timestamp : rawHasMore ? oldestWire : null;
+  return { items: finalItems, hasMore: rawHasMore, oldestTimestamp, total };
+}
+
+/**
+ * **异步分页读**（WS2/WS3）—— UI 唯一的整会话历史读法。
+ *
+ * ## 为什么必须是它（而不是 `listMessages(sessionId)`）
+ *
+ * `listMessages` 会先 `RustMessageMirror.ensureLoaded` 把**整会话**拉进渲染进程，
+ * 再合并权威日志、投影、切片。首屏只要 50 条，却为此读了几万条 —— 大会话 OOM 的
+ * 数据层根因就在这里。本函数直接走 `messages.page` 的 keyset 分页：
+ * **不触发镜像加载、不读全量、只返回这一页**。
+ *
+ * ## 失败语义（不许把"读不到"说成"没有更多"）
+ *
+ * - 端口未注册 → `MessagePageError("no-port")`
+ * - 端口无 `messages.page` 能力 → `MessagePageError("unsupported")`
+ * - 形状对不上 → `MessagePageError("contract")`
+ * - 其它失败 → `MessagePageError("read")`
+ *
+ * 任何情况下都**不**回退到 `listMessages` 全量读，也**不**返回空页冒充"到头了"。
+ */
+export async function listMessagesPage(
+  sessionId: string,
+  opts: MessagePageOptions = {},
+): Promise<MessagePage> {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw new MessagePageError("contract", "listMessagesPage 需要非空 sessionId");
+  }
+  const limit = pageLimitOf(opts.limit);
+  const includeHidden = opts.includeHidden === true;
+  const includeToolCalls = opts.includeToolCalls === true;
+  if (opts.beforeId !== undefined && opts.beforeTimestamp === undefined) {
+    throw new MessagePageError("contract", "分页游标必须同时给 beforeTimestamp 与 beforeId");
+  }
+  if (opts.beforeTimestamp !== undefined) {
+    if (!Number.isFinite(opts.beforeTimestamp)) {
+      throw new MessagePageError("contract", "beforeTimestamp 必须是有限数字");
+    }
+    if (typeof opts.beforeId !== "string" || opts.beforeId.length === 0) {
+      throw new MessagePageError("contract", "分页游标必须同时给 beforeTimestamp 与 beforeId");
+    }
+  }
+  let port: ReturnType<typeof getStoragePort>;
+  try {
+    port = getStoragePort();
+  } catch (e) {
+    throw new MessagePageError(
+      "no-port",
+      "存储端口尚未注册，消息分页读无法进行（这不代表这个会话没有历史）",
+      e,
+    );
+  }
+  /**
+   * `message.ts` 的端口类型（`RustMessagePortLike`）只声明了 `execute`，
+   * 而结构化读必须用 `command`。这里按 `StorageDataPort` 的可选能力显式取，
+   * 缺能力时**如实抛**（与 `fts.rebuild` 同一做法），不退回全量读。
+   */
+  const data = port.data as unknown as {
+    command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+  };
+  if (typeof data.command !== "function") {
+    throw new MessagePageError(
+      "unsupported",
+      "存储端口没有 data.command 能力：无法分页读消息（UI 不再回退整会话读；请升级存储端口）",
+    );
+  }
+  const params: Record<string, unknown> = {
+    session_id: sessionId,
+    limit,
+    include_hidden: includeHidden,
+  };
+  if (opts.includeToolCalls) params.include_tool_calls = true;
+  if (opts.beforeTimestamp !== undefined) {
+    params.before_timestamp = opts.beforeTimestamp;
+    params.before_id = opts.beforeId;
+  }
+  let wire: MessagePageWire;
+  try {
+    wire = await data.command<MessagePageWire>("messages.page", params);
+  } catch (e) {
+    if (MessagePageError.is(e)) throw e;
+    const code = (e as { code?: unknown })?.code;
+    const text = e instanceof Error ? e.message : String(e);
+    if (
+      code === "UNSUPPORTED" ||
+      (StorageError.is(e) && e.code === "UNSUPPORTED") ||
+      /unsupported|未知命令|不支持|未实现|unknown command/i.test(text)
+    ) {
+      throw new MessagePageError(
+        "unsupported",
+        `存储引擎不支持 messages.page（这是能力缺失，不代表这个会话没有更多历史）：${text}`,
+        e,
+      );
+    }
+    throw new MessagePageError("read", `消息分页读失败：${text}`, e);
+  }
+  return normalizeMessagePage(wire, { sessionId, limit, includeHidden, includeToolCalls });
+}
+
+/**
+ * **完整时间线的分页读**（含旧压缩 hidden / 索引裁剪 trimmed 行）。
+ *
+ * 与 `listTimelineMessages` 同一视图口径，但只取一页；UI 的完整历史面板用它，
+ * 不再 `readContextHistory` 一次性拿整份 timeline。
+ */
+export function listTimelinePage(sessionId: string, opts: MessagePageOptions = {}): Promise<MessagePage> {
+  return listMessagesPage(sessionId, { ...opts, includeHidden: true });
+}
+
 /**
  * **DisplayView**：用户 / 手机 / 分叉看到的视图（D1 / E5 / D11 的唯一读法收口）。
  *
@@ -871,11 +1356,11 @@ export function pickExtractionMessages<T>(visible: readonly T[], timeline: reado
  * 而**镜像的 `hiddenIds()` 只返回 `hidden=1 && trimmed≠1` 的那些** ——
  * 这里因此不需要任何进程内状态，也不需要"事后减掉裁剪那批"的第二段逻辑。
  */
-function hiddenMessageIds(sessionId: string): Set<string> {
+function hiddenMessageIds(sessionId: string, hydrate = true): Set<string> {
   // 迁移期分流：走 Rust 时**必须**用镜像的 hidden 集合 ——
   // 索引里的 hidden 状态是权威（软删除行只在索引里），用旧库那份会把已压缩的消息**复活**
   // （见 listMessagesMerged 的注释：那正是"压缩了 840 条、上下文一点没小"的机制）。
-  const routed = rustMessageSource(sessionId);
+  const routed = rustMessageSource(sessionId, hydrate);
   const out = new Set<string>();
   if (routed?.messages) {
     for (const id of routed.messages.hiddenIds(sessionId)) out.add(id);
@@ -926,82 +1411,258 @@ function hiddenMessageIds(sessionId: string): Set<string> {
  */
 
 /**
- * 会话日志的内存镜像（由 hydrateSessionLog 填充）。
+ * 会话日志的内存镜像（由 hydrateSessionLog 填充）—— **有界尾部窗口 + 显式 partial**。
  *
- * ## ⚠️ 第 63 轮：这是"审计点名的第二条无上界结构"，但**它不能按预算逐出**
+ * ## 历史（为什么它曾经不能加界，以及现在为什么可以）
  *
- * 稳定性审计第 ④ 节把它与 `RustEventMirror` 并列（`message.ts:704`）：每个被访问过的
- * 会话的**全部消息正文**常驻，而清理入口 `clearSessionLogCache` 在生产代码里没有调用者。
- * 现状与本轮结论：
+ * 稳定性审计第 ④ 节点名过它（`message.ts:704`）：每个被访问过的会话的**全部正文**常驻。
+ * 第 63 轮的结论是"不能按预算逐出" —— 因为 `listMessages` 是同步合并读，被索引裁剪
+ * （`hidden = 1, trimmed = 1`）的行只存在于日志那一侧；逐出后读者会**少看到一截**，
+ * 而当时的读路径（`store.loadMessages`）只在结果为空时才补读，非空变少没有任何信号。
  *
- * ### 为什么它会长到很大（谁把日志灌进来的，以及真机上的量级）
+ * WS2/WS3 之后前提变了：UI 的首屏/翻页改走 `listMessagesPage`（引擎分页，不经过本缓存），
+ * 本缓存只剩"同步合并兜底 / agent / fork 等内部读"。所以现在按 WS4 的要求加界，
+ * 同时把"不完整"显式表达出来（见下）。
  *
- * 不是"用户点开多少会话"，而是"**进程里有谁按会话扫过一遍**"：
- * `maintenance.ts` 的 `detectSessionsBehindLog` 为了让"索引落后于权威日志"能被发现，
- * 会**主动把每个会话的日志读一遍**（`ensureSessionLogHydrated`，见那里的长注释）；
- * `session-log-bridge.ts` 重建索引时也是按批 `hydrateSessionLog`。
- * 于是一次启动维护就把**全部会话的正文**留在了这个 Map 里。
+ * ## 三条硬约束（缺一不可）
  *
- * 这个 Map 存的就是 `readSessionMessages()` 的解析结果，所以它的量级**直接**等于
- * `%APPDATA%\com.codem.app\sessions\*.jsonl` 的规模。本机真机库只读实测（第 63 轮）：
+ * 1. **单会话按条数 + 字节截尾**：只保留最新 `MAX_LOG_MESSAGES_PER_SESSION`（500）条，
+ *    且按 UTF-16 上界估算不超过 `MAX_LOG_CACHE_BYTES`（64MB），更早的正文直接释放；
+ * 2. **全局 LRU**：所有会话合计超过 64MB 时逐出最久未被读的**整份**会话（本次正在
+ *    读/写的那一份永不在本次操作中被逐出，即"non-active"才逐出）；
+ * 3. **绝不说"全量"**：被截尾的会话 `sessionLogCachePartial(sessionId) === true`，
+ *    `logCacheStats()` 给出保留条数/日志总数/占用字节。`sessionLogReadState` 仍是
+ *    三态（hydrated / pending / failed），partial 是**第二个维度**：
+ *    `hydrated + partial` = "读过，但只有尾部"。
  *
- * | 项 | 实测 |
- * | --- | --- |
- * | 日志文件数 / 总字节 | **6 个 / 7,491,983 B（7.14 MiB）** |
- * | 其中仍在库里的两个会话 | 2,793,371 B + 1,741,168 B = **4,534,539 B** |
- * | 其中**会话行已不存在**（日志里有 `__session_deleted__` 墓碑）的两个 | 1,478,481 B × 2 = **2,956,962 B** |
+ * ## 为什么截尾不会制造"假的到底了"
  *
- * 也就是说：**本机此刻就有 2.96 MB 的"已删除会话正文"会被启动维护重新读进内存**
- * 而永远不会被任何读者用到（`listSessionLogs()` 列的是磁盘文件，不看会话表）。
- * 这正是下面那个清扫点存在的理由 —— 它不是理论风险，是这台机器上正在发生的量。
+ * - `totalCount` 记的是**日志里的真实条数**（截尾前），所以 `logLiveMessageCount` 仍返回
+ *   真实条数而不是尾部条数：维护对账与 `store` 的"还有更多"不会被截尾骗成"到底了"；
+ * - partial 时额外保留**全量 id 列表**（只有字符串，不含正文）：`rebuildSessionFts` 的
+ *   `keep_ids` 用它保住老行的全文索引，不会因为缓存只有尾部就把它们当孤儿删掉；
+ * - 需要完整正文的内部读者（fork / 手机 `session.get` / 导出等）**必须改走分页 API**，
+ *   或在读之前检查 `sessionLogCachePartial`。只拿 `sessionLogReadState === "hydrated"`
+ *   当作"全文已就绪"是**不成立的**（这正是本条要求显式 partial 的原因）。
  *
- * ### 为什么本轮**不给它加预算/LRU**（这条是量过之后才敢下的结论）
+ * ## 记账口径
  *
- * `listMessages`（= `listMessagesMerged`）是**同步**读，它把"索引视图 + 日志镜像"合并起来，
- * 而被索引裁剪掉的历史（`hidden = 1, trimmed = 1`）**只存在于日志那一侧**
- * （`listMessagesFromIndex` 是 `WHERE hidden = 0` 的索引视图，见本文件第 404-414 行的对照表）。
- * 真机库实测（只读统计）：会话 `1788268497135-31x6vdt97` 共 657 行，其中
- * **157 行是 `hidden = 1, trimmed = 1`** —— 也就是**索引视图只有 500 行**，
- * 另外 24% 的用户历史只有"日志合并"这一条路读得到。
- * 于是"按预算逐出某个会话的日志镜像"意味着：
+ * 正文按 UTF-16 上界（`length * 2`），工具调用/附件/元数据按 JSON 文本上界，另加每会话
+ * 固定对象开销。真实上界是 `max(64MB, 单条最大消息 + id 表)`：单条就超预算时保留它，
+ * 否则每次打开都要重新读（与 `attachmentContentCache` 同一条取舍）。
  *
- * 1. 该会话的读者**立刻少看到 157 条**（且不是"读不到"而是"读到了更少的集合"——
- *    这正是本仓库反复修的"塌陷"，只是不再报错、更难发现）；
- * 2. **没有任何东西会把它补回来**：`store.loadMessages` 只在合并结果**为空**时才去
- *    `ensureSessionLogHydrated`（`store.ts:513` 起的那一整段都在 `if (totalCount === 0)` 里），
- *    而 UI 的"正在读取历史…/暂时读不到"也只在 `messages.length === 0` 时渲染
- *    （`ChatPanel.tsx:762/802`）。非空但变少的读，界面上**完全没有任何信号**。
- *
- * 还有两条同方向的证据：
- *
- * 3. 逐出**无法保证不碰"正在被 UI 读的会话"**：存储层没有任何"当前会话"的概念
- *    （全仓 grep：storage 里没有 current session 键；`store.ts` 把它存在 React state 里），
- *    而 `listMessages` 还被 fork / 父会话 / 不在场会话的维护路径调用
- *    （`core/store.ts:364`、`core/llm/index.ts:1722`、`runtime-invariants.ts:116`…），
- *    所以"最近被读的会话"这个信号**不等于**"UI 正在看的会话"；
- * 4. fork 这类路径会把读到的结果**写进新会话的日志**：一次"少 157 条"的读会被**固化**下来，
- *    比显示层少几条严重得多。
- *
- * 结论：**预算/逐出需要先把"非空但不完整"这一态表达出来**（例如让
- * `listMessages` 的调用方能区分三态并触发重新 hydrate，那是 `store.ts` 的改动，
- * 不在本轮所有权内）。在没有那一步之前，硬加预算就是用"静默少历史"换内存 —— 不划算。
- * （对照：事件镜像那一侧本轮的预算之所以能加，是因为它的 `isLoaded` 让"未加载"这一态
- * 本来就被表达出来，且每个读它的消费者都按"未加载不路由"处理。）
- *
- * ### 本轮做了什么（真实生产时机 + 只释放**可证明没有读者**的会话）
- *
- * `releaseSessionLogCache()`：只在该会话**已被删除**（会话行删掉、日志留下墓碑，
- * 即"这个 id 再也不会被任何用户面读路径合法地读"）时释放。
- * 两个调用点都是生产路径：`session.ts::deleteSession`（删除成功之后）与
- * `maintenance.ts::detectSessionsBehindLog`（对磁盘上有日志但已带墓碑的会话做一次清扫）。
- *
- * 顺带修掉一个一直存在的小缺陷：删除会话后**日志文件一个字节没动**（设计如此，见
- * `deleteSessionLog` 的注释），于是"已删除的会话"在本进程里还能通过这份内存镜像
- * 被 `listMessages` 读出一整段历史；释放之后读回 0 条才是事实。
- * （若之后又有一次迟到的 hydrate 把日志读回来，它仍会重新驻留 —— 读路径不按
- * **会话**墓碑过滤日志；本函数只负责"删除后不再常驻"，不改变日志文件本身。）
+ * `releaseSessionLogCache()` 仍然只释放"会话已删除、可证明没有读者"的会话；
+ * 预算逐出是另一条路径（LRU），两者都不改变日志文件本身。
  */
-const cachedLogMessages = new Map<string, Awaited<ReturnType<typeof readSessionMessages>>["messages"]>();
+export const MAX_LOG_CACHE_BYTES = 64 * 1024 * 1024;
+
+/** 单会话最多保留多少条正文（更早的标 partial，由分页 API 读） */
+export const MAX_LOG_MESSAGES_PER_SESSION = 500;
+
+export interface SessionLogCacheStats {
+  /** 当前驻留的会话数 */
+  entries: number;
+  /** 正文 + id 表的 UTF-16 上界估算 */
+  bytes: number;
+  budgetBytes: number;
+  /** 实际保留的正文条数（所有会话） */
+  messagesRetained: number;
+  /** 日志里的真实条数（含未保留正文的头部） */
+  messagesTotal: number;
+  /** 被截尾的会话数（`sessionLogCachePartial` 为真的那些） */
+  partialEntries: number;
+  /** 全局 LRU 已逐出的会话数 */
+  evictions: number;
+  maxMessagesPerSession: number;
+}
+
+type SessionLogMessages = Awaited<ReturnType<typeof readSessionMessages>>["messages"];
+type SessionLogRecord = SessionLogMessages[number];
+
+interface SessionLogCacheEntry {
+  /** 实际驻留的尾部窗口 */
+  messages: SessionLogMessages;
+  /** 日志里的真实条数（截尾前；`logLiveMessageCount` 用它） */
+  totalCount: number;
+  /** partial 时的全量 id（保 FTS keep_ids / 诊断）；完整驻留时为 null */
+  allIds: string[] | null;
+  bytes: number;
+  partial: boolean;
+}
+
+const cachedLogMessages = new Map<string, SessionLogCacheEntry>();
+let logCacheBytes = 0;
+let logCacheEvictions = 0;
+let logCacheBudgetBytes = MAX_LOG_CACHE_BYTES;
+
+function utf16BytesOf(value: unknown): number {
+  return typeof value === "string" ? value.length * 2 : 0;
+}
+
+function jsonBytesOf(value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  try {
+    const text = JSON.stringify(value);
+    return typeof text === "string" ? text.length * 2 : 0;
+  } catch {
+    return 0; // 不可序列化（理论上的循环引用）按 0 记，绝不让记账把读路径弄崩
+  }
+}
+
+/** 单条日志记录的内存上界估算（正文 / 推理 / 工具结果是量级大头） */
+function estimateLogRecordBytes(rec: SessionLogRecord): number {
+  const r = rec as unknown as Record<string, unknown>;
+  let bytes = 64; // 对象头 + 固定标量键
+  bytes += utf16BytesOf(r.id) + utf16BytesOf(r.role) + utf16BytesOf(r.content);
+  bytes += utf16BytesOf(r.reasoning) + utf16BytesOf(r.model) + utf16BytesOf(r.status);
+  bytes += jsonBytesOf(r.toolCalls) + jsonBytesOf(r.generatedFiles);
+  bytes += jsonBytesOf(r.retrievedSources) + jsonBytesOf(r.metadata) + jsonBytesOf(r.attachments);
+  return bytes;
+}
+
+function logIdBytesOf(id: string): number {
+  return id.length * 2 + 24;
+}
+
+function idListBytes(ids: readonly string[]): number {
+  let bytes = 0;
+  for (const id of ids) bytes += logIdBytesOf(id);
+  return bytes;
+}
+
+/**
+ * 把一组消息收敛成"尾部窗口"（按条数与字节双上限）。
+ *
+ * `totalCount` 是**日志里的真实条数**（调用方给；append/update 时由既有 entry 推算），
+ * `allIdsHint` 是 partial entry 已经持有的全量 id（避免每次 append 都重建）。
+ */
+function buildLogCacheEntry(
+  source: SessionLogMessages,
+  totalCount: number,
+  allIdsHint: string[] | null = null,
+): SessionLogCacheEntry {
+  if (totalCount <= 0) {
+    return { messages: [], totalCount: 0, allIds: null, bytes: 0, partial: false };
+  }
+  if (source.length === 0) {
+    // 尾部被删空但日志里还有未驻留的头部：仍是 partial（不许把"没正文"说成"完整"）
+    return {
+      messages: [],
+      totalCount,
+      allIds: allIdsHint,
+      bytes: allIdsHint ? idListBytes(allIdsHint) : 0,
+      partial: true,
+    };
+  }
+  const maxKeep = Math.min(source.length, MAX_LOG_MESSAGES_PER_SESSION);
+  /** source 可能只是尾部窗口（allIdsHint 给出时），只能按 source 的长度取窗口 */
+  const allIdsForBudget =
+    allIdsHint ??
+    (source.length > MAX_LOG_MESSAGES_PER_SESSION
+      ? source.map((m) => String((m as { id?: unknown }).id ?? ""))
+      : null);
+  const idBytes = allIdsForBudget ? idListBytes(allIdsForBudget) : 0;
+  const bodyBudget = Math.max(0, logCacheBudgetBytes - idBytes);
+  let start = source.length;
+  let bodyBytes = 0;
+  for (let i = source.length - 1; i >= source.length - maxKeep; i--) {
+    const b = estimateLogRecordBytes(source[i]);
+    // 最新一条无论多大都保留（否则每次打开都重读）；更早的按预算截断
+    if (start < source.length && bodyBytes + b > bodyBudget) break;
+    bodyBytes += b;
+    start = i;
+  }
+  const messages = source.slice(start);
+  const partial = messages.length < totalCount;
+  const allIds = partial
+    ? (allIdsForBudget ?? source.map((m) => String((m as { id?: unknown }).id ?? "")))
+    : null;
+  const bytes = bodyBytes + (allIds ? idListBytes(allIds) : 0);
+  return { messages, totalCount, allIds, bytes, partial };
+}
+
+/** 命中即"最新使用"（Map 迭代序 = 插入序，删了再插即移到末尾） */
+function touchLogCacheEntry(sessionId: string): SessionLogCacheEntry | undefined {
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry) return undefined;
+  cachedLogMessages.delete(sessionId);
+  cachedLogMessages.set(sessionId, entry);
+  return entry;
+}
+
+/** 全局 LRU：逐出最久未读的整份会话；`protectSessionId`（本次读写的那份）永不逐出 */
+function evictLogCache(protectSessionId?: string): void {
+  while (logCacheBytes > logCacheBudgetBytes && cachedLogMessages.size > 1) {
+    const oldest = cachedLogMessages.keys().next().value as string | undefined;
+    if (oldest === undefined || oldest === protectSessionId) break;
+    const dropped = cachedLogMessages.get(oldest);
+    if (!dropped) break;
+    cachedLogMessages.delete(oldest);
+    logCacheBytes -= dropped.bytes;
+    logCacheEvictions++;
+  }
+}
+
+function storeLogCacheEntry(sessionId: string, entry: SessionLogCacheEntry): void {
+  const prev = cachedLogMessages.get(sessionId);
+  if (prev) logCacheBytes -= prev.bytes;
+  cachedLogMessages.delete(sessionId);
+  cachedLogMessages.set(sessionId, entry);
+  logCacheBytes += entry.bytes;
+  evictLogCache(sessionId);
+}
+
+/** 丢弃一份驻留（删除/重载/清空共用；只做记账，不改读取状态） */
+function dropLogCacheEntry(sessionId: string): SessionLogCacheEntry | undefined {
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry) return undefined;
+  cachedLogMessages.delete(sessionId);
+  logCacheBytes -= entry.bytes;
+  return entry;
+}
+
+/**
+ * 该会话的缓存是否**只是尾部窗口**（更早历史未驻留）。
+ *
+ * 只在 `sessionLogReadState(sessionId) === "hydrated"` 时有意义：
+ * `true` = 读过日志、但只保留了尾部；需要完整历史的读者必须走分页 API。
+ * 没有缓存（pending/failed）时返回 `false` —— 那不是"完整"，是"还没读"。
+ */
+export function sessionLogCachePartial(sessionId: string): boolean {
+  return cachedLogMessages.get(sessionId)?.partial === true;
+}
+
+/** 日志缓存的有界性诊断（测试/维护用） */
+export function logCacheStats(): SessionLogCacheStats {
+  let messagesRetained = 0;
+  let messagesTotal = 0;
+  let partialEntries = 0;
+  for (const entry of cachedLogMessages.values()) {
+    messagesRetained += entry.messages.length;
+    messagesTotal += entry.totalCount;
+    if (entry.partial) partialEntries++;
+  }
+  return {
+    entries: cachedLogMessages.size,
+    bytes: logCacheBytes,
+    budgetBytes: logCacheBudgetBytes,
+    messagesRetained,
+    messagesTotal,
+    partialEntries,
+    evictions: logCacheEvictions,
+    maxMessagesPerSession: MAX_LOG_MESSAGES_PER_SESSION,
+  };
+}
+
+/**
+ * 测试用：临时缩小预算（默认恢复 64MB）并立即按新预算收敛。
+ *
+ * 不为测试真分配 64MB；预算语义（逐出/边界）与生产完全同一段代码。
+ */
+export function __setSessionLogCacheBudgetForTests(bytes?: number): void {
+  logCacheBudgetBytes = bytes === undefined ? MAX_LOG_CACHE_BYTES : Math.max(1, Math.floor(bytes));
+  evictLogCache();
+}
 
 /**
  * 写穿日志镜像：本进程新写/更新的行必须立刻出现在镜像里。
@@ -1011,16 +1672,52 @@ const cachedLogMessages = new Map<string, Awaited<ReturnType<typeof readSessionM
  * 但仍然是「本回合刚写的 assistant/tool 行能不能被下一次上下文重建读到」的前提。
  */
 function noteLogMirrorWrite(sessionId: string, message: Record<string, unknown>): void {
-  const mirror = cachedLogMessages.get(sessionId);
-  if (!mirror) return;
-  const idx = mirror.findIndex((m) => String(m.id) === String(message.id));
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry) return;
+  const idx = entry.messages.findIndex((m) => String(m.id) === String(message.id));
   if (idx < 0) {
-    cachedLogMessages.set(sessionId, [...mirror, message as never]);
+    /**
+     * 尾部窗口里没有这个 id：有两种可能，**不能都当成新增**。
+     *
+     * - `allIds` 里有它 ⇒ 这是一条**未驻留头部的老消息被更新**（编辑/回写/迁移）：
+     *   真实条数不变（否则 `logLiveMessageCount` 会越更新越大）；把新版本放进窗口后
+     *   按 timestamp 重新排序（与 `readSessionMessages` 同一口径），它通常会因太旧再次
+     *   落出窗口 —— 没关系，索引里是新值，下次 hydrate 也会读到新值。
+     * - 不在 `allIds` 里（或本来就完整驻留）⇒ 确实是新增：真实条数 +1。
+     */
+    const knownHeadId = entry.allIds?.includes(String(message.id)) === true;
+    const appended = [...entry.messages, message as unknown as SessionLogRecord];
+    if (knownHeadId) {
+      appended.sort((a, b) => ((a as { timestamp?: number }).timestamp ?? 0) - ((b as { timestamp?: number }).timestamp ?? 0));
+    }
+    storeLogCacheEntry(
+      sessionId,
+      buildLogCacheEntry(
+        appended,
+        knownHeadId ? entry.totalCount : entry.totalCount + 1,
+        entry.allIds,
+      ),
+    );
     return;
   }
-  const next = mirror.slice();
-  next[idx] = { ...mirror[idx], ...message } as never;
-  cachedLogMessages.set(sessionId, next);
+  const previous = entry.messages[idx];
+  const nextMessages = entry.messages.slice();
+  nextMessages[idx] = { ...previous, ...message } as SessionLogRecord;
+  const delta = estimateLogRecordBytes(nextMessages[idx]) - estimateLogRecordBytes(previous);
+  if (entry.bytes + delta <= logCacheBudgetBytes) {
+    // 快路径：只覆盖一条，按差值记账（不重算整个窗口）
+    storeLogCacheEntry(sessionId, {
+      ...entry,
+      messages: nextMessages,
+      bytes: Math.max(0, entry.bytes + delta),
+    });
+  } else {
+    // 正文变大到越过预算：重新按尾部窗口收敛
+    storeLogCacheEntry(
+      sessionId,
+      buildLogCacheEntry(nextMessages, entry.totalCount, entry.allIds),
+    );
+  }
 }
 
 /** 第 91 波：索引不可用只提示一次（数据库致命时否则每次读都刷一行） */
@@ -1050,11 +1747,8 @@ function noteLogMirrorWrite(sessionId: string, message: Record<string, unknown>)
  * - `sessionId`：`Message` 没有这个字段（会话归属由调用方按 id 查，见 `currentSessionIdForMessage`）；
  * - `deleted`：墓碑行在 `readSessionMessages` 里就被丢掉了，镜像里不可能有。
  */
-export function logMirrorMessage(sessionId: string, id: string): Message | null {
-  const mirror = cachedLogMessages.get(sessionId);
-  if (!mirror) return null;
-  const rec: any = mirror.find((m) => m.id === id);
-  if (!rec) return null;
+/** 一条权威日志记录 → `Message`（`logMirrorMessage` 与分页兜底共用同一份字段清单） */
+function logRecordToMessage(rec: any): Message {
   return {
     id: rec.id,
     role: rec.role,
@@ -1073,6 +1767,67 @@ export function logMirrorMessage(sessionId: string, id: string): Message | null 
     ...(rec.attachments ? { attachments: rec.attachments } : {}),
     ...(rec.metadata ? { metadata: rec.metadata } : {}),
   } as Message;
+}
+
+export function logMirrorMessage(sessionId: string, id: string): Message | null {
+  const entry = touchLogCacheEntry(sessionId);
+  if (!entry) return null;
+  const rec: any = entry.messages.find((m) => m.id === id);
+  if (!rec) return null;
+  return logRecordToMessage(rec);
+}
+
+/**
+ * 从**已 hydrate 的权威日志镜像**里取最后 `limit` 条（有界窗口，不新读文件）。
+ *
+ * ## 为什么需要它（而不是在这里再读一遍日志）
+ *
+ * `listMessagesPage` 读的是 SQLite 索引。索引是**可重建的查询索引**：被索引裁剪
+ * （`hidden=1, trimmed=1`）的行仍在库里，所以正常情况下分页读得到；但"索引被整体
+ * 清空 / 崩溃丢掉写入、权威日志还在"是一种真实形态（`LOGLAG-1` 守的就是它）。
+ * 旧读路径靠 `listMessages` 的"索引 + 日志合并"救回来，而分页读不能为了这个场景
+ * 退回整会话读 —— 于是这里提供一个**页大小**的日志尾部投影。
+ *
+ * ## 契约（三态，不许含糊）
+ *
+ * - 日志**没 hydrate** → `null`（"不知道"，调用方必须继续等 hydrate 或如实报读不到）；
+ * - hydrate 了 → 最后 `limit` 条（可能为空数组 = 日志确实没有消息）。
+ *
+ * 返回的是**已存在镜像的切片**：不复制整份数组、不触发任何 IO、不做全量投影。
+ */
+export function listLogMirrorTail(
+  sessionId: string,
+  limit = DEFAULT_MESSAGE_PAGE_LIMIT,
+  opts: { includeHidden?: boolean; includeToolCalls?: boolean } = {},
+): Message[] | null {
+  const mirror = touchLogCacheEntry(sessionId)?.messages;
+  if (!mirror) return null;
+  const n = pageLimitOf(limit);
+  const includeHidden = opts.includeHidden === true;
+  const includeToolCalls = opts.includeToolCalls === true;
+  const picked: any[] = [];
+  // 从尾部往前收集 n 条可见行，再反转回时间升序 —— 只碰这一页，不复制整份镜像
+  for (let i = mirror.length - 1; i >= 0 && picked.length < n; i--) {
+    const rec: any = mirror[i];
+    if (!rec || typeof rec.id !== "string") continue;
+    if (rec.deleted === true) continue;
+    if (!includeHidden && isCompressedHidden(rec)) continue;
+    if (!includeHidden && trimmedFlagOf(rec) !== 0) continue;
+    picked.push(rec);
+  }
+  picked.reverse();
+  const attachmentsByMessage =
+    picked.length > 0 ? attachmentsForSessionFromMirror(sessionId) : undefined;
+  return picked.map((rec) => {
+    const msg = logRecordToMessage(rec);
+    if (includeToolCalls && (!msg.toolCalls || msg.toolCalls.length === 0)) {
+      const cached = toolCallCache.get(msg.id);
+      if (cached && cached.length > 0) msg.toolCalls = cached;
+    }
+    if (msg.attachments && msg.attachments.length > 0) return msg;
+    const atts = attachmentsByMessage?.get(msg.id);
+    return atts && atts.length > 0 ? { ...msg, attachments: atts } : msg;
+  });
 }
 
 /**
@@ -1162,8 +1917,9 @@ function mergeAttachments(
 
 /** 在整个日志镜像里找一个消息 id 属于哪个会话（索引不可用时的兜底） */
 function sessionIdFromLogMirror(messageId: string): string | null {
-  for (const [sessionId, mirror] of cachedLogMessages) {
-    if (mirror.some((m) => m.id === messageId)) return sessionId;
+  // 只做只读扫描，不用 `touchLogCacheEntry`（遍历中删/插 Map 会干扰迭代）
+  for (const [sessionId, entry] of cachedLogMessages) {
+    if (entry.messages.some((m) => m.id === messageId)) return sessionId;
   }
   return null;
 }
@@ -1194,7 +1950,11 @@ export async function hydrateSessionLog(sessionId: string): Promise<number> {
       logReadFailures.delete(sessionId);
       return messages.length;
     }
-    cachedLogMessages.set(sessionId, messages);
+    /**
+     * WS4：写入的是**有界尾部窗口**（最多 500 条 / 64MB），不是整份解析结果。
+     * 返回值仍是日志里的真实条数（调用方契约不变）；更早的历史由分页 API 读。
+     */
+    storeLogCacheEntry(sessionId, buildLogCacheEntry(messages, messages.length));
     logReadFailures.delete(sessionId);
     return messages.length;
   } catch (e) {
@@ -1206,8 +1966,14 @@ export async function hydrateSessionLog(sessionId: string): Promise<number> {
 
 /** 测试/会话关闭时清理镜像（生产路径请用 `releaseSessionLogCache`，它会做安全判据与留痕） */
 export function clearSessionLogCache(sessionId?: string): void {
-  if (sessionId) cachedLogMessages.delete(sessionId);
-  else cachedLogMessages.clear();
+  if (sessionId) {
+    dropLogCacheEntry(sessionId);
+    return;
+  }
+  cachedLogMessages.clear();
+  logCacheBytes = 0;
+  // 全清是一份完整动作：逐出计数一并归零，测试才能断言"清空后从 0 开始"
+  logCacheEvictions = 0;
 }
 
 /**
@@ -1241,8 +2007,8 @@ export function clearSessionLogCache(sessionId?: string): void {
  */
 export function releaseSessionLogCache(sessionId: string, reason: string): boolean {
   if (!sessionId) return false;
-  const held = cachedLogMessages.get(sessionId);
-  const had = cachedLogMessages.delete(sessionId);
+  const held = dropLogCacheEntry(sessionId);
+  const had = held !== undefined;
   // "读失败"标记一起清：会话都删了，这个 id 的读取状态没有意义，
   // 留着会让 `sessionLogReadState` 对一个不存在的会话报 `failed`。
   logReadFailures.delete(sessionId);
@@ -1271,7 +2037,7 @@ export function releaseSessionLogCache(sessionId: string, reason: string): boole
   }
   if (had) {
     console.log(
-      `[SessionJSONL] 释放会话日志镜像 sessionId=${sessionId}（${held?.length ?? 0} 条，${reason}）—— 内存回收，非失败`,
+      `[SessionJSONL] 释放会话日志镜像 sessionId=${sessionId}（${held?.messages.length ?? 0} 条，${reason}）—— 内存回收，非失败`,
     );
   }
   return had;
@@ -1356,9 +2122,16 @@ export function __resetSessionLogReadFailuresForTests(): void {
  * 因此这里数的是 `readSessionMessages` 去重、去墓碑之后留下的全部记录。
  */
 export function logLiveMessageCount(sessionId: string): number | null {
-  const cached = cachedLogMessages.get(sessionId);
-  if (!cached) return null;
-  return cached.length;
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry) return null;
+  /**
+   * WS4：返回**日志里的真实条数**（`totalCount`），不是尾部窗口的条数。
+   *
+   * 缓存可能只保留最后 500 条（`sessionLogCachePartial`），但维护对账 / store 的
+   * "还有更多"要的是真实总数 —— 返回 `messages.length` 会把 8000 条的会话谎报成 500 条，
+   * 让 `indexRows < logIds` 永远不成立（漏报落后），或让界面以为只有 500 条。
+   */
+  return entry.totalCount;
 }
 
 /**
@@ -1374,15 +2147,25 @@ export function listMessages(sessionId: string, limit?: number): Message[] {
   return listMessagesMerged(sessionId, limit);
 }
 
-/** 只读 SQLite 索引（内部/诊断用）；对外请用 `listMessages`（会合并权威日志） */
-export function listMessagesFromIndex(sessionId: string, limit?: number, includeHidden = false): Message[] {
+/**
+ * 只读 SQLite 索引（内部/诊断用）；对外请用 `listMessages`（会合并权威日志）
+ *
+ * @param hydrate 是否触发整会话镜像加载（默认 true）。`false` 只给
+ *   "不许把整份正文读进渲染进程"的读者用（水位），见 `ListMessagesOptions.hydrate`。
+ */
+export function listMessagesFromIndex(
+  sessionId: string,
+  limit?: number,
+  includeHidden = false,
+  hydrate = true,
+): Message[] {
   /**
    * 迁移期分流（P3 第 7 段）：端口是 rust 且该会话索引**已加载** → 从镜像读。
    *
    * 这里是读路径的入口（在 `listMessagesMerged` 里比 `hiddenMessageIds` 先执行），
    * 所以把"触发加载"放在这里，能保证同一个会话的 hidden 状态与列表来自**同一份数据**。
    */
-  const routed = rustMessageSource(sessionId);
+  const routed = rustMessageSource(sessionId, hydrate);
   if (routed) {
     const all = routed.messages!.list(sessionId);
     // 与旧实现的语义对齐：默认只含可见行；完整时间线显式 includeHidden。
@@ -1512,7 +2295,7 @@ function queueAttachmentExternalization(attachmentId: string, name: string, cont
          * 于是"已外置且已预热"的附件在 B 态也能同步读到全文（不必先失败一次再重试）。
          * 标记是几个字符的短串，缓存它没有内存代价。
          */
-        attachmentContentCache.set(attachmentId, marker);
+        putAttachmentContent(attachmentId, marker);
         void port.data
           .execute("attachments.update", { id: attachmentId, content: marker, preview })
           .catch((e) => {
@@ -1595,7 +2378,13 @@ export async function rebuildSessionFts(sessionId: string): Promise<{ removed: n
   // 端口没接手时的诚真空结果：索引对齐无可作为（返回 {0,0}）
   const port = rustMessagePort();
   if (!port) return out;
-  const keepIds = (cachedLogMessages.get(sessionId) ?? []).map((m) => m.id);
+  /**
+   * WS4：`keep_ids` 用**日志里的全量 id** —— partial 缓存只有尾部正文，但 `allIds`
+   * 保留了完整 id 列表；用它才能保住"日志里存在、索引里没有"的老行（被索引裁剪的
+   * 历史）不被当成孤儿删掉。若没有缓存（未 hydrate），保持既有行为（空集合）。
+   */
+  const keepEntry = cachedLogMessages.get(sessionId);
+  const keepIds = keepEntry ? (keepEntry.allIds ?? keepEntry.messages.map((m) => m.id)) : [];
   try {
     /**
      * ⚠️ 必须用**结构化结果**那条通道（`data.command`），**不能**用 `data.execute`。
@@ -1671,7 +2460,7 @@ function warmAttachmentContentFromFiles(id: string): void {
       const path = await findExternalFileByAttachmentId(id);
       if (!path) return;
       const marker = `file:${path}`;
-      attachmentContentCache.set(id, marker);
+      putAttachmentContent(id, marker);
       await hydrateAttachmentsForSession([{ id, content: marker }]);
     } catch {
       /* 找不到 / 读不回来：保持「尚未预热」，与既有约定一致 */
@@ -1688,7 +2477,7 @@ export function getAttachmentContent(id: string): string | undefined {
    * 未命中时返回 `undefined` 并触发一次预取 —— 与"外置附件尚未预热"完全同一套约定：
   **宁可说"还没预热"，也绝不把标记当正文**。
    */
-  const cachedContent = attachmentContentCache.get(id);
+  const cachedContent = getAttachmentContentCached(id);
   if (cachedContent !== undefined) return resolveAttachmentText(cachedContent);
 
   // 索引里可能压根没有这一行（重建后）⇒ 同时试「按 id 在附件目录里找回文件」
@@ -1707,6 +2496,9 @@ export function getAttachmentContent(id: string): string | undefined {
  */
 export function __resetAttachmentContentCacheForTests(): void {
   attachmentContentCache.clear();
+  attachmentContentCacheBytes = 0;
+  attachmentContentCacheEvictions = 0;
+  attachmentContentBudgetBytes = ATTACHMENT_CONTENT_CACHE_BUDGET_BYTES;
   attachmentFileWarmInFlight.clear();
 }
 
@@ -1767,7 +2559,15 @@ export function getMessage(id: string): Message | null {
          * 保持窄声明是为了防止有人拿它当"读整行"用 —— 镜像行不含 `tool_calls`。
          */
         const message = messageRowToMessage(mirrored as unknown as Parameters<typeof messageRowToMessage>[0]);
-        if (cached) return { ...message, toolCalls: cached } as Message;
+        /**
+         * ⚠️ 只有**非空**缓存才允许提前返回。
+         *
+         * `warmToolCalls` 会把"这条消息没有工具调用"缓存成**空数组**；而空数组是真值，
+         * 原来的 `if (cached)` 会在这一行直接 return，跳过下面的附件补全与日志镜像补全 ——
+         * 于是"先被预热过工具调用"的消息在界面上**永远看不到附件**
+         * （`message-attachments-read.test.ts` 的 ATT-5 在全量套件里被这个顺序依赖抓到）。
+         */
+        if (cached && cached.length > 0) return { ...message, toolCalls: cached } as Message;
         /**
          * **同步兜底：权威日志镜像里就带 `toolCalls`**（第 14 轮修正）。
          *
@@ -1939,7 +2739,7 @@ function attachmentContentForCopy(att: MessageAttachment): string | undefined {
     (r) => ({ content: (r.content as string | null) ?? null }),
   );
   if (row?.content) return row.content;
-  const cached = attachmentContentCache.get(att.id);
+  const cached = getAttachmentContentCached(att.id);
   if (cached) return cached;
   return undefined;
 }
@@ -2323,12 +3123,16 @@ function rustMessagePort(): RustMessagePortLike | null {
  * 否则继续用旧库那份（旧库的 hidden 状态虽然旧，但读写都在同一处，不会出现
  * "写进 Rust、读到的 hidden 是旧的"这种把压缩消息复活的情形）。
  *
- * 副作用：每次调用都会顺带触发一次惰性加载，因此最迟在该会话第二次访问时切过来。
+ * 副作用：默认每次调用都会顺带触发一次惰性加载，因此最迟在该会话第二次访问时切过来。
+ *
+ * ⚠️ `hydrate = false` 时**完全不触发加载**（`ensureLoaded` 一次都不发）：只回答
+ * "现在这份镜像可用吗"。水位这类读者必须传 false —— 打开/切换会话时把整份正文
+ * 读进渲染进程正是 WS3/WS4 要消灭的 OOM 形态（它以前由"预热镜像"造成）。
  */
-function rustMessageSource(sessionId: string): RustMessagePortLike | null {
+function rustMessageSource(sessionId: string, hydrate = true): RustMessagePortLike | null {
   const port = rustMessagePort();
   if (!port?.messages) return null;
-  port.messages.ensureLoaded(sessionId);
+  if (hydrate) port.messages.ensureLoaded(sessionId);
   if (!port.messages.isLoaded(sessionId)) return null;
   // 加载被上限截断时不能用镜像（集合不完整 → hidden 判定会错 → 可能复活消息）
   // ⚠️ 判据**按会话**（第 184 波 S3）：别的会话被截断不该把这个会话的索引读一起判死
@@ -2360,6 +3164,227 @@ function rustMessageSource(sessionId: string): RustMessagePortLike | null {
  * 而 store 里那条"空结果就订阅镜像就绪后重读"的补丁正是为它准备的。
  * 要彻底消掉这个缺口得让 `listMessages` 自己区分三态，那是另一次改造。
  */
+// ========== 消息条数（权威计数）：隐藏状态的最小事实来源 ==========
+
+/**
+ * 某会话消息条数的**权威计数快照**（一次 `messages.count`，**不读任何消息正文**）。
+ *
+ * ## 为什么它取代了"预热整会话镜像"
+ *
+ * 水位 / 自动压缩只需要知道**隐藏状态**（有多少条被隐藏），而旧实现为了这点事实
+ * 把整份会话索引（所有正文）读进渲染进程：`warmSessionMessageMirror` →
+ * `rustMessageSource()` → `RustMessageMirror.ensureLoaded`。大会话（真机 669 个会话 /
+ * 942 MB 库）光切换会话就能把渲染进程推到 GB 级 —— 与 WS3/WS4 的 OOM 是同一根因。
+ *
+ * 引擎早就有 O(1) 的 `messages.count`（`repo.rs::messages_count`：
+ * `total` 含 hidden、`visible` = `hidden = 0`、`hidden` = 两者之差），
+ * 一次 IPC、常数内存。所以"隐藏状态是否已知"改由它回答。
+ */
+export interface SessionMessageCountFacts {
+  /** 索引里的总行数（**含**被压缩/裁剪隐藏的行，与 `sessions.message_count` 同口径） */
+  total: number;
+  /** `hidden = 0` 的行数（= 默认可见集的大小） */
+  visible: number;
+  /** 被隐藏的行数（压缩 + 索引裁剪） */
+  hidden: number;
+  /** 读到这份计数的时刻（`Date.now()`）；陈旧时调用方可以再 warm 一次 */
+  at: number;
+}
+
+/**
+ * 计数状态 —— **四态，不许把"读失败"压成"没有"**（本仓的通用纪律）。
+ *
+ * - `pending`：已发出 `messages.count`，结果还没回来 ⇒ 隐藏状态**未知**；
+ * - `known`：读到了 ⇒ 隐藏状态**权威**（哪怕整份镜像没加载）；
+ * - `failed`：读失败 ⇒ **未知**（等下一次 warm；绝不按"0 条"处理）；
+ * - `unsupported`：这条端口没有计数能力（极简端口/没有 `messages`）⇒
+ *   隐藏状态由本地那份数据自洽表达，按**权威**处理（与旧实现"没有端口 ⇒ true"一致）。
+ */
+export type SessionMessageCountStatus = "pending" | "known" | "failed" | "unsupported";
+
+interface SessionMessageCountEntry {
+  status: SessionMessageCountStatus;
+  facts: SessionMessageCountFacts | null;
+  /** 最近一次**尝试**的时刻（成功时与 `facts.at` 相同） */
+  at: number;
+  /**
+   * 取这份计数时的存储端口。
+   *
+   * 端口一换（启动重新注册 / 测试换基座），这份计数就属于**另一份数据** ——
+   * 必须当场作废，否则"上一个端口的 3 条"会被当成本端口的真值。
+   */
+  port: unknown;
+}
+
+const messageCountEntries = new Map<string, SessionMessageCountEntry>();
+const messageCountInFlight = new Map<string, Promise<SessionMessageCountFacts | null>>();
+
+/** 当前端口的计数条目（端口换过 ⇒ 视为从未 warm 过） */
+function messageCountEntryOf(sessionId: string): SessionMessageCountEntry | null {
+  const entry = messageCountEntries.get(sessionId);
+  if (!entry) return null;
+  if (entry.port !== (rustMessagePort() as unknown)) return null;
+  return entry;
+}
+
+/**
+ * 已缓存的**权威计数**（同步；没有就返回 `null`）。
+ *
+ * 只回答"这份快照在不在"，**不触发任何 IO**：调用方（水位）拿它当
+ * "读到的可见集是否完整"的校验和。
+ */
+export function getSessionMessageCountFacts(
+  sessionId: string,
+): Readonly<SessionMessageCountFacts> | null {
+  const entry = messageCountEntryOf(sessionId);
+  return entry?.status === "known" ? entry.facts : null;
+}
+
+/** 计数状态（诊断/判据用；`null` = 从没 warm 过或端口已换） */
+export function getSessionMessageCountStatus(sessionId: string): SessionMessageCountStatus | null {
+  return messageCountEntryOf(sessionId)?.status ?? null;
+}
+
+/**
+ * 读一次某会话的**权威计数**并缓存（O(1)，不读消息正文、不触发镜像加载）。
+ *
+ * ## 语义
+ *
+ * - 成功 ⇒ `{ total, visible, hidden, at }` 快照 + 状态 `known`；
+ * - 失败 ⇒ 状态 `failed`（**未知**，不是 0），同时按既有的持久化失败通道上报；
+ * - 没有计数能力 ⇒ 状态 `unsupported`（本地数据自洽，按权威处理）。
+ *
+ * ## 为什么可以反复调用
+ *
+ * 同一会话的并发调用**合并成一次** IPC（`messageCountInFlight`）。
+ * `minIntervalMs` 给高频读者（水位）限流：距上一次**尝试**不足这个毫秒数就直接返回
+ * 缓存结果、不发命令 —— 否则"每 2 秒一拍"的轮询会变成每拍一次 IPC。
+ *
+ * @returns 计数快照；读不到（pending/failed/unsupported）返回 `null`
+ */
+export async function warmSessionMessageCounts(
+  sessionId: string,
+  opts: { minIntervalMs?: number } = {},
+): Promise<SessionMessageCountFacts | null> {
+  if (!sessionId) return null;
+  const port = rustMessagePort();
+  const command = port?.data?.command;
+  if (!port?.messages || typeof command !== "function") {
+    /**
+     * 没有端口 / 没有 `messages` 能力 / 没有结构化命令能力：
+     * 这条路径上的隐藏状态由**本地那份数据**表达（自洽），
+     * 所以按 `unsupported`（= 权威）处理，不把"读不到计数"当成"未知"。
+     */
+    messageCountEntries.set(sessionId, {
+      status: "unsupported",
+      facts: null,
+      at: Date.now(),
+      port: port as unknown,
+    });
+    return null;
+  }
+  const existing = messageCountEntryOf(sessionId);
+  const minIntervalMs = Math.max(0, Math.floor(Number(opts.minIntervalMs ?? 0) || 0));
+  if (existing && minIntervalMs > 0 && Date.now() - existing.at < minIntervalMs) {
+    return existing.status === "known" ? existing.facts : null;
+  }
+  const inFlight = messageCountInFlight.get(sessionId);
+  if (inFlight) return inFlight;
+
+  messageCountEntries.set(sessionId, {
+    status: "pending",
+    /* 保留上一次读到的快照，供"陈旧的校验和"使用（状态本身是 pending = 未知） */
+    facts: existing?.status === "known" ? existing.facts : null,
+    at: Date.now(),
+    port: port as unknown,
+  });
+
+  const job = (async (): Promise<SessionMessageCountFacts | null> => {
+    try {
+      /**
+       * ⚠️ 必须 `.call(port.data, …)`：真端口的 `command` 第一句是
+       * `this.traceDestructive(...)`，脱离对象调用会当场 TypeError（INDEX-CALL-1）。
+       */
+      const raw = await command.call(port.data, "messages.count", { session_id: sessionId });
+      const wire = (raw ?? {}) as {
+        total?: unknown;
+        count?: unknown;
+        visible?: unknown;
+        hidden?: unknown;
+      };
+      const total = wireNumberOrNull(wire.total ?? wire.count);
+      const hiddenWire = wireNumberOrNull(wire.hidden);
+      let visible = wireNumberOrNull(wire.visible);
+      if (visible === null && total !== null && hiddenWire !== null) visible = total - hiddenWire;
+      if (total === null || visible === null) {
+        throw new Error(
+          `messages.count 返回的形状不符合契约（total=${String(wire.total)} visible=${String(wire.visible)}）`,
+        );
+      }
+      const facts: SessionMessageCountFacts = {
+        total,
+        visible,
+        hidden: hiddenWire ?? Math.max(0, total - visible),
+        at: Date.now(),
+      };
+      messageCountEntries.set(sessionId, {
+        status: "known",
+        facts,
+        at: facts.at,
+        port: port as unknown,
+      });
+      return facts;
+    } catch (e) {
+      messageCountEntries.set(sessionId, {
+        status: "failed",
+        facts: null,
+        at: Date.now(),
+        port: port as unknown,
+      });
+      reportActionFailure(
+        "message.warmSessionMessageCounts",
+        e,
+        `会话 ${sessionId} 的消息计数读不到：水位/压缩的隐藏状态判据按「未知」处理（不会为此加载整份消息镜像）`,
+      );
+      return null;
+    } finally {
+      messageCountInFlight.delete(sessionId);
+    }
+  })();
+  messageCountInFlight.set(sessionId, job);
+  return job;
+}
+
+/**
+ * **不触发整会话加载**的可见消息读（水位 / 上下文面板用）。
+ *
+ * ## 为什么必须存在
+ *
+ * `listVisibleMessages()` 会经过 `listMessagesFromIndex()` → `rustMessageSource()`，
+ * 后者**默认 `ensureLoaded`** —— 也就是"算一次水位 = 把整会话正文读进渲染进程"。
+ * 打开/切换会话时正是它在制造 OOM（旧实现还额外用 `warmSessionMessageMirror` 主动踩一脚）。
+ *
+ * 这里只用**已经在内存里**的数据：已加载的索引镜像 + 有界日志尾部窗口。
+ * 集合是否完整不靠猜：读数与权威计数（`messages.count.visible`）对不上就是**不完整**。
+ *
+ * @returns `messages`（可见集）、`facts`（权威计数快照，可能为 null）、
+ *   `countsConsistent`（有计数且条数一致 —— 这份集合就是权威可见集）
+ */
+export function readVisibleMessagesWithoutLoad(sessionId: string): {
+  messages: Message[];
+  facts: Readonly<SessionMessageCountFacts> | null;
+  countsConsistent: boolean;
+} {
+  const all = listMessagesMergedInternal(sessionId, undefined, { hydrate: false });
+  const messages = all.filter((m) => !(m as any).hidden);
+  const facts = getSessionMessageCountFacts(sessionId);
+  return {
+    messages,
+    facts,
+    countsConsistent: facts !== null && messages.length === facts.visible,
+  };
+}
+
 /**
  * ★ 全量审计（用户现场）：**权威隐藏状态是否已就绪**。
  *
@@ -2369,25 +3394,19 @@ function rustMessageSource(sessionId: string): RustMessagePortLike | null {
  * 而日志视图是 149 条（102,317 token ≈ 99%，剩 1,363 token）。用户看到的正是那条 99% 横幅，
  * 镜像就绪后它自己消失。
  *
- * 语义：没有端口（旧库路径自洽）⇒ true；有端口但镜像未加载/被截断 ⇒ false（未知）。
- */
-/**
- * 打开/切到一个会话时，主动预热它的消息索引镜像。
+ * ## 语义（WS3/WS4 残余：这条判据**不再要求**整份镜像）
  *
- * 为什么不能只在启动时预热：启动时只 warm 了当时的 active session；之后新建或切换的会话
- * 若没有镜像，`isHiddenStateAuthoritative` 会一直返回 false ⇒ 水位/图标一直“未知”，
- * 但用户重启后 active session 被 warm ⇒ 才突然显示 100%。这正是“多轮无提示、重启才提示”。
+ * 满足任一条即权威：
+ * 1. **权威计数已知**（`messages.count` 成功）—— 这就是"隐藏状态已知"，
+ *    即使一条正文都没读进渲染进程。⚠️ 计数只给"有多少条可见"，
+ *    所以读数用它当校验和（见 `readVisibleMessagesWithoutLoad`）；
+ * 2. **镜像已经加载**（`isLoaded` 且没被截断）—— 与旧判据一致，但**不再触发加载**
+ *    （`ensureLoaded` 一次都不发）；
+ * 3. 没有端口 / 没有 `messages` 能力 / 没有计数能力 —— 本地数据自洽。
+ *
+ * 其余（`pending` / `failed` / 从没 warm 过且镜像没加载）⇒ **false（未知）**。
+ * 读失败也是未知：宁可晚一拍弹横幅，也不许误报「快满了」。
  */
-export function warmSessionMessageMirror(sessionId: string): void {
-  if (!sessionId) return;
-  try {
-    // rustMessageSource 内部会 ensureLoaded；这里只借它的“触发加载”副作用。
-    rustMessageSource(sessionId);
-  } catch {
-    // 预热失败不影响读取；下一条读路径会重试。
-  }
-}
-
 export function isHiddenStateAuthoritative(sessionId: string): boolean {
   try {
     /* 没有端口：旧库/内存路径自洽（hidden 就在那份数据里）⇒ 权威 */
@@ -2395,17 +3414,33 @@ export function isHiddenStateAuthoritative(sessionId: string): boolean {
     const raw = rustMessagePort();
     /**
      * 端口在但**没有 messages 能力**：这条路上隐藏状态由旧库那份数据表达，同样自洽 ⇒ 权威。
-     * （只有「端口在、messages 也在、但这个会话的镜像还没加载完」才是我们要等的那个窗口。）
      */
     if (!raw?.messages) return true;
-    const src = rustMessageSource(sessionId);
-    if (!src?.messages) return false;
-    if (typeof src.messages.isTruncated === "function" && src.messages.isTruncated(sessionId)) return false;
-    return true;
+    const entry = messageCountEntryOf(sessionId);
+    if (entry?.status === "known") return true;
+    /**
+     * `unsupported` = 这条端口没有计数能力（极简端口/能力缺失）：
+     * 本地那份数据就是唯一真相面，按权威处理（与"没有端口"同一条理由）。
+     */
+    if (entry?.status === "unsupported") return true;
+    /**
+     * 镜像**已经加载**时同样权威（不触发加载：这里只读 `isLoaded`）。
+     *
+     * 这一支保留了旧行为对"显式全量读者"（fork/导出/agent 建上下文）的兼容：
+     * 它们本来就会把镜像读进来，此时隐藏集合是完整的。
+     */
+    if (raw.messages.isLoaded(sessionId) && !raw.messages.isTruncated(sessionId)) return true;
+    return false;
   } catch {
     /* 判据本身出错 ⇒ 按未知处理（宁可晚一拍弹横幅，也不许误报「快满了」） */
     return false;
   }
+}
+
+/** 测试隔离：清掉计数快照/状态/在途（避免用例之间串味） */
+export function __resetSessionMessageCountsForTests(): void {
+  messageCountEntries.clear();
+  messageCountInFlight.clear();
 }
 
 export function isMessagesReadUnavailable(sessionId: string): boolean {
@@ -2853,7 +3888,7 @@ function writeAttachmentsViaPort(message: Message, sessionId: string): boolean {
       r.content.length <= DEFAULT_EXTERNALIZE_THRESHOLD && // 大正文即将外置，不进缓存
       !r.content.startsWith("file:")
     ) {
-      attachmentContentCache.set(r.id, r.content);
+      putAttachmentContent(r.id, r.content);
     }
   }
   void port.data.execute("crud.upsert", { table: ATTACHMENT_TABLE, rows, mode: "replace" }).catch((e) => {
@@ -3982,17 +5017,50 @@ function sessionIdsForMessages(ids: string[], knownSessionId?: string): Map<stri
 
 /** 从日志内存镜像里剔除若干 id（删除/隐藏后必须调用） */
 function dropFromLogMirror(sessionId: string, ids: string[]): void {
-  const cached = cachedLogMessages.get(sessionId);
-  if (!cached || cached.length === 0) return;
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry || entry.messages.length === 0) return;
   const drop = new Set(ids);
-  const kept = cached.filter((rec) => !drop.has(rec.id));
-  if (kept.length !== cached.length) cachedLogMessages.set(sessionId, kept);
+  const kept = entry.messages.filter((rec) => !drop.has(rec.id));
+  /**
+   * partial 时被删的 id 可能落在**未驻留的头部**：`totalCount` 必须按全量 id 表扣，
+   * 不能只数尾部实际移除了几条（否则条数会永久偏大，维护对账会得出假"落后"）。
+   */
+  const droppedInLog = entry.allIds
+    ? entry.allIds.reduce((n, id) => n + (drop.has(id) ? 1 : 0), 0)
+    : entry.messages.length - kept.length;
+  if (droppedInLog === 0 && kept.length === entry.messages.length) return;
+  const allIds = entry.allIds ? entry.allIds.filter((id) => !drop.has(id)) : null;
+  storeLogCacheEntry(
+    sessionId,
+    buildLogCacheEntry(kept, Math.max(0, entry.totalCount - droppedInLog), allIds),
+  );
 }
 
+/**
+ * 会话当前的消息条数（**同步**；读不到时返回 0，与旧实现一致）。
+ *
+ * ## WS3/WS4 残余：不再为了一个数字触发整会话加载
+ *
+ * 旧实现是 `rustMessageSource(sessionId)?.messages.count(sessionId) ?? 0`，而
+ * `rustMessageSource` 内部会 `ensureLoaded` —— 为了数一个数，把整份正文读进渲染进程。
+ *
+ * 现在按优先级：
+ * 1. **权威计数快照**（`warmSessionMessageCounts` 读到的 `messages.count`）——
+ *    它与镜像计数同口径（含 hidden）；只是这份快照是"上次读到的"，
+ *    该会话有新写入后要重新 warm 才是最新值；
+ * 2. 镜像**已经加载**时读镜像计数（不触发加载）；被截断 ⇒ 0（计数不完整，不许冒充真值）；
+ * 3. 否则 0（未知）。
+ *
+ * 需要"现在就准确"的调用方应 `await warmSessionMessageCounts(sessionId)` 之后再读。
+ */
 export function getMessageCount(sessionId: string): number {
-  const routed = rustMessageSource(sessionId);
-  if (routed?.messages) return routed.messages.count(sessionId);
-    return 0;
+  const facts = getSessionMessageCountFacts(sessionId);
+  if (facts) return facts.total;
+  const port = rustMessagePort();
+  if (!port?.messages) return 0;
+  if (!port.messages.isLoaded(sessionId)) return 0;
+  if (port.messages.isTruncated(sessionId)) return 0;
+  return port.messages.count(sessionId);
 }
 
 // ========== P2-4：`messages.delete` 回报的字段必须真的有人读 ==========

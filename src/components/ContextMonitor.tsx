@@ -11,6 +11,8 @@ import {
   listVisibleMessages,
   createMessage,
   isHiddenStateAuthoritative,
+  getSessionMessageCountFacts,
+  warmSessionMessageCounts,
   updateMessage,
 } from "../core/storage/message";
 import { getLLMEngine, peekLLMEngine } from "../core/llm";
@@ -255,15 +257,44 @@ export function manualCompact(sessionId: string): {
    * `filter(!hidden)`，见 `agentic-loop.ts::buildMessages`）。
    */
   /**
+   * ## 读集合先行（WS3/WS4 残余：**压缩是显式全量读者**，打开会话不是）
+   *
+   * 压缩本来就需要完整可见集（要算保留集、要写摘要），所以这里**先读**：
+   * `listVisibleMessages` 会触发整会话镜像加载 —— 这是用户点「压缩」这一下造成的，
+   * 而不是"打开/切换会话"的副作用（后者由 `warmSessionMessageCounts` 用 O(1) 计数承担）。
+   *
+   * ⚠️ 读到的可能仍是**残缺集合**（真端口的镜像加载是异步的；日志缓存只有尾部窗口）。
+   * 所以紧接着用权威计数当校验和：对不上就如实拒绝，让用户等加载完成后再点一次 ——
+   * 绝不基于残缺集合压一个"覆盖范围说不清"的检查点。
+   */
+  const messages = listVisibleMessages(sessionId);
+  /**
    * ★ 全量审计（用户现场）：**权威隐藏状态没就绪时不许压缩** ——
    * 那一刻可见集里混着「已被压缩隐藏的历史」（真机：149 条 vs 索引侧 21 条），
    * 据此算出的计划会把已经隐藏的记录再「移除」一次（回执与摘要都失真）。
    * 宁可让用户等一拍，也不许给出一个看起来成功、实际基于错集合的结果。
+   *
+   * 判据现在由「O(1) 计数已知」或「镜像已加载」（上面那次读会让它加载）回答；
+   * 都没有 ⇒ 补一次计数刷新（下次点击通常已就绪）并拒绝本次。
    */
   if (!isHiddenStateAuthoritative(sessionId)) {
-    return { removed: 0, kept: 0, skipped: "消息索引正在载入（还没就绪）—— 请稍等片刻再压缩" };
+    void warmSessionMessageCounts(sessionId);
+    return { removed: 0, kept: 0, skipped: "消息计数还没就绪（正在读取）—— 请稍等片刻再压缩" };
   }
-  const messages = listVisibleMessages(sessionId);
+  /**
+   * ## 计数校验：压缩必须基于**完整**的可见集
+   *
+   * 权威计数（`messages.count.visible`）是唯一不依赖镜像的完整度判据：
+   * 对不上就如实拒绝，让用户等加载完成后再点一次（不静默压一个残缺集合）。
+   */
+  const countFacts = getSessionMessageCountFacts(sessionId);
+  if (countFacts && messages.length !== countFacts.visible) {
+    return {
+      removed: 0,
+      kept: messages.length,
+      skipped: `消息集合还没读全（读到 ${messages.length} 条 / 权威 ${countFacts.visible} 条）—— 请稍后再试`,
+    };
+  }
   /*
    * ★ 全量审计（低）：这个「没压成」必须带真实原因 ——
    * 不带 skipped 时面板会按模板写成「没有可移除的消息…保留最近 20 条」，与真因不符。

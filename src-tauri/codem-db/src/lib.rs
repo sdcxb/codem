@@ -69,6 +69,9 @@ pub const COMMANDS: &[&str] = &[
     "tool_calls.list",
     "messages.get",
     "messages.list",
+    // WS2：keyset 分页（`(timestamp,id)` 游标）。与 `messages.list` 的
+    // offset/ASC 契约**并存**，旧调用方行为不变。
+    "messages.page",
     "messages.delete",
     "messages.count",
     "context_epochs.upsert",
@@ -239,6 +242,7 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "messages.update_many" => repo::messages_update_many(engine, params),
         "messages.get" => repo::messages_get(engine, params),
         "messages.list" => repo::messages_list(engine, params),
+        "messages.page" => repo::messages_page(engine, params),
         "messages.delete" => repo::messages_delete(engine, params),
         "messages.count" => repo::messages_count(engine, params),
         "context_epochs.upsert" => repo::context_epochs_upsert(engine, params),

@@ -64,7 +64,7 @@ function installFsStub(): void {
 }
 
 import { runDatabaseMaintenance } from "../core/storage/maintenance";
-import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages } from "../core/storage/message";
+import { createMessage, updateMessage, listMessages, listMessagesFromIndex, listMessagesMerged, listTimelineMessages, clearSessionLogCache, trimIndexedMessages, hydrateSessionLog } from "../core/storage/message";
 import { appendSessionMessage, appendSessionDelta, appendSessionTombstone, appendMessageTombstone, readSessionMessages, durableMessageIds, backfillSessionLog, flushSessionLogWrites, sessionLogPath, __resetJsonlCache, verifySessionLogV2Migration, compactSessionLog, migrateSessionLogToSnapshots, migrateAllSessionLogsToSnapshots } from "../core/storage/session-jsonl";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
@@ -499,6 +499,16 @@ describe("追加日志（JSONL）", () => {
     await flushSessionLogWrites();
     files.clear();
     clearSessionLogCache();
+
+    /**
+     * ⚠️ WS4（2026-12）：启动维护的「索引/日志对账」**不再 hydrate 日志**
+     * （那是把整份正文读进渲染进程的无界驻留源）。这里显式模拟**维护开始时该会话
+     * 已被读者加载过**的形态（生产里维护是后台任务，用户可能正开着这个会话）——
+     * trim 会据此同步日志镜像里的 `trimmed` 标记，本用例要断言的语义才完整：
+     * 「被裁的历史默认不铺开、完整历史仍读得到」。
+     * （冷启动时“裁剪后第一次 hydrate”的形态由 SLOG-6 守。）
+     */
+    await hydrateSessionLog(SESSION);
 
     const result = await runDatabaseMaintenance({ keepIndexedMessages: 3, compactEventsOver: 0 });
 

@@ -28,9 +28,15 @@ const appendTombstoneMock = vi.fn();
 
 vi.mock("../core/storage/message", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../core/storage/message")>();
-  return {  isHiddenStateAuthoritative: () => true,
-
+  /**
+   * ⚠️ `...actual` 必须在前：原来的顺序是 `{ isHiddenStateAuthoritative: () => true, ...actual }`，
+   * 于是"替身"被真实实现覆盖了 —— 平时看不出来（真实的那个以前会顺手把镜像加载起来 ⇒ 返回 true），
+   * WS3/WS4 之后它不再触发加载 ⇒ 这个反转当场变成"手动压缩被跳过"的假红。
+   * 本文件要的是"隐藏状态已就绪"这个前提，替身放在 `actual` **之后**才是它的本意。
+   */
+  return {
     ...actual,
+    isHiddenStateAuthoritative: () => true,
     listMessages: (...a: unknown[]) => listMessagesMock(...a),
     listVisibleMessages: (...a: unknown[]) => listMessagesMock(...a),
     deleteMessagesByIds: (...a: unknown[]) => deleteMessagesByIdsMock(...a),
@@ -39,6 +45,9 @@ vi.mock("../core/storage/message", async (importOriginal) => {
     createMessage: (...a: unknown[]) => createMessageMock(...a),
     getLastPersistError: () => null,
     flushPendingPersist: async () => true,
+    /** 计数校验：本文件的夹具没有计数事实 ⇒ 不做校验（由 message-mirror-warmup 的 WARM-5 守） */
+    getSessionMessageCountFacts: () => null,
+    warmSessionMessageCounts: async () => null,
   };
 });
 

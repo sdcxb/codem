@@ -223,8 +223,8 @@ describe("BEHIND：索引落后于权威日志必须被发现并修回", () => {
      * 回填跳过它、也就不会 hydrate 它，于是永远比不到、永远不告警。
      * （真机夹具"日志 3 条 / 索引 0 行"当初就是因此检测不到。）
      *
-     * 现在检测器会主动 `ensureSessionLogHydrated`（幂等去重），所以这条用例守的是
-     * **相反**的性质：没读过也要能发现。
+     * 现在检测器用**流式计数**自己拿到日志条数（不 hydrate、不驻留正文，WS4），
+     * 所以这条用例守的是**相反**的性质：没读过也要能发现。
      */
     expect(
       loggedLines.join("\n"),
@@ -238,7 +238,7 @@ describe("BEHIND：索引落后于权威日志必须被发现并修回", () => {
 
   it("BEHIND-3b: 日志**读失败** → 不告警（拿不到可信集合时不许瞎猜）", async () => {
     installFakeFs([jsonlLine("m1", "一", 1)].join("\n"));
-    // 让**分窗读取**抛一个"不是文件不存在"的错误 → 日志状态变 failed
+    // 让**分窗读取**抛一个"不是文件不存在"的错误 → 计数读到一半失败
     // （⚠️ 第 68 轮：读日志已不走整读 `read_file`；注入到那边这条用例就测不到东西了）
     const origInvoke = (window as any).__TAURI__.core.invoke;
     (window as any).__TAURI__.core.invoke = async (cmd: string, args?: Record<string, unknown>) => {
@@ -254,10 +254,21 @@ describe("BEHIND：索引落后于权威日志必须被发现并修回", () => {
     const { runDatabaseMaintenance } = await import("../core/storage/maintenance");
     await runDatabaseMaintenance();
 
+    /**
+     * ⚠️ WS4（2026-12）口径变更：维护对账**不再 hydrate 日志**（`ensureSessionLogHydrated`
+     * 会把整份正文读进渲染进程，正是要消灭的驻留），所以它也不再把 message.ts 的读状态
+     * 改成 `failed` —— 那个状态现在只由真正的读者（进会话 / 重建）写入。
+     *
+     * 判据保留它真正的意图：**读不出来时不许猜“索引落后”**；同时用计数 API 自己的
+     * 三态证明“读失败”没有被伪装成“0 条”（见下面 `readable:false`）。
+     */
     expect(
       msgMod.sessionLogReadState(SESSION),
-      "读失败必须是**定论**（failed），不是永远 pending",
-    ).toBe("failed");
+      "维护不 hydrate ⇒ 读状态保持 pending（它没有把失败塞进别人的状态里）",
+    ).toBe("pending");
+    const jsonl = await import("../core/storage/session-jsonl");
+    const counted = await jsonl.countSessionLogLiveMessages(SESSION);
+    expect(counted.readable, "读失败必须是 readable:false，不是 0 条").toBe(false);
     expect(
       getPersistFailures().map((f) => f.area),
       "读不到日志就不该猜'索引落后'（那会把读失败伪造成数据结论）",

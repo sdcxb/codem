@@ -1151,6 +1151,75 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
        * ⚠️ 这是**读**命令：刻意不写 `writeLog`（否则 `__writes()` 会混进读调用，
        * 而它是"确实写穿了"的判据）。
        */
+      /**
+       * `messages.page`（WS2/WS3 的 keyset 分页读）。
+       *
+       * 与 Rust 侧契约逐条对齐（见 `repo.rs::messages_page` 的实现）：
+       * - `(timestamp,id) < (before_timestamp,before_id)` 的 keyset 过滤（不用 offset）；
+       * - **只返回这一页**（取候选里最靠近游标的 limit 条），`has_more` 由候选总量判；
+       * - `total` 与 `include_hidden` 过滤条件一致（不是本页行数）；
+       * - 时间升序返回；`include_tool_calls` 才内联工具调用。
+       *
+       * 这是**读**命令：不写 `writeLog`（`__writes()` 只该出现真实写命令）。
+       */
+      if (command === "messages.page") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.page 缺少 session_id");
+        const rawLimit = Number(params?.limit ?? 50);
+        if (!Number.isFinite(rawLimit) || rawLimit <= 0) {
+          throw new Error("fake-port: messages.page 的 limit 必须是正整数");
+        }
+        const limit = Math.min(Math.floor(rawLimit), 500);
+        const includeHidden = params?.include_hidden === true;
+        const includeToolCalls = params?.include_tool_calls === true;
+        const hasBefore = params?.before_timestamp !== undefined || params?.before_id !== undefined;
+        if (hasBefore && (params?.before_timestamp === undefined || params?.before_id === undefined)) {
+          throw new Error("fake-port: 分页游标必须同时给 before_timestamp 与 before_id");
+        }
+        const beforeTs = hasBefore ? Number(params?.before_timestamp) : null;
+        const beforeId = hasBefore ? String(params?.before_id) : null;
+        if (beforeTs !== null && !Number.isFinite(beforeTs)) {
+          throw new Error("fake-port: before_timestamp 必须是有限数字");
+        }
+        const comparable = (a: Row, b: Row): number => {
+          const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+          if (dt !== 0) return dt;
+          const ai = String(a.id ?? "");
+          const bi = String(b.id ?? "");
+          return ai < bi ? -1 : ai > bi ? 1 : 0;
+        };
+        const all = table("messages")
+          .filter((r) => r.session_id === sid)
+          .filter((r) => includeHidden || Number(r.hidden ?? 0) === 0)
+          .map(cloneRow)
+          .sort(comparable);
+        const candidates =
+          beforeTs === null || beforeId === null
+            ? all
+            : all.filter((r) => {
+                const ts = Number(r.timestamp ?? 0);
+                const id = String(r.id ?? "");
+                return ts < beforeTs || (ts === beforeTs && id < beforeId);
+              });
+        // 取**最靠近游标**的 limit 条（升序的尾部），has_more 看游标之前是否还有更多
+        const items = candidates.slice(-limit);
+        const hasMore = candidates.length > limit;
+        const pageItems = items.map((row) => {
+          if (!includeToolCalls) return row;
+          const calls = table("tool_calls")
+            .filter((r) => r.message_id === row.id)
+            .map(cloneRow);
+          return calls.length > 0 ? { ...row, tool_calls: calls } : row;
+        });
+        const oldestTimestamp =
+          items.length > 0 ? Number(items[0].timestamp ?? 0) : null;
+        return {
+          items: pageItems,
+          has_more: hasMore,
+          oldest_timestamp: oldestTimestamp,
+          total: all.length,
+        } as unknown as T;
+      }
       if (command === "tool_calls.list") {
         const messageId = String(params?.message_id ?? "");
         const items = table("tool_calls")

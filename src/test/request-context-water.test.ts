@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { setStoragePort } from "../core/storage/port";
-import { createMessage } from "../core/storage/message";
+import { createMessage, listMessages } from "../core/storage/message";
 import { readContextWaterLevel, __resetWaterLevelCache, readLastExactWater } from "../core/context/water-level";
 import {
   recordRequestContext,
@@ -30,6 +30,13 @@ describe("水位真实请求快照", () => {
       },
     }));
     createMessage({ id: "m1", role: "user", content: "真实请求消息", timestamp: 1, status: "done" }, S);
+    /**
+     * WS3/WS4 残余：水位读数**不再自己加载整会话镜像**（那条路就是打开会话 OOM 的根因），
+     * 它只读"已经在内存里"的数据（已加载的镜像 + 有界日志窗口）。
+     * 生产里把镜像读进来的是**显式全量读者**（agent 建上下文 / fork / 导出）；
+     * 本文件验的是水位算法本身，所以这里显式扮演那个读者。
+     */
+    listMessages(S);
   });
 
   afterEach(() => {

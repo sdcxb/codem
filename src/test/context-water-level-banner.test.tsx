@@ -38,6 +38,18 @@ vi.mock("../core/storage/message", () => ({  isHiddenStateAuthoritative: () => t
 
   listVisibleMessages: (sid: string) => (sid === SESSION ? mockMessages.filter((m) => !m.hidden) : []),
   listMessages: (sid: string) => (sid === SESSION ? mockMessages.slice() : []),
+  /**
+   * WS3/WS4 残余：水位改读**不触发整会话加载**的入口，并可用权威计数当校验和。
+   * 本文件的 mock 提供的是"完整且与计数一致"的集合（`facts: null` = 未 warm 计数，
+   * 此时不做校验）—— 校验和本身由 `message-mirror-warmup.test.ts` 的 WARM-5 守。
+   */
+  readVisibleMessagesWithoutLoad: (sid: string) => ({
+    messages: sid === SESSION ? mockMessages.filter((m) => !m.hidden) : [],
+    facts: null,
+    countsConsistent: false,
+  }),
+  warmSessionMessageCounts: async () => null,
+  getSessionMessageCountFacts: () => null,
 }));
 
 // ---------- 2. 提示条 UI 用的 mock ----------

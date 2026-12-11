@@ -125,19 +125,21 @@ describe("READFAIL：'读不到'必须与'没有数据'分开", () => {
 });
 
 describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
-  /** 让"读路径可用性"判据返回指定位（避免依赖真实端口/镜像状态） */
-  async function stubReadAvailability(unavailable: boolean) {
+  /** 一页空结果（读路径可用、确实没有消息） */
+  const emptyPage = { items: [], hasMore: false, oldestTimestamp: null, total: 0 };
+
+  /** 把分页读换成可控实现（WS3 之后 store 只走 `listMessagesPage`） */
+  async function stubPage(impl: () => Promise<never> | Promise<any>) {
     const msgMod = await import("../core/storage/message");
-    vi.spyOn(msgMod, "isMessagesReadUnavailable").mockReturnValue(unavailable);
-    return msgMod;
+    return { msgMod, spy: vi.spyOn(msgMod, "listMessagesPage").mockImplementation(impl as never) };
   }
 
   it("READFAIL-5: 读路径**可用**且确实为空 → unavailable=false（欢迎页是对的）", async () => {
     const { useAppStore } = await import("../store");
-    const msgMod = await stubReadAvailability(false);
-    vi.spyOn(msgMod, "listMessages").mockReturnValue([]);
+    const { msgMod } = await stubPage(async () => emptyPage as never);
+    vi.spyOn(msgMod, "sessionLogReadState").mockReturnValue("hydrated");
 
-    useAppStore.getState().loadMessages("s-empty");
+    await useAppStore.getState().loadMessages("s-empty");
 
     expect(useAppStore.getState().messages.length).toBe(0);
     expect(
@@ -148,12 +150,17 @@ describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
 
   it("READFAIL-6: 读到的会话**有消息** → unavailable=false（正常路径）", async () => {
     const { useAppStore } = await import("../store");
-    const msgMod = await stubReadAvailability(false);
-    vi.spyOn(msgMod, "listMessages").mockReturnValue([
-      { id: "m1", role: "user", content: "hi", timestamp: 1 } as never,
-    ]);
+    await stubPage(
+      async () =>
+        ({
+          items: [{ id: "m1", role: "user", content: "hi", timestamp: 1 }],
+          hasMore: false,
+          oldestTimestamp: 1,
+          total: 1,
+        }) as never,
+    );
 
-    useAppStore.getState().loadMessages("s-has");
+    await useAppStore.getState().loadMessages("s-has");
 
     expect(useAppStore.getState().messages.length).toBe(1);
     expect(
@@ -164,12 +171,13 @@ describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
 
   it("READFAIL-7: 读取**抛错** → unavailable=true（界面必须说'读不到'，不能说'你没有数据'）", async () => {
     const { useAppStore } = await import("../store");
-    const msgMod = await stubReadAvailability(true);
-    vi.spyOn(msgMod, "listMessages").mockImplementation(() => {
+    const { msgMod } = await stubPage(async () => {
       throw new Error("引擎不可用");
     });
+    // 让日志读取有定论，避免"还没到"把错误藏成加载态
+    vi.spyOn(msgMod, "sessionLogReadState").mockReturnValue("failed");
 
-    useAppStore.getState().loadMessages("s-boom");
+    await useAppStore.getState().loadMessages("s-boom");
 
     expect(useAppStore.getState().messages.length).toBe(0);
     expect(
@@ -178,23 +186,23 @@ describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
     ).toBe(true);
   });
 
-  it("READFAIL-8: 读路径**不可用**（镜像没接手）→ 即使返回空也**不是**欢迎页", async () => {
+  it("READFAIL-8: 读路径**不可用**（还没到）→ 即使返回空也**不是**欢迎页", async () => {
     const { useAppStore } = await import("../store");
-    const msgMod = await stubReadAvailability(true);
+    const { msgMod } = await stubPage(async () => emptyPage as never);
     /*
-     * 这正是真机事故的形态：会话里**确实有 27 条消息**，但镜像还没接手 →
-     * `listMessages` 返回空 → 改前渲染成"开始新对话"，用户以为对话被清空了。
+     * 这正是真机事故的形态：会话里**确实有 27 条消息**，但读路径还没接手 →
+     * 空页 → 改前渲染成"开始新对话"，用户以为对话被清空了。
      *
-     * ## 第 50 轮把这条判据说清楚了
-     *
-     * 这一帧里同时有**两个**"还没到"：索引镜像没接手、权威日志也还没读
-     * （`sessionLogReadState === "pending"`）。所以状态是 `messagesLoading`
-     * 而不是 `messagesReadUnavailable` —— 两者都**不是**欢迎页，
-     * 这正是这条用例真正要守的东西（它原来只断言了其中一种形态）。
+     * WS3 之后"没接手"的表达是：分页能力/加载还在路上（`isMessagesReadPending`）
+     * —— 状态是 `messagesLoading` 而不是 `messagesReadUnavailable`，两者都**不是**
+     * 欢迎页，这正是这条用例真正要守的东西。
      */
-    vi.spyOn(msgMod, "listMessages").mockReturnValue([]);
+    vi.spyOn(msgMod, "sessionLogReadState").mockReturnValue("pending");
+    vi.spyOn(msgMod, "isMessagesReadPending").mockReturnValue(true);
+    // hydrate 回调挂住（模拟"日志还在读"），否则它会把状态推进到定论
+    vi.spyOn(msgMod, "ensureSessionLogHydrated").mockImplementation(() => {});
 
-    useAppStore.getState().loadMessages("s-mirror-lagging");
+    await useAppStore.getState().loadMessages("s-mirror-lagging");
 
     const s = useAppStore.getState();
     expect(s.messages.length).toBe(0);
@@ -204,10 +212,11 @@ describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
     ).toBe(true);
   });
 
-  it("READFAIL-8b: 日志**已经读过**且镜像不可用 → 必须明确说'读不到'（不许停在加载态）", async () => {
+  it("READFAIL-8b: 日志**已经读过**且分页读失败 → 必须明确说'读不到'（不许停在加载态）", async () => {
     const { useAppStore } = await import("../store");
-    const msgMod = await stubReadAvailability(true);
-    vi.spyOn(msgMod, "listMessages").mockReturnValue([]);
+    const { msgMod } = await stubPage(async () => {
+      throw new Error("引擎不可用");
+    });
     /*
      * 让日志读取有**定论**：`sessionLogReadState` 变成 hydrated（这里直接调真的
      * `hydrateSessionLog`，测试环境没有文件 → 读到 0 条，那是一次定论）。
@@ -215,13 +224,13 @@ describe("READFAIL：store 的 messagesReadUnavailable 三态", () => {
      */
     await msgMod.hydrateSessionLog("s-mirror-lagging-2");
 
-    useAppStore.getState().loadMessages("s-mirror-lagging-2");
+    await useAppStore.getState().loadMessages("s-mirror-lagging-2");
 
     const s = useAppStore.getState();
     expect(s.messages.length).toBe(0);
     expect(
       s.messagesReadUnavailable,
-      "日志有了定论、镜像又不可用 → 只能报'读不到'（加载态会永远转下去）",
+      "日志有了定论、分页读又失败 → 只能报'读不到'（加载态会永远转下去）",
     ).toBe(true);
     expect(s.messagesLoading, "有定论就不该还在加载").toBe(false);
   });

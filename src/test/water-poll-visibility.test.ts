@@ -13,8 +13,8 @@
  * - `isStreaming` 由 true 变 false ⇒ **立即**读一次（回合结束是水位跳变点）；
  * - 30s 兜底一次；页面隐藏一律不读，切回立即补拍。
  *
- * 判据看的是「真的读了几次」：注入 `listVisibleMessages` 计数（模块内函数无法被外部 mock，
- * 只能从它依赖的那一层下手）。
+ * 判据看的是「真的读了几次」：注入 `readVisibleMessagesWithoutLoad` 计数（模块内函数无法被外部 mock，
+ * 只能从它依赖的那一层下手 —— WS3/WS4 之后水位读的就是这个"不触发整会话加载"的入口）。
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -27,10 +27,19 @@ vi.mock("../core/storage/message", async () => {
   return {
     ...actual,
     isHiddenStateAuthoritative: () => true,
-    listVisibleMessages: () => {
+    /**
+     * WS3/WS4 残余：水位读的是**不触发整会话加载**的入口（见 `readVisibleMessagesWithoutLoad`）。
+     * 计数快照为 null ⇒ 不做完整性校验（校验和由 `message-mirror-warmup.test.ts` 守）。
+     */
+    readVisibleMessagesWithoutLoad: () => {
       readCount += 1;
-      return [{ id: `m-${readCount}`, role: "user", content: `第 ${readCount} 次读`, timestamp: readCount, status: "done" }];
+      return {
+        messages: [{ id: `m-${readCount}`, role: "user", content: `第 ${readCount} 次读`, timestamp: readCount, status: "done" }],
+        facts: null,
+        countsConsistent: false,
+      };
     },
+    warmSessionMessageCounts: async () => null,
   };
 });
 

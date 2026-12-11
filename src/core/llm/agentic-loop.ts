@@ -56,7 +56,21 @@ import { buildFamilyReminder } from "./task-keyword-search";
 import { RepeatGuard, type GuardKind, bashIntent, exactSignature } from "./loop-guard";
 import { ObservationCache } from "./observation-cache";
 import { StallGuard } from "./stall-guard";
-import { classifyChangePath, classifyChangeText, looksLikeDocumentTask, requiresCodeVerification } from "./change-scope";
+import {
+  buildDocumentCheckGiveUp,
+  buildDocumentCheckNotice,
+  buildDocumentCheckNudge,
+  classifyChangePath,
+  classifyTurnScope,
+  classifyVerificationCommand,
+  emptyTurnScope,
+  looksLikeCodeTask,
+  looksLikeDocumentBuildScript,
+  looksLikeDocumentTask,
+  looksLikeVerificationCommand as looksLikeCodeVerificationCommand,
+  verificationKindForScope,
+} from "./change-scope";
+import type { DeliverableKind, TurnScope } from "./change-scope";
 import { RedFingerprintGuard } from "./red-fingerprint";
 import { buildUnparsableArgsError, buildTruncatedToolCallError, isContentBearingTool } from "./tool-args-guard";
 import { classifyToolResult } from "./tool-result-status";
@@ -601,20 +615,18 @@ const LLMEngineTextBounds = {
 } as const;
 
 /**
- * 这条命令算不算「验证」。
+ * 这条命令算不算「**代码**验证」。
  *
  * 目的是把"改了文件"和"证明改动是对的"分开：**光写不算完成**，要跑过测试/构建/类型检查才算。
  * 判据刻意放宽（宁可多认几个），因为它只用来**提醒**与**标注**，不用来拦截任何操作。
+ *
+ * ⚠️ 2026-12-11 WS1：分类搬到了 `change-scope.ts::classifyVerificationCommand` ——
+ * `npm run build:doc` / `pandoc` / `python build_doc.py` / `soffice` 是**文档检查**，
+ * 不再冒充代码验证（旧正则在 `build:doc` 的 `:` 前也匹配 `\bbuild\b`）。
+ * 本函数保留旧名字与旧语义（只认代码验证），既有调用方/判据不需要改。
  */
 export function looksLikeVerificationCommand(command: string): boolean {
-  const c = String(command ?? "");
-  if (!c.trim()) return false;
-  if (/(^|[\s&|;(])(npm|pnpm|yarn|bun)\s+(run\s+)?(test|vitest|jest|build|lint|typecheck|check|tsc)\b/i.test(c)) return true;
-  if (/(^|[\s&|;(])(npx\s+)?(vitest|jest|mocha|pytest|tsc|eslint|biome|ruff|mypy)\b/i.test(c)) return true;
-  if (/(^|[\s&|;(])(go\s+test|cargo\s+(test|check|build)|dotnet\s+(test|build))\b/i.test(c)) return true;
-  if (/\bnode\s+--test\b/i.test(c)) return true;
-  if (/\bpython\s+-m\s+(pytest|unittest)\b/i.test(c)) return true;
-  return false;
+  return looksLikeCodeVerificationCommand(command);
 }
 
 /** 单条消息的截断：保留头部 + 明确写出省略了多少字符（不许静默截断）。导出供判据直接钉。 */
@@ -1559,13 +1571,37 @@ export class AgenticLoop {
    * （测试 / 构建 / 类型检查）才允许安静地收尾；否则先提示一次，仍然不验证就**明说"未经验证"**。
    */
   private turnModifiedFiles = false;
-  /** 改动对象分级：代码/配置 vs 文档/内容 vs 不透明；用于避免文档任务被催测试 */
-  private turnTouchedCode = false;
-  private turnTouchedDocument = false;
-  private turnTouchedUnknown = false;
+  /**
+   * **WS1（2026-12-11）：本轮的交付物/验证范围事实。**
+   *
+   * 旧实现把「改过代码」「改过文档」「不透明改动」三个布尔在**每次工具调用时**就地
+   * 定死；文档生成脚本（`build_doc.py`）先出现，就把整轮钉成代码任务。现在只累积
+   * **原始事实**（显式路径 / 不透明改动文本），收尾时由 `classifyTurnScope` 统一判
+   * —— 这样「先写脚本、后写 docx」也仍然按文档交付处理。
+   */
+  private turnWrittenPaths: string[] = [];
+  private turnOpaqueWrite = false;
+  private turnOpaqueText = "";
+  /** 本轮跑过**代码**验证（测试/构建/类型检查）——文档检查不算（见 change-scope）。 */
+  private turnRanCodeVerification = false;
+  /** 本轮跑过**文档检查**（build:doc / pandoc / python build_doc.py / soffice）。 */
+  private turnRanDocumentCheck = false;
+  /** 本轮收尾时算出的范围（诊断用；判据落在行为上，不依赖内部字段） */
+  private turnScope: TurnScope = emptyTurnScope();
+  /** 本轮开始时的文档意图（用户消息 + 会话粘性；收尾文案据此不串味） */
+  private turnDocumentIntent = false;
+  /**
+   * **会话级文档意图粘性**（WS1 第 3 条）。
+   *
+   * 「继续第 4 章」「改一下这段」本身没有动词+文档名词，单看一句话判不出来；
+   * 但它们几乎总是接着上一轮的文档交付物。这里记住最近一次可判定的交付物类型，
+   * 只在**文档意图**方向做继承（代码任务不会被一句「继续」洗成文档）。
+   */
+  private sessionDeliverable: DeliverableKind = "unknown";
+  /** 文档任务的「没有产出文档」提醒（每轮一次，与代码验证提醒分开） */
+  private documentNudgeIssued = false;
   /** 最近一次迭代的可见文本（只用于收尾时识别“文档交付物”，不参与完成门） */
   private lastAssistantText = "";
-  private turnRanVerification = false;
   /**
    * **第 140 波：最后一次编辑之后还没验证过** ✓。
    *
@@ -1582,10 +1618,13 @@ export class AgenticLoop {
    *
    * run-5 是关键 ✗：它**读也读了、跑也跑了** ✓，但**跑完之后又改了文件** ✗，
    * 于是就"验证过了"这个判据而言它是**假的** ✓ ——
-   * 而收尾守卫只看 `turnRanVerification`（本轮**是否跑过**验证 ✗），
+   * 而收尾守卫只看 `turnRanCodeVerification`（本轮**是否跑过代码验证** ✗），
    * 不看"**最后一次改动之后**是否跑过" ✗ ⇒ 守卫放行 ✓，缺陷留在盘上 ✗。
    *
    * 所以：编辑把它置 **true** ✓，验证命令把它置回 **false** ✓，守卫看它 ✓。
+   *
+   * ⚠️ WS1：只对**代码/配置/不透明**改动置 true；文档写入不让代码验证失效
+   * （mixed 任务里「先跑测试、最后写 docx」不该被再催一次代码验证）。
    */
   private turnEditsAfterVerification = false;
   private verificationNudgeIssued = false;
@@ -2491,11 +2530,28 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     this.turnSystemPrompt = systemPrompt;
     // 【本轮新增】"改了但没验证"守卫：每轮重置
     this.turnModifiedFiles = false;
-    this.turnTouchedCode = false;
-    this.turnTouchedDocument = false;
-    this.turnTouchedUnknown = false;
+    /**
+     * WS1：本轮只重置**原始事实**；交付物/验证范围的判定在收尾时统一做
+     * （`classifyTurnScope`），避免「先写 build_doc.py 后写 docx」被脚本带偏。
+     */
+    this.turnWrittenPaths = [];
+    this.turnOpaqueWrite = false;
+    this.turnOpaqueText = "";
+    this.turnRanCodeVerification = false;
+    this.turnRanDocumentCheck = false;
+    this.turnScope = emptyTurnScope();
+    this.documentNudgeIssued = false;
+    /**
+     * WS1 第 3 条：文档意图的会话级粘性。
+     * 「继续第 4 章」「改一下这段」本身判不出来，但上一轮是文档交付物 ⇒ 继承。
+     */
+    this.turnDocumentIntent = looksLikeDocumentTask(userMessage, this.sessionDeliverable);
+    if (this.turnDocumentIntent) {
+      this.sessionDeliverable = "document";
+    } else if (looksLikeCodeTask(userMessage)) {
+      this.sessionDeliverable = "code";
+    }
     this.lastAssistantText = "";
-    this.turnRanVerification = false;
     this.turnEditsAfterVerification = false; // 第 140 波：时序判据 ✓
     this.verificationNudgeIssued = false;
     /**
@@ -4629,6 +4685,42 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
         }
 
         /**
+         * **WS1（2026-12-11）：收尾前先把本轮事实归纳成「交付物范围」。**
+         *
+         * 为什么不在每次工具调用时就定死：文档任务经常先写 `build_doc.py`（helper），
+         * 再生成 `.docx`。旧实现在第一次 `write` 时就把整轮判成代码任务，后面再写
+         * 多少文档也翻不回来。现在只累积原始事实（显式路径 / 不透明改动文本），
+         * 到收尾时一次性判 —— 「先脚本、后文档」也能按文档交付处理。
+         *
+         * `sessionDeliverable` 的更新只记**可判定**的结果（unknown 不覆盖旧值），
+         * 这样「继续第 4 章」「改一下这段」下一轮还能继承文档意图。
+         */
+        this.turnScope = classifyTurnScope({
+          writtenPaths: this.turnWrittenPaths,
+          userMessage: this.lastUserMessage,
+          assistantText: this.lastAssistantText,
+          priorDeliverable: this.sessionDeliverable,
+          opaqueWrite: this.turnOpaqueWrite,
+          opaqueText: this.turnOpaqueText,
+        });
+        if (this.turnScope.deliverable !== "unknown") {
+          this.sessionDeliverable = this.turnScope.deliverable;
+        }
+        const verificationKind = verificationKindForScope(this.turnScope);
+        const requiresCodeVerificationNow = verificationKind === "code" || verificationKind === "mixed";
+        debugLog("agent-loop", "收尾：交付物范围", JSON.stringify({
+          deliverable: this.turnScope.deliverable,
+          verification: verificationKind,
+          productCode: this.turnScope.productCode.length,
+          helperCode: this.turnScope.helperCode.length,
+          documents: this.turnScope.documents.length,
+          unknown: this.turnScope.unknown.length,
+          documentIntent: this.turnDocumentIntent,
+          ranCodeVerification: this.turnRanCodeVerification,
+          ranDocumentCheck: this.turnRanDocumentCheck,
+        }));
+
+        /**
          * 【本轮新增】**「改了但没验证」不许安静地当作完成。**
          *
          * 真机反馈与本次实测都是这个形状：模型改完文件、一次验证都没跑，界面就报「任务完成」，
@@ -4637,15 +4729,13 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
          * 处理分两步，都**不改变 `reason`**（下游按 `completed` 匹配的地方很多，改它会连锁）：
          * ① 先提示一次，让它自己去验证（花一轮，换"真的做对了"通常是划算的）；
          * ② 仍然不验证就**明说"这一轮未经证实"**，让用户与调用方都看得见。
+         *
+         * ⚠️ WS1：这里只对**代码/混合**交付物生效。文档-only 交付改走下面的
+         * 文档检查分支 —— 文档任务不跑测试/构建是正常的，不能拿代码口径催它。
          */
         if (
-          requiresCodeVerification({
-            touchedCode: this.turnTouchedCode,
-            touchedDocument: this.turnTouchedDocument,
-            touchedUnknown: this.turnTouchedUnknown,
-            userMessage: `${this.lastUserMessage}\n${this.lastAssistantText}`,
-          }) &&
-          (this.turnEditsAfterVerification || (this.turnModifiedFiles && !this.turnRanVerification))
+          requiresCodeVerificationNow &&
+          (this.turnEditsAfterVerification || (this.turnModifiedFiles && !this.turnRanCodeVerification))
         ) {
           if (!this.verificationNudgeIssued) {
             this.verificationNudgeIssued = true;
@@ -4683,6 +4773,47 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
             type: "text_delta",
             text: "\n\n⚠️ 这一轮**没有跑过任何验证**就结束了 —— 上面的改动**未经证实**，请自行核对（跑一下测试或构建）。\n\n",
           };
+        } else if (
+          /**
+           * **WS1：文档任务的收尾口径** —— 验收标准是「文件真的产出了」，不是测试/构建。
+           *
+           * 只有「明明要文档、却一个产出都没有（连脚本/文档检查命令都没有）」才提醒；
+           * 直接写 `.docx`、或跑 `python build_doc.py` / `npm run build:doc` 的轮次
+           * 都有产出证据，不催。文案见 `change-scope.ts`，**绝不出现** 测试/构建/未经证实。
+           */
+          verificationKind === "document" &&
+          !this.turnModifiedFiles &&
+          !this.turnRanDocumentCheck
+        ) {
+          if (!this.documentNudgeIssued) {
+            this.documentNudgeIssued = true;
+            recordLoopStop(sessionId, "completed_unverified", {
+              phase: "document-check",
+              iteration: this.state.iteration,
+            });
+            try {
+              this.getMessageStorage().createMessage(
+                {
+                  id: `document-check-nudge-${Date.now()}`,
+                  role: "user",
+                  content: buildDocumentCheckNudge(),
+                  timestamp: Date.now(),
+                  status: "done",
+                },
+                sessionId,
+              );
+              this.msgCache = null;
+            } catch (e) {
+              console.warn("[agentic-loop.ts]", e);
+            }
+            yield { type: "text_delta", text: buildDocumentCheckNotice() };
+            continue;
+          }
+          recordLoopStop(sessionId, "completed_unverified", {
+            phase: "document-check-give-up",
+            iteration: this.state.iteration,
+          });
+          yield { type: "text_delta", text: buildDocumentCheckGiveUp() };
         }
 
         /**
@@ -4694,7 +4825,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
          * 它还专门 `git stash` 回基线复跑确认同样红 —— 然后只跑了另一组绿的（9 passed）
          * 就收工，回执写"已完成"。**红它看见了，还是把红说成了完成。**
          *
-         * 上面那条"改了但没验证"守卫抓不到这种情况：它只看 `turnRanVerification`，
+         * 上面那条"改了但没验证"守卫抓不到这种情况：它只看代码验证有没有跑过、
          * 而这里是**验证过了、结果是红的**。
          *
          * 处置：与既有守卫同一形状 —— **不硬停，只提醒一次**（红测试可能确实不该由它修，
@@ -6405,7 +6536,16 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
           const isBashLike = name === "bash" || name === "shell" || name === "run_command" || name === "terminal";
           cmdIntent = isBashLike ? bashIntent(cmd) : null;
           // 【本轮新增】把「验证过了」单独记下来 —— 光"写了"不算完成（见字段声明处的说明）。
-          if (isBashLike && looksLikeVerificationCommand(cmd)) this.turnRanVerification = true;
+          // WS1：代码验证与文档检查分开记 —— `npm run build:doc` 不再给代码验证充值。
+          if (isBashLike) {
+            const verificationScope = classifyVerificationCommand(cmd);
+            if (verificationScope === "code" || verificationScope === "mixed") {
+              this.turnRanCodeVerification = true;
+            }
+            if (verificationScope === "document" || verificationScope === "mixed") {
+              this.turnRanDocumentCheck = true;
+            }
+          }
           const verdict = this.artifactTracker.note(
             name,
             effectiveArgs as Record<string, any>,
@@ -6463,49 +6603,46 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
         if (artifactThisCall) {
           this.turnModifiedFiles = true;
           /**
-           * 第 187 波：按**改动对象**分级，避免“写文档”被要求跑测试/构建。
+           * **WS1：这里只收集原始事实，不再当场定死任务类型。**
            *
-           * 明确路径优先；没有路径时看命令/输出里出现的扩展名；两者都拿不到
-           * 才记为 unknown（收尾时再结合用户任务描述兜底）。
+           * 旧实现在第一次 `write` 时就把「改过代码 / 改过文档」定死；文档任务先写
+           * `build_doc.py` 再生成 `.docx` 时，脚本就会把整轮钉成代码任务。现在把
+           * 显式路径与不透明命令都攒下来，收尾时由 `classifyTurnScope` 统一判
+           * —— 它能看见「最终还产出了 docx」，从而把脚本认成 helper。
            */
           const changedPath =
             typeof (effectiveArgs as any)?.path === "string" ? String((effectiveArgs as any).path) : "";
-          const pathScope = changedPath ? classifyChangePath(changedPath) : "unknown";
-          if (pathScope === "code") {
-            this.turnTouchedCode = true;
-          } else if (pathScope === "document") {
-            this.turnTouchedDocument = true;
+          const commandText = String((effectiveArgs as any)?.command ?? (effectiveArgs as any)?.cmd ?? "");
+          const outputText = String(result.output ?? "").slice(0, 4000);
+          if (changedPath) {
+            this.turnWrittenPaths.push(changedPath);
           } else {
-            const commandText = String((effectiveArgs as any)?.command ?? (effectiveArgs as any)?.cmd ?? "");
-            const outputText = String(result.output ?? "").slice(0, 4000);
-            const textScope = classifyChangeText(`${commandText}\n${outputText}`);
-            const docTask = looksLikeDocumentTask(this.lastUserMessage);
-            if (docTask) {
-              /**
-               * 文档任务里的 `.py` 常是**生成工具**，不是要交付的产品代码；
-               * 只要输出里出现了文档扩展名就按文档处理，否则记为 unknown，
-               * 由收尾时的任务描述兜底（不要求测试/构建）。
-               */
-              if (textScope.document) this.turnTouchedDocument = true;
-              else this.turnTouchedUnknown = true;
-            } else if (textScope.document && !textScope.code) {
-              this.turnTouchedDocument = true;
-            } else {
-              /**
-               * bash 里看见 `.py` 不等于“产品代码改了”：它可能只是生成文档的脚本。
-               * 不在这里直接判 code，记为 unknown，收尾时再结合用户描述与最终文本判断；
-               * 明确 `write/edit` 到代码文件仍会走上面的 pathScope=code 分支。
-               */
-              this.turnTouchedUnknown = true;
-            }
+            this.turnOpaqueWrite = true;
+            this.turnOpaqueText += `\n${commandText}\n${outputText}`;
           }
           /** 第 157 波：**会话级**的"动过盘" ✓（bash 写也算 ✓，族提醒用它而不是"用编辑工具改过"✗）。 */
           this.sessionModifiedAnything = true;
           /**
            * 第 140 波：**改动发生在什么时候**才是判据 ✓ ——
            * 跑过验证之后又改文件 ⇒ 那次验证不再作数 ✗。
+           *
+           * ⚠️ WS1：只对**代码/配置/不透明**改动置 true。文档写入不让代码验证失效
+           * （mixed 任务里「先跑测试、最后写 docx」不该被再催一次代码验证）。
            */
-          this.turnEditsAfterVerification = true;
+          const pathScope = changedPath ? classifyChangePath(changedPath) : "unknown";
+          /**
+           * 不透明命令如果是**文档检查/生成**（`npm run build:doc` / `pandoc` /
+           * `python build_doc.py`），它不会让之前的代码验证失效 —— mixed 任务里
+           * 「跑完测试再 build 文档」不该被再催一次代码验证。
+           */
+          const opaqueVerificationScope = !changedPath ? classifyVerificationCommand(commandText) : "none";
+          const documentArtifact =
+            pathScope === "document" ||
+            (pathScope === "code" &&
+              looksLikeDocumentBuildScript(changedPath) &&
+              looksLikeDocumentTask(this.lastUserMessage, this.sessionDeliverable)) ||
+            (!changedPath && (opaqueVerificationScope === "document" || opaqueVerificationScope === "mixed"));
+          if (!documentArtifact) this.turnEditsAfterVerification = true;
         }
         /**
          * ⚠️ **第 140 波：清零必须放在 `artifactThisCall` 之后** ✓ ——

@@ -354,6 +354,7 @@ export function goalPhaseMessageId(goalId: string, phaseKey: string, attempt: nu
  * | 前缀 | 写入点 | 这是什么提醒 |
  * | --- | --- | --- |
  * | `verify-nudge-` | `agentic-loop.ts` 收尾门 | 「改了文件但没验证」 |
+ * | `document-check-nudge-` | `agentic-loop.ts` 收尾门 | 文档任务没有任何产出（文档专属检查，不是代码验证） |
  * | `completion-nudges-` | `agentic-loop.ts` 收尾门 | 收尾前把几件事合并成一次提问 |
  * | `red-test-nudge-` | `agentic-loop.ts` | 判据红了还不收尾 |
  * | `regression-nudge-` | `agentic-loop.ts` | 把原本正常的检查改红了 |
@@ -369,6 +370,7 @@ export function goalPhaseMessageId(goalId: string, phaseKey: string, attempt: nu
  */
 export const SYSTEM_INJECTED_MESSAGE_ID_PREFIXES = [
   "verify-nudge-",
+  "document-check-nudge-",
   "completion-nudges-",
   "red-test-nudge-",
   "regression-nudge-",

@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 
 import { ContextMonitor } from "../components/ContextMonitor";
-import { createMessage } from "../core/storage/message";
+import { createMessage, listMessages } from "../core/storage/message";
 import { readContextWaterLevel } from "../core/context/water-level";
 import { getContextManager } from "../core/context/context";
 
@@ -58,6 +58,12 @@ afterEach(() => {
 describe("CMP-P-3：面板与水位提示条同源", () => {
   it("CMP-P-3：面板显示的 used/available、来源、压力等级与 readContextWaterLevel 逐项一致", async () => {
     seedMessages();
+    /**
+     * WS3/WS4 残余：水位与面板都**不再为读数加载整会话镜像**（打开会话 OOM 的根因），
+     * 只读已经在内存里的数据。生产里把镜像读进来的是**显式全量读者**（agent 建上下文 /
+     * fork / 导出）；本判据验的是"面板与水位同源"，所以先显式扮演那个读者。
+     */
+    listMessages(SESSION);
 
     const water = readContextWaterLevel(SESSION);
     expect(water.authoritative, "前提：内存路径的隐藏状态是权威的（否则本条测的是 unknown 分支）").toBe(true);

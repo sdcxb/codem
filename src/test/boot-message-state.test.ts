@@ -84,10 +84,13 @@ describe("BOOT：启动那一瞬间的三态（加载中 / 读不到 / 读到了
     });
     setStoragePort(port);
 
-    useAppStore.getState().loadMessages(SESSION);
+    const job = useAppStore.getState().loadMessages(SESSION);
 
-    // 这一刻镜像**在途**：真实端口上新进会话的第一次读正好落在这个窗口里
-    expect(isMessagesReadPending(SESSION), "前置：镜像确实在途").toBe(true);
+    /*
+     * WS3：首屏是**异步分页读**（`messages.page`），调用返回时这一页还在路上。
+     * 这一帧必须报"加载中"，不许报"读不到" —— 它守的仍是同一条用户可见语义
+     * （启动后 154ms 的假警报），只是判据从"索引镜像在途"换成了"分页读在途"。
+     */
     const during = useAppStore.getState();
     expect(
       during.messagesReadUnavailable,
@@ -95,11 +98,10 @@ describe("BOOT：启动那一瞬间的三态（加载中 / 读不到 / 读到了
     ).toBe(false);
     expect(during.messagesLoading, "必须如实标记为加载中").toBe(true);
 
-    // 等加载完成 + 就绪回调重读
-    await new Promise((r) => setTimeout(r, 20));
+    await job;
 
     const after = useAppStore.getState();
-    expect(after.messages.length, "就绪后应当读到真实历史（窗口是最后 INITIAL_LIMIT=10 条）").toBe(10);
+    expect(after.messages.length, "就绪后应当读到真实历史（12 条 < 尾页 50，全部返回）").toBe(12);
     expect(after.messagesLoading, "读到之后加载中标记必须清掉").toBe(false);
     expect(after.messagesReadUnavailable).toBe(false);
   });
@@ -119,7 +121,7 @@ describe("BOOT：启动那一瞬间的三态（加载中 / 读不到 / 读到了
      */
     await new Promise<void>((resolve) => ensureSessionLogHydrated(SESSION, () => resolve()));
 
-    useAppStore.getState().loadMessages(SESSION);
+    await useAppStore.getState().loadMessages(SESSION);
 
     const s = useAppStore.getState();
     expect(isMessagesReadUnavailable(SESSION), "没有数据源 = 读不到").toBe(true);
@@ -139,11 +141,10 @@ describe("BOOT：启动那一瞬间的三态（加载中 / 读不到 / 读到了
     });
     setStoragePort(port);
 
-    useAppStore.getState().loadMessages(SESSION);
-    await new Promise((r) => setTimeout(r, 20));
+    await useAppStore.getState().loadMessages(SESSION);
 
     const s = useAppStore.getState();
-    expect(s.messages.length).toBe(10); // 窗口 = 最后 10 条
+    expect(s.messages.length).toBe(12); // 12 条 < 尾页 50，全部返回
     expect(s.messagesLoading).toBe(false);
     expect(s.messagesReadUnavailable).toBe(false);
   });
