@@ -112,6 +112,33 @@ describe("GOAL-1 多阶段自动建目标 / 单阶段与问答不建", () => {
       ),
       "单文档的 8 条编号修改意见不是多阶段工程任务，不能触发目标模式",
     ).toBe(false);
+    expect(
+      looksMultiPhaseRequest(
+        "为什么这次数据库迁移会让旧消息在重建索引后消失？请只在回答里解释原因，不要改代码。" +
+          "我需要先确认这是不是历史遗留的数据一致性问题，以及它是否会影响已有会话的搜索结果。",
+      ),
+      "长问句不能被当成多阶段任务",
+    ).toBe(false);
+    expect(
+      looksMultiPhaseRequest("这个迁移为什么会导致旧会话丢失？我想先确认原因再决定怎么做。"),
+      "不以疑问词开头的问句也不能触发目标模式",
+    ).toBe(false);
+    expect(
+      looksMultiPhaseRequest("请重构这份文档的第三章，并统一措辞和标题层级。"),
+      "文档重构不是代码多阶段任务",
+    ).toBe(false);
+    expect(
+      looksMultiPhaseRequest("请分阶段修改这份文档：先改前三章，再改后三章，最后通读。"),
+      "用户显式要求分阶段时仍可进入目标模式",
+    ).toBe(true);
+    expect(
+      looksMultiPhaseRequest("给这个函数补端到端回归测试，并检查边界和错误码是否一致。"),
+      "单个技术词（端到端）不是多阶段信号",
+    ).toBe(false);
+    expect(
+      looksMultiPhaseRequest("迁移数据库到新 schema，同时重构消息读写层，并保持历史会话可读、可回滚、可验证。"),
+      "两个独立技术信号可以进入规划",
+    ).toBe(true);
   });
 
   it("规划器判 multi-phase ⇒ 建目标 + 里程碑计划 + 自动开始执行", async () => {

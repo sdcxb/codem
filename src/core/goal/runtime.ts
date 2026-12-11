@@ -66,24 +66,37 @@ async function ensureGoalTablesReady(timeoutMs = 2500): Promise<void> {
 const FORCE_PATTERNS = [/按目标做/, /目标模式/, /里程碑/, /分阶段推进/, /long-horizon/i];
 /** 用户显式要求「不要目标」的标记 */
 const DISABLE_PATTERNS = [/不要目标/, /别拆目标/, /普通模式/, /单轮做/, /one-shot/i];
-/** 多交付物/跨模块任务的信号（保守；宁可漏判走单轮自主，也不要把问答拆成微步） */
-const MULTI_SIGNALS = [
+/** 强多阶段信号：出现一个就说明用户真的在描述阶段，而不是单步任务里的技术词 */
+const STRONG_MULTI_SIGNALS = [
   /首先[\s\S]{0,200}?然后[\s\S]{0,200}?最后/,
   /分[两三四五六七八九十]*步/,
-  /(迁移|重构|端到端|全链路|前后端|跨模块|多个模块|多阶段|里程碑)/,
-  /(实现|新增|补上)[\s\S]{0,40}?(并且|同时|以及)[\s\S]{0,60}?(实现|新增|补上|改)/,
+  /(多阶段|里程碑)/,
   /\bstep\s*1\b[\s\S]{0,200}\bstep\s*2\b/i,
+];
+/** 弱信号：单个技术词（迁移/重构/端到端…）不足以进目标模式，至少两个才考虑 */
+const WEAK_MULTI_SIGNALS = [
+  /(迁移|重构|端到端|全链路|前后端|跨模块|多个模块)/,
+  /(实现|新增|补上)[\s\S]{0,40}?(并且|同时|以及)[\s\S]{0,60}?(实现|新增|补上|改)/,
 ];
 /** 文档类修改：编号清单通常只是“逐条改措辞”，不是多阶段工程任务 */
 const DOC_EDIT_PATTERNS = [
   /(文档|文章|稿件|稿子|润色|校对|修改意见|措辞|段落|章节|报告|README|说明书)/i,
 ];
-/** 出现这些词才说明编号清单可能落在代码/系统改造上，而不是文档编辑 */
+/** 编号清单落在代码/系统改造上的范围词（用来区分“8 条文档修改”与“3 条代码交付”） */
 const CODE_SCOPE_PATTERNS = [
-  /(代码|实现|接口|模块|测试|数据库|迁移|重构|前端|后端|编译|运行|部署|协议|链路)/i,
+  /(代码|接口|模块|数据库|前端|后端|编译|运行|部署|协议|链路|测试)/i,
+];
+/** 文档任务只有在用户明确要求“分阶段/里程碑/按目标做”时才允许进入目标模式 */const EXPLICIT_PHASE_PATTERNS = [
+  /(分阶段|里程碑|先.{0,30}再.{0,30}(最后|然后)|第[一二三四五六七八九十]+步|按目标做|目标模式)/i,
 ];
 /** 明显的纯问答（不问就不规划） */
-const QUESTION_PATTERNS = [/^(为什么|为什么\?|怎么|如何|什么是|解释|说明|讲讲|介绍|what|why|how|explain)/i];
+const QUESTION_PATTERNS = [
+  /^(为什么|怎么|如何|什么是|是否|能否|解释|说明|分析|评估|讲讲|介绍|what|why|how|explain)/i,
+];
+/** 问句里出现这些动作词，说明用户是在“问完让我做”，不能按纯问答放过 */
+const ACTION_PATTERNS = [
+  /(帮我|麻烦你|修改|修复|实现|补上|改成|处理|完成|做一下|落地|执行)/,
+];
 
 /**
  * 预判：这句话**有可能**是多阶段任务吗？
@@ -97,25 +110,36 @@ export function looksMultiPhaseRequest(text: string): boolean {
   if (value.length === 0) return false;
   if (DISABLE_PATTERNS.some((re) => re.test(value))) return false;
   if (FORCE_PATTERNS.some((re) => re.test(value))) return true;
-  if (QUESTION_PATTERNS.some((re) => re.test(value)) && value.length < 300) return false;
+  const asksQuestion = QUESTION_PATTERNS.some((re) => re.test(value));
+  const asksAction = ACTION_PATTERNS.some((re) => re.test(value));
+  // 任意位置的问号也算问答：长问句不以“为什么”开头时，旧规则会漏掉。
+  // 只有同时出现“帮我/修改/实现…”这类动作词，才按任务继续判断。
+  if ((asksQuestion || /[？?]/.test(value)) && !asksAction) return false;
+  const docEdit = DOC_EDIT_PATTERNS.some((re) => re.test(value));
+  const explicitPhase = EXPLICIT_PHASE_PATTERNS.some((re) => re.test(value));
+  if (docEdit && !explicitPhase) {
+    // “文档/润色/校对”里的“重构/迁移/端到端”是文档措辞，不是工程阶段。
+    return false;
+  }
+  if (docEdit && explicitPhase) return true;
   /**
    * 用户列了 3 条以上编号清单**不再是充分条件**：
    * “针对文档的 8 条修改意见”是单文档批量编辑，不是多阶段工程任务。
    * 编号清单只有在同时出现真正的多阶段/代码范围信号时才进入规划。
    */
   const numberedItems = (value.match(/(?:^|[\s：:；;，,])\d[.、)]/g) ?? []).length;
-  const hasExplicitMulti = MULTI_SIGNALS.some((re) => re.test(value));
+  const strongMulti = STRONG_MULTI_SIGNALS.some((re) => re.test(value));
+  const weakCount = WEAK_MULTI_SIGNALS.reduce((n, re) => {
+    const hits = value.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`));
+    return n + (hits?.length ?? 0);
+  }, 0);
   if (numberedItems >= 3) {
-    const docEdit = DOC_EDIT_PATTERNS.some((re) => re.test(value));
     const codeScope = CODE_SCOPE_PATTERNS.some((re) => re.test(value));
-    if (docEdit && !codeScope && !hasExplicitMulti) return false;
-    if (!hasExplicitMulti) return false;
-    return true;
+    return strongMulti || weakCount >= 2 || (codeScope && weakCount >= 1);
   }
-  if (!hasExplicitMulti) return false;
-  // 有信号才进入规划；短消息即使命中信号也再要一个长度下限，
-  // 防「重构一下这个函数」被当成多阶段。
-  return value.length >= 40 || FORCE_PATTERNS.some((re) => re.test(value));
+  if (strongMulti) return value.length >= 20;
+  if (weakCount >= 2) return value.length >= 40;
+  return false;
 }
 
 // ========== 模型调用（规划/重规划） ==========
@@ -363,7 +387,6 @@ export async function maybeStartGoalMode(args: {
   const live = store.getLiveGoalForSession(sessionId);
   if (live) return { handled: false, reason: "already-active", detail: live.id };
   if (!looksMultiPhaseRequest(message)) return { handled: false, reason: "not-candidate" };
-
   // 表镜像就绪后再建目标：否则"写进去 + 立刻读回"会读到空（见函数注释）
   await ensureGoalTablesReady();
 
