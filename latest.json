@@ -1,14 +1,14 @@
 {
   "version": "1.18.23",
-  "notes": "无界会话收尾：事件日志零热路径 readAll、5M 启动/滚动、裁剪镜像同步",
-  "pub_date": "2026-12-11T10:05:05Z",
+  "notes": "生产整会话读清零：请求窗口、分叉、手机、宠物 Token 全部有界",
+  "pub_date": "2026-12-11T15:40:43Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2QvdEt0ditGQy9Sa2NDdndoTDNWU3FLbVpKait6QzJ2RjBKa1g1Qlk2NHpab1orRlNzbUphK1hNTzhkd3VZZXhkVGtQUENFNjd3QlEyM0ZzRS9WN3d3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTgzMDgzCWZpbGU6Q29kZW1fMS4xOC4yM194NjQtc2V0dXAuZXhlCjBONEdKcnN1KzBsVWVGZy9vRGlTNTF5NjE1b2wwL0xzZHBsMFlwNjdXRW9nNHA4T21NeUJuN2h6cXgzWWFqaHVMZkRVL01TVTBVM2IxVHNmazdCdUFnPT0K",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1daSTUrVmM2Z0lwYndJMWgwQU9HbmlYd29Jc3p6ckZ5R1VUVXNaQ1luUTlMQlZMbnovd0xCdVJzYW1HKzA2a2ZCZmdRdXB3a0dPTG01Mm9NTVBBN1FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDAzNTEwCWZpbGU6Q29kZW1fMS4xOC4yM194NjQtc2V0dXAuZXhlCm8xdEt6MFYreFlaYkI4MkhVdEttekoyYnYvb3VwOUVGeWJiSXh4UXNsVTh4bFY0b0ZLQ3NxaHNpN0pYTTg0c04vc3dqVmRjWEFEWnc3TjljVEhiSEJRPT0K",
       "url": "https://github.com/sdcxb/codem/releases/download/v1.18.23/Codem_1.18.23_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2QvdEt0ditGQy9Sa2NDdndoTDNWU3FLbVpKait6QzJ2RjBKa1g1Qlk2NHpab1orRlNzbUphK1hNTzhkd3VZZXhkVGtQUENFNjd3QlEyM0ZzRS9WN3d3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTgzMDgzCWZpbGU6Q29kZW1fMS4xOC4yM194NjQtc2V0dXAuZXhlCjBONEdKcnN1KzBsVWVGZy9vRGlTNTF5NjE1b2wwL0xzZHBsMFlwNjdXRW9nNHA4T21NeUJuN2h6cXgzWWFqaHVMZkRVL01TVTBVM2IxVHNmazdCdUFnPT0K",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1daSTUrVmM2Z0lwYndJMWgwQU9HbmlYd29Jc3p6ckZ5R1VUVXNaQ1luUTlMQlZMbnovd0xCdVJzYW1HKzA2a2ZCZmdRdXB3a0dPTG01Mm9NTVBBN1FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDAzNTEwCWZpbGU6Q29kZW1fMS4xOC4yM194NjQtc2V0dXAuZXhlCm8xdEt6MFYreFlaYkI4MkhVdEttekoyYnYvb3VwOUVGeWJiSXh4UXNsVTh4bFY0b0ZLQ3NxaHNpN0pYTTg0c04vc3dqVmRjWEFEWnc3TjljVEhiSEJRPT0K",
       "url": "https://github.com/sdcxb/codem/releases/download/v1.18.23/Codem_1.18.23_x64-setup.exe"
     }
   }

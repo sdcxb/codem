@@ -112,7 +112,7 @@
 
 ### 最终验证
 
-- 全量：**1055 文件 / 10746 passed / 18 skipped**
+- 全量：**1057 文件 / 10757 passed / 18 skipped**
 - Rust：**270 passed / 0 failed / 1 ignored**
 - `tsc --noEmit`：0；上报点 324/324
 - 500k 单会话（安装版，201MB JSONL）：
@@ -127,15 +127,20 @@
 - 500k 库（非单会话）：renderer 416MB → 100 次 PageUp 后 464MB，宿主 87MB
 - 亮色截图：`.preview-shot/light-final-root.png`（实机安装版）；5M 截图：`.preview-shot/light-5m-ready2.png`
 
-### 仍存的显式全量语义（非热路径）
+### 仍然保留的边界
 
-- **生产 `getEventLog().readAll(sessionId)` 消费点 = 0**（20k 事件测试用 spy 让 readAll 抛错仍全绿）。唯一 `readAll` 引用在 `event-page-reader` 的 **mock/老测试替身**分支；真实 `EventLog` always has `readPage`。
-- `EventLog.readAll` 方法定义保留作为显式全事件聚合的兼容面；它已无生产调用者。
-- `readContextHistory` 是**仅测试使用的兼容入口**（窗口结果，内部仍经 `listTimelineMessages` 合并）；`ChatPanel/FullHistoryPanel` 生产路径只用 `readContextHistoryPage`。
-- fork/导出/`listDisplayMessages`/`listVisibleMessages` 仍是显式全视图 API；调用方明确要求全量绝对顺序，不在打开/发送/维护热路径。
-- 批量 trim 的镜像同步已补：resident tail 窗口按 keep 标记并保留 partial；批量路径无 id 回传，窗口外由下一次加载与引擎对齐。
+- **生产消息/事件的整会话数组调用 = 0**：
+  - `agentic-loop` 请求前不再 `listVisibleMessages`，改用 `_lastRawMessagesForIteration` 的有界窗口；水位窗口标记 `visibleScope=window`。
+  - fork/mobile 改 `listDisplayMessagesPage` / `forEachDisplayMessageAscending`：20k 分叉/手机测试零全量调用、每页 ≤500。
+  - `App.tsx` 宠物 Token 气泡也改 `listMessagesPage(500)`。
+  - `readContextHistory` 仅测试使用；生产只用 `readContextHistoryPage`。
+  - `EventLog.readAll` 仅方法定义/测试替身 fallback，生产消费点 0。
+- **no-switch DisplayView 仍要分页扫完整时间线来证明“没有 switch”**：内存 O(page)，IPC O(n)。没有可靠的廉价 switch 标记（`context_epochs` 可能陈旧、`segmentSeq` 对 compact epoch 不可靠），所以没有用错捷径；这是性能边界，不是不可读。
+- 批量 trim 的镜像同步已补：resident tail 窗口按 keep 标记并保留 partial；窗口外由下一次加载与引擎对齐。
 - 耐久摘要不一致时仍退回逐批 500-id 标记（慢但正确）；要再快需引擎侧 subset diff，未放宽闸门。
-- 5M 启动 81s 仍是 20GB 冷库的物理开销；本次已消除“卡死/假失败横幅”，未把它说成 <10s。
+- 5M 启动约 81s 是 20GB 冷库的物理开销；已消除卡死/假失败横幅，不宣称 <10s。
+- 主对话 200 条窗口是 UI 设计；完整历史走 FullHistory 分页。
+
 
 
 

@@ -2256,6 +2256,15 @@ private getFileChangeTrackerService(): FileChangeTracker | null {
    */
   private _lastRawMessagesForIteration: any[] | null = null;
 
+  /**
+   * 与 `_lastRawMessagesForIteration` **同一拍**读到的可见消息总数
+   * （`messages.page` 的 `total`；读不到时为 null）。
+   *
+   * 水位快照需要它区分两种口径：窗口覆盖了全部可见消息 ⇒ `session`（与旧快照同义），
+   * 否则 ⇒ `window`（请求只发了尾部一段，不许冒充整会话）。
+   */
+  private _lastRawMessagesWindowTotal: number | null = null;
+
   // F3.6: Retrospective tracking — counts repeated errors to suggest AGENTS.md updates
   private retrospectiveErrorCount = 0;
   private retrospectiveSuggested = false;
@@ -5247,6 +5256,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
    */
   private releaseTurnCaches(): void {
     this._lastRawMessagesForIteration = null;
+    this._lastRawMessagesWindowTotal = null;
     this.msgCache = null;
   }
 
@@ -5501,6 +5511,15 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
       const retryStartedAt = Date.now();
       let retryCount = 0;
       let success = false;
+      /**
+       * 水位/最终请求对齐：解析本次请求的**有界窗口**（见 `resolveRequestContextWindow`）。
+       * 放在重试循环外 —— 同一次迭代的所有重试发的是同一份 messages，窗口不必重复解析。
+       * 这条路径**绝不**再 `listVisibleMessages` / `listMessages`（那会物化整份会话）。
+       */
+      const requestContextWindow = await this.resolveRequestContextWindow(
+        sessionId,
+        processedMessages,
+      );
 
       while (!success && retryCount < maxRetries) {
         try {
@@ -5521,15 +5540,22 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
           const llmReqT0 = Date.now();
           let llmFirstEventAt = 0;
           /**
-           * 水位/最终请求对齐：记录本次请求的可见消息集合与 system/tools；
+           * 水位/最终请求对齐：记录本次请求的**有界窗口**（不是整份会话）与 system/tools；
            * 响应 usage 到达后再补真实 promptTokens（见 usage 分支）。
+           *
+           * ★ 2026-12：这里原来是 `MessageStorage.listVisibleMessages(sessionId)` ——
+           *   每次请求前把整份会话物化一遍（`listMessages().filter(!hidden)`），
+           *   长会话上正好抵消掉 `buildMessages` 的有界窗口。现在用
+           *   `resolveRequestContextWindow()` 复用同一份窗口，并按请求实际包含的消息裁剪；
+           *   窗口只覆盖尾部时 `visibleScope=window`，水位不会拿它冒充整会话。
            */
           try {
-            const visibleMessages = MessageStorage.listVisibleMessages(sessionId);
             recordRequestContext({
               sessionId,
-              visibleIds: visibleMessages.map((m) => m.id),
-              visibleFingerprint: messageSetFingerprint(visibleMessages),
+              visibleIds: requestContextWindow.ids,
+              visibleFingerprint: requestContextWindow.fingerprint,
+              visibleScope: requestContextWindow.scope,
+              visibleTotal: requestContextWindow.total,
               contextWindow: getTokenTracker().getContextWindow() || 0,
               systemPrompt: effectiveSystemPrompt,
               tools: toolDefs,
@@ -7108,6 +7134,102 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
   }
 
   /**
+   * **水位/最终请求对齐**：解析本次请求实际使用的**有界窗口**（绝不整会话读）。
+   *
+   * ## 守的缺陷（2026-12 热路径剩余全量读）
+   *
+   * `executeIteration` 原来在**每次** LLM 请求前调用
+   * `MessageStorage.listVisibleMessages(sessionId)` —— 那是
+   * `listMessages(sessionId).filter(!hidden)`：把整份会话物化进内存（含全量排序）。
+   * 20k 条会话上这就是几十 MB / 几十 ms 的纯浪费，而且正好抵消掉
+   * `buildMessages` 的**有界窗口**：请求只带窗口，快照却按整会话记。
+   *
+   * ## 现在的口径
+   *
+   * 只报告**本次请求真正包含的、有存储 id 的消息**（顺序与请求一致）：
+   * 1. 优先复用 `_lastRawMessagesForIteration`（`buildMessages` 刚读到的有界窗口），
+   *    按请求里出现过的 id 过滤 —— 选择器/工作集/隐藏过滤丢掉的不算"请求里"；
+   * 2. 窗口缺失时退到 `msgCache.rawMessages`（同一份窗口的缓存）；
+   * 3. 两者都没有时才做**一次** `listMessagesPage` 探针（≤200 条）。
+   *
+   * 返回值带 `scope`：窗口覆盖了可见消息总数时才是 `session`（与旧快照同义），
+   * 否则明确是 `window` —— 水位据此退回估算，不许拿"只发了窗口"的请求冒充整会话。
+   */
+  private async resolveRequestContextWindow(
+    sessionId: string,
+    requestMessages: any[],
+  ): Promise<{
+    messages: any[];
+    ids: string[];
+    fingerprint: string;
+    scope: "session" | "window";
+    total: number | null;
+  }> {
+    /**
+     * 请求里出现过的存储消息 id。
+     * 工具结果消息的 id 是 `${rawId}-tool-${toolCallId}`（见 `messagesToLLMMessages`），
+     * 水位比较的是存储行 id ⇒ 这里把它还原成 rawId。
+     */
+    const requested = new Set<string>();
+    for (const m of requestMessages) {
+      const id = typeof m?.id === "string" ? m.id : "";
+      if (!id) continue;
+      requested.add(id);
+      const sep = id.indexOf("-tool-");
+      if (sep > 0) requested.add(id.slice(0, sep));
+    }
+    /** 从一份窗口里挑出请求真正用到的消息（保持存储顺序）；挑不到 ⇒ null */
+    const pick = (window: any[] | null | undefined): any[] | null => {
+      if (!Array.isArray(window) || window.length === 0) return null;
+      const matched = window.filter((m) => typeof m?.id === "string" && requested.has(m.id));
+      return matched.length > 0 ? matched : null;
+    };
+
+    let windowMessages = pick(this._lastRawMessagesForIteration);
+    let total: number | null = this._lastRawMessagesWindowTotal;
+    if (!windowMessages) {
+      const cachedRaw =
+        this.msgCache && this.msgCache.sessionId === sessionId
+          ? (this.msgCache.rawMessages as any[])
+          : null;
+      windowMessages = pick(cachedRaw);
+      if (windowMessages && total === null) {
+        total = typeof this.msgCache?.totalVisible === "number" ? this.msgCache.totalVisible : null;
+      }
+    }
+    if (!windowMessages) {
+      /**
+       * 兜底：**一次**有界探针（≤200 条）。`listMessagesPage` 不接受"省略 = 全量"，
+       * 所以这里最坏也只读一页；绝不再 `listVisibleMessages` / `listMessages`。
+       */
+      try {
+        const page = await this.getMessageStorage().listMessagesPage(sessionId, {
+          limit: 200,
+          includeToolCalls: true,
+        });
+        windowMessages = pick(page.items);
+        total = typeof page.total === "number" ? page.total : null;
+      } catch {
+        windowMessages = null;
+      }
+    }
+    if (!windowMessages) {
+      // 连窗口都拿不到：如实报空（水位会退回估算），绝不谎称整会话
+      return { messages: [], ids: [], fingerprint: "", scope: "window", total };
+    }
+    return {
+      messages: windowMessages,
+      ids: windowMessages.map((m) => m.id),
+      fingerprint: messageSetFingerprint(windowMessages as never),
+      scope:
+        typeof total === "number" && total > 0 && windowMessages.length >= total
+          ? "session"
+          : "window",
+      total: typeof total === "number" ? total : null,
+    };
+  }
+
+  /**
    * E3 + E6: Build messages with incremental caching and intelligent context selection.
    *
    * **有界上下文窗口（2026-12 根因修复）**：不再 `listMessages(sessionId)` 读整份会话，
@@ -7203,6 +7325,8 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
      * （它们原来会各自再做一次全量读）。现在这一份是有界窗口，成本同样有界。
      */
     this._lastRawMessagesForIteration = messages;
+    /** 同一拍的总数：水位快照据此判断窗口是否覆盖整会话（见 `resolveRequestContextWindow`） */
+    this._lastRawMessagesWindowTotal = typeof probeTotal === "number" ? probeTotal : null;
     phase("list");
     // Filter out soft-deleted (hidden) messages — these are kept in DB for
     // history viewing but must NOT be sent to the LLM.

@@ -5,8 +5,21 @@
  * 不可能逐项对齐。这里在请求发出前记录本次请求的**可见消息 id 集合**、system 字符数、
  * 工具 schema 大小；响应后补上 provider 上报的 `promptTokens`。水位在 id 集合完全一致的
  * 这一拍直接使用真实 promptTokens；集合变了（新消息/删除/压缩）就退回估算。
+ *
+ * ★ 2026-12：长会话的请求只发**有界窗口**（`buildMessages` 的 context window），
+ *   所以快照必须带 `visibleScope`/`visibleTotal` —— 引擎记窗口时标 `window`，
+ *   水位只把它当窗口（不冒充整会话）；只有窗口确实覆盖全部可见消息时才标 `session`。
  */
 import { estimateTokens, estimateToolDefinitionTokens } from "./token-tracker";
+
+/**
+ * 快照里的 `visibleIds` 覆盖什么范围。
+ *
+ * - `session`：整会话的可见消息集合（旧语义；只有窗口确实覆盖了全部可见消息时才会用它）；
+ * - `window`：本次请求实际使用的**有界窗口**（`buildMessages` 的 context window）。
+ *   窗口可能只是会话尾部的一段 ⇒ 水位**不许**拿它冒充整会话做 exact 对齐。
+ */
+export type RequestContextVisibleScope = "session" | "window";
 
 export interface RequestContextSnapshot {
   sessionId: string;
@@ -16,6 +29,13 @@ export interface RequestContextSnapshot {
   visibleIds: string[];
   /** id + 内容/思考/工具长度指纹：同 id 被编辑/工具结果变化时也必须失效 */
   visibleFingerprint: string;
+  /** 上面的 id 集合是整会话（session）还是请求窗口（window） */
+  visibleScope: RequestContextVisibleScope;
+  /**
+   * 可见消息**总数**（`messages.page.total`）。
+   * `scope=window` 时 `visibleIds.length` 一般小于它；未知时为 null。
+   */
+  visibleTotal: number | null;
   /** 请求时的窗口；换模型/窗口变化后旧 promptTokens 不可复用 */
   contextWindow: number;
   systemPromptChars: number;
@@ -64,6 +84,13 @@ export function recordRequestContext(input: {
   sessionId: string;
   visibleIds: string[];
   visibleFingerprint: string;
+  /**
+   * 这次 `visibleIds` 的口径（缺省 `session`，兼容旧的直接调用方/判据）。
+   * 引擎在长会话里只发**有界窗口**时必须显式传 `window` —— 不许静默冒充整会话。
+   */
+  visibleScope?: RequestContextVisibleScope;
+  /** 可见消息总数（`messages.page.total`；未知 null） */
+  visibleTotal?: number | null;
   contextWindow: number;
   systemPrompt: string;
   tools: unknown[];
@@ -77,6 +104,10 @@ export function recordRequestContext(input: {
     model: input.model,
     visibleIds: [...input.visibleIds],
     visibleFingerprint: input.visibleFingerprint,
+    visibleScope: input.visibleScope ?? "session",
+    visibleTotal: typeof input.visibleTotal === "number" && Number.isFinite(input.visibleTotal)
+      ? Math.max(0, Math.floor(input.visibleTotal))
+      : null,
     contextWindow: Math.max(0, Math.floor(Number(input.contextWindow) || 0)),
     systemPromptChars,
     systemTokens: estimateTokens(input.systemPrompt),

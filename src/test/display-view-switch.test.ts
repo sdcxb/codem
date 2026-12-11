@@ -243,22 +243,24 @@ describe("listDisplayMessages — switch epoch 的 DisplayView", () => {
     }, S);
     createMessage({ id: "m3", role: "assistant", content: "换段之后", timestamp: 3, status: "done" }, S);
 
-    const rows = readRemoteMessages(S, 50);
+    const rows = await readRemoteMessages(S, 50);
     expect(rows.map((r) => r.content)).toContain("换段之前的事实");
     expect(rows.map((r) => r.content)).toContain("换段之后");
   });
 });
 
 describe("DisplayView 接线（D11 前置）", () => {
-  it("DV-5: 手机 session.get 的同步读入口用 listDisplayMessages", () => {
+  it("DV-5: 手机 session.get 的读入口用分页 DisplayView（不再整份物化）", () => {
     const src = readSource("src/core/remote/desktop-engine.ts");
-    expect(src, "session.get 必须走 DisplayView guard").toContain("MessageStorage.listDisplayMessages(");
+    expect(src, "session.get 必须走 DisplayView guard").toContain("MessageStorage.listDisplayMessagesPage(");
     expect(src, "不许退回投影视图（否则换段后手机少一段）").not.toContain("MessageStorage.listMessages(");
+    expect(src, "不许退回整份 DisplayView").not.toContain("MessageStorage.listDisplayMessages(");
   });
 
-  it("DV-6: fork 复制消息用 listDisplayMessages", () => {
+  it("DV-6: fork 复制消息用分页 DisplayView（两趟有界枚举）", () => {
     const src = readSource("src/core/store.ts");
-    expect(src, "分叉必须复制完整 DisplayView").toContain("MessageStorage.listDisplayMessages(");
+    expect(src, "分叉必须复制完整 DisplayView").toContain("MessageStorage.forEachDisplayMessageAscending(");
+    expect(src, "不许退回整份 DisplayView").not.toContain("MessageStorage.listDisplayMessages(");
     expect(src).not.toContain("MessageStorage.listMessages(");
   });
 });
@@ -292,7 +294,7 @@ describe("fork 在 switch epoch 下的行为（D11）", () => {
     }, S);
     createMessage({ id: "m4", role: "user", content: "换段之后", timestamp: 4, status: "done" }, S);
 
-    const child = useProjectStore.getState().forkSession(S, 3, "Fork: 段式会话");
+    const child = await useProjectStore.getState().forkSession(S, 3, "Fork: 段式会话");
     expect(child, "分叉必须落地").toBeTruthy();
     await __awaitPendingWrites();
 
@@ -364,7 +366,7 @@ describe("fork 在 switch epoch 下的行为（D11）", () => {
     createMessage({ id: "m5", role: "user", content: "五", timestamp: 6, status: "done" }, S);
 
     /* DisplayView 下标 3 = m3（user）；复制区间 = [0, 下一轮 user 之前)，即把当轮答完（含 m4） */
-    const child = useProjectStore.getState().forkSession(S, 3, "Fork: 中间分叉");
+    const child = await useProjectStore.getState().forkSession(S, 3, "Fork: 中间分叉");
     expect(child).toBeTruthy();
     await __awaitPendingWrites();
 
@@ -396,7 +398,7 @@ describe("fork 在 switch epoch 下的行为（D11）", () => {
     }, S);
     createMessage({ id: "m3", role: "user", content: "换段之后", timestamp: 3, status: "done" }, S);
 
-    const child = useProjectStore.getState().forkSession(S, 2, "Fork: epoch");
+    const child = await useProjectStore.getState().forkSession(S, 2, "Fork: epoch");
     expect(child).toBeTruthy();
     await __awaitPendingWrites();
 
@@ -455,10 +457,10 @@ describe("fork 在 switch epoch 下的行为（D11）", () => {
     const clicked = window.findIndex((m) => m.id === "m3");
     expect(clicked, "前提：m3 在投影窗口里").toBeGreaterThanOrEqual(0);
 
-    const resolved = resolveForkIndexForSession(S, clicked, window);
+    const resolved = await resolveForkIndexForSession(S, clicked, window);
     expect(resolved.absoluteIndex, "m3 在 DisplayView 的第 3 位").toBe(3);
 
-    const child = useProjectStore.getState().forkSession(S, resolved.absoluteIndex, "Fork: e2e");
+    const child = await useProjectStore.getState().forkSession(S, resolved.absoluteIndex, "Fork: e2e");
     expect(child).toBeTruthy();
     await __awaitPendingWrites();
 

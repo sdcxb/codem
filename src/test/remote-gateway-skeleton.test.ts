@@ -344,12 +344,14 @@ describe("PC 桌面远程网关 M1（ADR-0005）", () => {
     expect(desktop).toContain("flattenSessions");
     expect(desktop).toContain("gatewaySessionDetail");
     /**
-     * P0-0（D1/E5/D11）：这个唯一同步读点仍然是**一处**，入口从 `listMessages`
-     * 换成 `listDisplayMessages`（换过段的会话必须读完整时间线）。
+     * P0-0（D1/E5/D11）：这个唯一读点仍然是**一处**，入口从 `listMessages`
+     * 换成 DisplayView（换过段的会话必须读完整时间线）；2026-12 R3 再换成分页
+     * DisplayView（`listDisplayMessagesPage`）—— 手机只读尾部一页，不再整份物化。
      * 断言仍然钉「读点必须在这一层、且只有一个函数名」，不许退回投影视图。
      */
-    expect(desktop).toContain("MessageStorage.listDisplayMessages");
+    expect(desktop).toContain("MessageStorage.listDisplayMessagesPage");
     expect(desktop, "不许退回投影视图（换段后手机会少一段）").not.toContain("MessageStorage.listMessages");
+    expect(desktop, "不许退回整份 DisplayView").not.toContain("MessageStorage.listDisplayMessages(");
     expect(desktop).toContain('listen("remote-request"');
     expect(desktop).not.toContain('listen("gateway-request"');
   });

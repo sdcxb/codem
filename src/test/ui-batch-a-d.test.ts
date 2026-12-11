@@ -1573,11 +1573,12 @@ expect(src).toContain("for (let i = effectiveIdx + 1");
     });
 
     it("整轮边界（endIdx）逻辑在 store 的实现里，且按“下一条 user 消息”收尾", () => {
-      expect(storeSrc).toContain("endIdx");
-      expect(storeSrc).toContain("sourceMessages.length");
-      expect(storeSrc).toContain('sourceMessages[i].role === "user"');
-      expect(storeSrc).toContain("sourceMessages.slice(0, endIdx)");
-      expect(storeSrc).not.toContain("sourceMessages.slice(0, messageIndex + 1)");
+      // 2026-12：不再整会话数组（sourceMessages）；改成有界升序枚举，
+      // 复制到 messageIndex 后遇到下一条 user 即收尾。
+      expect(storeSrc).toContain("forEachDisplayMessageAscending");
+      expect(storeSrc).toContain("copiedCount");
+      expect(storeSrc).toContain('.role === "user"');
+      expect(storeSrc).not.toContain("sourceMessages");
     });
 
     it("分叉写 `parent_id`：fork 设实体字段 + 构造器写列（两半都要在）", () => {

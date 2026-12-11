@@ -546,7 +546,7 @@ describe("FC-I3：委派回合的工作目录（P1-I3）", () => {
 // ======================================================================
 
 describe("FC-D2：分叉的项目归属（P1-D2）", () => {
-  it("FC-D2a: 子会话挂到**源会话**的项目下（而不是当前打开的项目），parent_id 指向源会话", () => {
+  it("FC-D2a: 子会话挂到**源会话**的项目下（而不是当前打开的项目），parent_id 指向源会话", async () => {
     const SRC = sid("d2a-src");
     const projA = { id: "proj-A", name: "A", path: "C:\\repoA", createdAt: 1, lastAccessedAt: 1 };
     const projB = { id: "proj-B", name: "B", path: "C:\\repoB", createdAt: 1, lastAccessedAt: 1 };
@@ -568,7 +568,7 @@ describe("FC-D2：分叉的项目归属（P1-D2）", () => {
     seedSession(SRC, "proj-B");
     seedMessage({ id: "src-1", role: "user", content: "B 项目的内容", timestamp: 1, status: "done" }, SRC);
 
-    const child = useProjectStore.getState().forkSession(SRC, 0, "Fork: B 项目的会话");
+    const child = await useProjectStore.getState().forkSession(SRC, 0, "Fork: B 项目的会话");
 
     // ① 落库**内容**：fork 那一笔写进 sessions 的行必须带源项目 + parent_id
     //
@@ -604,7 +604,7 @@ describe("FC-D2：分叉的项目归属（P1-D2）", () => {
     ).toEqual(["B 项目的内容"]);
   });
 
-  it("FC-D2b: worktree 建在**源会话所属项目**的仓库里（不许在错的仓库 git worktree add）", () => {
+  it("FC-D2b: worktree 建在**源会话所属项目**的仓库里（不许在错的仓库 git worktree add）", async () => {
     const SRC = sid("d2b-src");
     const projA = { id: "proj-A", name: "A", path: "C:\\repoA", createdAt: 1, lastAccessedAt: 1 };
     const projB = { id: "proj-B", name: "B", path: "C:\\repoB", createdAt: 1, lastAccessedAt: 1 };
@@ -617,7 +617,7 @@ describe("FC-D2：分叉的项目归属（P1-D2）", () => {
     });
     seedSession(SRC, "proj-B");
 
-    const child = useProjectStore.getState().forkSession(SRC, 0, "Fork");
+    const child = await useProjectStore.getState().forkSession(SRC, 0, "Fork");
 
     expect(hoisted.createWorktreeCalls, "worktree 恰好建一次").toHaveLength(1);
     expect(hoisted.createWorktreeCalls[0].projectPath, "必须用源项目 B 的路径，不是当前项目 A").toBe("C:\\repoB");
@@ -662,7 +662,7 @@ describe("FC-D2：分叉的项目归属（P1-D2）", () => {
 // ======================================================================
 
 describe("FC-D3：分叉的字段继承与附件归属（P1-D3）", () => {
-  it("FC-D3a: 会话级模式字段必须继承（改前被显式写成 null）", () => {
+  it("FC-D3a: 会话级模式字段必须继承（改前被显式写成 null）", async () => {
     const SRC = sid("d3a");
     useProjectStore.setState({ projects: [] as any, currentProject: null, sessions: [] });
     seedSession(SRC, "p1", {
@@ -674,7 +674,7 @@ describe("FC-D3：分叉的字段继承与附件归属（P1-D3）", () => {
       worktree_branch: "feature/x",
     });
 
-    const child = useProjectStore.getState().forkSession(SRC, 0, "Fork");
+    const child = await useProjectStore.getState().forkSession(SRC, 0, "Fork");
     const row = rowsOf("sessions").find((r) => r.id === child.id);
     expect(row?.model).toBe("deepseek-chat");
     expect(row?.correction_mode, "纠错模式不能丢").toBe(1);
@@ -683,7 +683,7 @@ describe("FC-D3：分叉的字段继承与附件归属（P1-D3）", () => {
     expect(row?.worktree_branch).toBe("feature/x");
   });
 
-  it("FC-D3b: 附件 id 换新 —— 源消息的附件不被改指到子会话，子会话拿到的附件正文完整", () => {
+  it("FC-D3b: 附件 id 换新 —— 源消息的附件不被改指到子会话，子会话拿到的附件正文完整", async () => {
     const SRC = sid("d3b");
     useProjectStore.setState({ projects: [] as any, currentProject: null, sessions: [] });
     seedSession(SRC, "p1");
@@ -711,7 +711,7 @@ describe("FC-D3：分叉的字段继承与附件归属（P1-D3）", () => {
     const srcVisible = listMessages(SRC).find((m) => m.id === "src-msg");
     expect(srcVisible?.attachments?.map((a) => a.id)).toEqual(["att-1"]);
 
-    const child = useProjectStore.getState().forkSession(SRC, 0, "Fork");
+    const child = await useProjectStore.getState().forkSession(SRC, 0, "Fork");
 
     // ① 源会话那张附件行**原样不动**
     const srcAtt = rowsOf("attachments").find((r) => r.id === "att-1");
@@ -771,7 +771,7 @@ describe("FC-D6：分叉的事件与消息主键一致性（P2-D6）", () => {
     seedEvent(SRC, "assistant_text", { messageId: "s-ass" }, 2);
     seedEvent(SRC, "session_meta", { action: "feedback_record" }, 3);
 
-    const child = useProjectStore.getState().forkSession(SRC, 1, "Fork");
+    const child = await useProjectStore.getState().forkSession(SRC, 1, "Fork");
     await __flushDeferredEventWritesForTests(child.id);
 
     const childEvents = eventsOf(child.id);

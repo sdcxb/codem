@@ -2406,8 +2406,8 @@ flushStreamBuffer(); // flush all on unmount
               getPet().showBubble("没有活跃会话");
               return;
             }
-            const messages = MessageStorage.listMessages(sessionId);
-            const budget = engine.context.calculateBudgetFromMessages(messages);
+            const page = await MessageStorage.listMessagesPage(sessionId, { limit: 500 });
+            const budget = engine.context.calculateBudgetFromMessages(page.items);
             const remaining = budget.remaining;
             const total = budget.total;
             const used = budget.used;
@@ -5448,8 +5448,8 @@ unregisterSessionAbort(session?.id || "", abortedController);
    * 分叉点被往前挪 —— 所以这里不再自己注入 `listMessages`，改走
    * `resolveForkIndexForSession`（它内部注入的就是 DisplayView）。
    */
-  const resolveSessionAbsoluteIndex = useCallback((sessionId: string, windowIndex: number): number => {
-    const result = resolveForkIndexForSession(
+  const resolveSessionAbsoluteIndex = useCallback(async (sessionId: string, windowIndex: number): Promise<number> => {
+    const result = await resolveForkIndexForSession(
       sessionId,
       windowIndex,
       useAppStore.getState().messages,
@@ -5463,14 +5463,14 @@ unregisterSessionAbort(session?.id || "", abortedController);
     return result.absoluteIndex;
   }, []);
 
-  const handleFork = useCallback((messageIndex: number) => {
+  const handleFork = useCallback(async (messageIndex: number) => {
     const store = useProjectStore.getState();
     const source = store.currentSession;
     if (!source) return;
     try {
       // 第 47 轮补 P0：UI 给的是**窗口下标**，forkSession 要的是**绝对下标**
-      const absoluteIndex = resolveSessionAbsoluteIndex(source.id, messageIndex);
-      const child = store.forkSession(source.id, absoluteIndex, 'Fork: ' + source.title);
+      const absoluteIndex = await resolveSessionAbsoluteIndex(source.id, messageIndex);
+      const child = await store.forkSession(source.id, absoluteIndex, 'Fork: ' + source.title);
       loadMessages(child.id);
     } catch (e) {
       // 分叉失败必须可见：静默失败会让用户以为"新会话建好了"而实际什么都没有

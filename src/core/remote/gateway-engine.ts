@@ -242,7 +242,10 @@ export function toGatewayApprovalItem(view: GatewayApprovalView): GatewayApprova
  */
 export interface GatewayDataDeps {
   listSessions: () => GatewaySessionSummary[];
-  getSession: (sessionId: string, limit: number) => GatewaySessionDetail | null;
+  getSession: (
+    sessionId: string,
+    limit: number,
+  ) => GatewaySessionDetail | null | Promise<GatewaySessionDetail | null>;
   sendPrompt: (input: GatewaySendPromptInput) => Promise<GatewaySendPromptResult>;
   cancelRun: (input: GatewayCancelRunInput) => GatewayCancelRunResult;
   listApprovals: (input: GatewayApprovalListInput) => GatewayApprovalView[];
@@ -734,7 +737,7 @@ export async function gatewayRpcReply(
           return rpcError(id, -32602, "sessionId 必填", "INVALID_PARAMS");
         }
         const limit = clampLimit(params.limit, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT);
-        const got = deps.getSession(sessionId, limit);
+        const got = await deps.getSession(sessionId, limit);
         if (!got) {
           return rpcError(id, -32003, `会话不存在：${sessionId}`, "NOT_FOUND");
         }

@@ -372,7 +372,7 @@ describe("D11 兼容矩阵：默认关闭，显式 true 才产生 switch（DEF-*
     const parentTimeline = listTimelineMessages(SESSION);
     expect(parentTimeline.length, "前提：父时间线 = 历史 + switch marker").toBe(HISTORY + 1);
 
-    const child = useProjectStore.getState().forkSession(SESSION, parentTimeline.length - 1, "Fork: 默认开启");
+    const child = await useProjectStore.getState().forkSession(SESSION, parentTimeline.length - 1, "Fork: 默认开启");
     expect(child, "分叉必须落地").toBeTruthy();
     await __awaitPendingWrites();
 
@@ -402,14 +402,14 @@ describe("D11 兼容矩阵：默认关闭，显式 true 才产生 switch（DEF-*
     const modelContent = listMessages(SESSION).map((m) => String(m.content));
     expect(modelContent, "模型视图不含换段前旧段（前提）").not.toContain("兼容历史第 0 条");
 
-    const rows = readRemoteMessages(SESSION, 200);
+    const rows = await readRemoteMessages(SESSION, 200);
     const contents = rows.map((r) => r.content);
     expect(contents, "手机必须看到换段之前的旧段").toContain("兼容历史第 0 条");
     expect(contents, "也必须看到换段之后的当前段").toContain(`兼容历史第 ${HISTORY - 1} 条`);
     expect(rows.length, "手机看到的就是完整时间线（不裁掉旧段）").toBe(HISTORY + 1);
 
     /* 分页仍然按「最后 N 条」语义（不破坏既有 limit 契约） */
-    expect(readRemoteMessages(SESSION, 2).length).toBe(2);
+    expect((await readRemoteMessages(SESSION, 2)).length).toBe(2);
   });
 
   it("DEF-4: export / 权威 JSONL 不丢旧段，switch marker 的 epoch 元数据原样落盘", async () => {

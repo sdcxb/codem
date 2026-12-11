@@ -151,9 +151,14 @@ const BASELINE: Record<string, number> = {
   "src/core/llm/feedback.ts": 2,
   "src/core/llm/tools/show-todo.ts": 3,
   "src/core/storage/agent-profile-storage.ts": 3,
-  "src/App.tsx": 1,
-  "src/core/remote/desktop-engine.ts": 1,
   "src/core/provider/session-persistence-sqlite-provider.ts": 2,
+  /**
+   * 2026-12 R3：`src/core/store.ts`（fork）与 `src/core/remote/desktop-engine.ts`
+   * （手机 session.get）的整份 DisplayView 读已归 0 —— 两处都走
+   * `listDisplayMessagesPage` / `forEachDisplayMessageAscending` 的分页读。
+   * 基线行随之删除：再出现 `listDisplayMessages(` / `listMessages(` 就是新增依赖，
+   * SYNC-1 会直接判红。
+   */
   /**
    * 2026-12 事件读收口：以下文件的事件整会话读（`readAll(`）已全部改为
    * `forEachEventPage`/`events.page`，按"基线只能变小"删除对应行
@@ -162,16 +167,6 @@ const BASELINE: Record<string, number> = {
    */
   "src/core/storage/settings.ts": 1,
   "src/core/storage/v2-session.ts": 1,
-  /**
-   * P0-0（D1/E5/D11）：`store.forkSession` 是**契约允许的**无界同步读
-   * （分叉的切片本身，必须读完整 DisplayView）。
-   *
-   * 注意：
-   * - `src/core/storage/context-rollback.ts` 与 `src/core/session/fork-index.ts`
-   *   不在这里 —— 它们是数据层实现，见 `DATA_LAYER_FILES`；
-   * - `FullHistoryPanel` 也不在这里：它的数据源是外部传进来的列表，自己不读会话。
-   */
-  "src/core/store.ts": 1,
   "src/test/r3-snapshot-tests.ts": 1,
 };
 

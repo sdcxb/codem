@@ -91,4 +91,26 @@ describe("水位真实请求快照", () => {
     const level = readContextWaterLevel(S);
     expect(level.used).not.toBe(1234);
   });
+
+  it("WX-5: 有界窗口快照（scope=window）即使 id 恰好对齐，也不冒充整会话", () => {
+    createMessage({ id: "m2", role: "assistant", content: "第二行", timestamp: 2, status: "done" }, S);
+    // 快照 id 与整会话可见集完全一致，但声明自己只是窗口（总数 10 > 2）⇒ 不许 exact
+    recordRequestContext({
+      sessionId: S,
+      visibleIds: ["m1", "m2"],
+      visibleFingerprint: messageSetFingerprint([
+        { id: "m1", content: "真实请求消息" },
+        { id: "m2", content: "第二行" },
+      ]),
+      visibleScope: "window",
+      visibleTotal: 10,
+      contextWindow: contextWindow(),
+      systemPrompt: "system",
+      tools: [],
+    });
+    recordRequestPromptTokens(S, 1234);
+    const level = readContextWaterLevel(S);
+    expect(level.used, "窗口快照不许把窗口的 promptTokens 当成整会话水位").not.toBe(1234);
+    expect(level.source).not.toBe("exact");
+  });
 });

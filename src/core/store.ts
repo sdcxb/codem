@@ -37,7 +37,7 @@ interface ProjectState {
   createSession: (title?: string) => Session;
   /** 创建“项目协调者”会话：普通会话 + 项目状态里的 coordinatorSessionId */
   createCoordinatorSession: (title?: string) => Session;
-  forkSession: (sourceSessionId: string, messageIndex: number, title?: string) => Session;
+  forkSession: (sourceSessionId: string, messageIndex: number, title?: string) => Promise<Session>;
   /** @returns 是否真的切过去了（找不到该会话时返回 false —— 第 184 波 F4） */
   switchSession: (sessionId: string) => boolean;
   deleteSession: (sessionId: string) => void;
@@ -343,7 +343,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
    * 现在整条消息的复制走 `MessageStorage.copyMessageToSession`（三者一起换新，
    * 附件正文按新 id 重新落库，源附件行不动）。
    */
-  forkSession: (sourceSessionId, messageIndex, title) => {
+  forkSession: async (sourceSessionId, messageIndex, title) => {
     const source = get().sessions.find((s) => s.id === sourceSessionId);
     /**
      * 源会话的**项目归属**（权威）：内存列表 → 持久层。
@@ -426,22 +426,57 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
        * ★ P0-0（D1/E5/D11）：分叉复制的是 **DisplayView**，不是模型投影。
        *
        * 换过段的会话如果按投影复制，子会话会丢掉换段之前的全部消息（静默丢段）；
-       * 没换过段时 `listDisplayMessages` 回落 `listMessages`，行为与改前一致。
+       * 没换过段时读法回落模型投影，行为与改前一致。
+       *
+       * ## R3（2026-12）：不再把整份 DisplayView 读成数组
+       *
+       * 旧实现 `MessageStorage.listDisplayMessages` 会把**整个会话**
+       * 物化进渲染进程，只为复制前 `messageIndex` 条。现在改走
+       * `forEachDisplayMessageAscending`：两趟有界分页（每页 ≤500），把消息**一页一页**
+       * 复制进子会话 —— 任意时刻驻留 ≤ 一页，messageIndex 之后最多再读一页把当轮答完。
+       *
+       * 复制顺序仍是**时间升序**（与源会话的读取顺序一致，同毫秒消息靠 id 排），
+       * 消息/工具调用/附件 id 仍由 `copyMessageToSession` 一起换新。
        */
-      const sourceMessages = MessageStorage.listDisplayMessages(sourceSessionId);
-      if (sourceMessages.length > 0) {
-        let endIdx = Math.min(Math.max(messageIndex + 1, 0), sourceMessages.length);
-        for (let i = Math.max(messageIndex + 1, 0); i < sourceMessages.length; i++) {
-          if (sourceMessages[i].role === "user") { endIdx = i; break; }
-          endIdx = i + 1;
-        }
-        const forkTs = Date.now();
-        for (const msg of sourceMessages.slice(0, endIdx)) {
-          const suffix = `${forkTs}-${Math.random().toString(36).slice(2, 7)}`;
-          // 消息 id / 工具调用 id / 附件 id 一起换新（P1-D3），附件正文按新 id 落库
-          MessageStorage.copyMessageToSession(msg, child.id, suffix);
-          copiedCount += 1;
-        }
+      const forkTs = Date.now();
+      /**
+       * 分叉点之后最多再复制一页（= 把当轮答完）。
+       *
+       * 正常情况下「下一个 user 消息」就在几条之内；若一页（500）都被工具消息占满，
+       * 再按页追加预算（重读的已复制下标会跳过，不会复制两遍）。
+       */
+      const FORK_ROUND_EXTRA = 500;
+      let budget = Math.max(messageIndex, 0) + 1 + FORK_ROUND_EXTRA;
+      for (;;) {
+        let reachedEnd = false;
+        const result = await MessageStorage.forEachDisplayMessageAscending(
+          sourceSessionId,
+          (items, indexStart) => {
+            for (let i = 0; i < items.length; i += 1) {
+              const absoluteIndex = indexStart + i;
+              /* 预算追加会重读前缀：已复制的下标跳过，绝不复制第二遍 */
+              if (absoluteIndex < copiedCount) continue;
+              const msg = items[i];
+              /**
+               * 复制到 `messageIndex` 所在的**这一轮结束**为止（与源实现一致）：
+               * 下一个 user 消息不复制，子会话不会出现"用户没说话、助手却回答了"。
+               */
+              if (absoluteIndex > messageIndex && msg.role === "user") {
+                reachedEnd = true;
+                return false;
+              }
+              const suffix = `${forkTs}-${Math.random().toString(36).slice(2, 7)}`;
+              // 消息 id / 工具调用 id / 附件 id 一起换新（P1-D3），附件正文按新 id 落库
+              MessageStorage.copyMessageToSession(msg, child.id, suffix);
+              copiedCount += 1;
+            }
+            return true;
+          },
+          { maxIndex: budget, includeToolCalls: true },
+        );
+        if (reachedEnd || result.stopped || result.visited >= result.total || budget >= result.total) break;
+        budget = Math.min(result.total, budget + FORK_ROUND_EXTRA);
+        if (result.total <= 0) break;
       }
     } catch (e) { console.warn('[store.ts]', e) }
 

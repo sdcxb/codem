@@ -307,26 +307,38 @@ export function flattenSessions(): RemoteSessionView[] {
 }
 
 /**
- * 会话消息的**唯一同步读取点**（AA 与桌面网关共用）。
+ * 会话消息的**唯一历史读取点**（AA 与桌面网关共用）。
  *
  * 为什么抽出来：仓库有「数据层之外不许再加同步整会话读」的冻结基线
  * （`no-sync-mirror-reads`）。新增 `session.get` 不能再加第二个无界读
- * 调用点；两边都走这里，基线保持 1。
+ * 调用点；两边都走这里，基线保持 1（R3 之后是**分页**读，基线归 0）。
  *
  * ## 为什么导出（P0-0）
  *
  * 它是 `session.get` 的真实数据入口。导出后判据可以直接喂假端口验证
  * 「换段会话的消息不会在手机上丢」，而不是只断言源码里出现某个函数名
  * （源码断言抓不到"函数被换掉/参数写错"这类缺陷）。
+ *
+ * ## R3（2026-12）：async 分页尾巴，不整份物化
+ *
+ * 旧实现 `listDisplayMessages(sessionId, limit)` 先读**整会话**再裁 `limit`。
+ * 现在 `listDisplayMessagesPage` 只读尾部一页：
+ * - 换过段的会话 ⇒ 完整时间线的最后 `limit` 条（旧段仍在，翻页可见）；
+ * - 没换过 ⇒ 模型投影的最后 `limit` 条（与 `listMessages` 同源）。
+ *
+ * `limit` 仍是「最后 N 条」语义，不会因为分页而改变。
  */
-export function readRemoteMessages(sessionId: string, limit: number, withReasoning = false) {
-  /**
-   * ★ P0-0（D1/E5/D11）：手机看到的是 **DisplayView**，不是模型投影。
-   *
-   * 换过段的会话（`kind="switch"` epoch）必须把旧段一起给手机；
-   * 没换过段时会话行为与改前逐字一致（`listDisplayMessages` 内部回落 `listMessages`）。
-   */
-  return mapMessages(MessageStorage.listDisplayMessages(sessionId, limit), withReasoning);
+export async function readRemoteMessages(
+  sessionId: string,
+  limit: number,
+  withReasoning = false,
+): Promise<RemoteMessageView[]> {
+  const page = await MessageStorage.listDisplayMessagesPage(sessionId, {
+    limit,
+    /* 手机列表要展示"调了哪些工具"：分页时一并取回（旧整份读也是从缓存补的） */
+    includeToolCalls: true,
+  });
+  return mapMessages(page.items, withReasoning);
 }
 
 /**
@@ -334,10 +346,18 @@ export function readRemoteMessages(sessionId: string, limit: number, withReasoni
  *
  * 复用列表投影（项目名/消息数）与消息手机的裁剪规则；只读，不写任何东西。
  */
-function gatewaySessionDetail(sessionId: string, limit: number): GatewaySessionDetail | null {
+async function gatewaySessionDetail(sessionId: string, limit: number): Promise<GatewaySessionDetail | null> {
   const session = flattenSessions().find((s) => s.id === sessionId);
   if (!session) return null;
-  const messages = readRemoteMessages(sessionId, limit, false).map((m) => ({
+  /**
+   * R3：一页读（≤ limit）—— `hasMore` 如实来自分页边界，手机据此知道
+   * 「还有更早的消息」，而不是永远收到 `false`。
+   */
+  const page = await MessageStorage.listDisplayMessagesPage(sessionId, {
+    limit,
+    includeToolCalls: true,
+  });
+  const messages = mapMessages(page.items, false).map((m) => ({
     ...m,
   }));
   /**
@@ -351,7 +371,7 @@ function gatewaySessionDetail(sessionId: string, limit: number): GatewaySessionD
   return {
     session,
     messages,
-    hasMore: false,
+    hasMore: page.hasMore,
     run: run ? { runId: run.runId, state: run.state } : null,
   };
 }
@@ -1132,7 +1152,7 @@ async function handleRemoteRequest(req: RemoteProxyRequest): Promise<void> {
          * 而多数时候用户只是想看对话。
          */
         const withReasoning = req.query?.reasoning === "1" || req.query?.reasoning === "true";
-        const msgs = readRemoteMessages(route.sessionId, limit, withReasoning);
+        const msgs = await readRemoteMessages(route.sessionId, limit, withReasoning);
         await invokeRemoteRespond(req.reqId, 200, { ok: true, messages: msgs });
       } catch (e: any) {
         await invokeRemoteRespond(req.reqId, 404, { error: String(e?.message || e) });

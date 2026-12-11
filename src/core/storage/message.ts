@@ -21,7 +21,13 @@ import {
   domainReadOne,
   reportWriteNotAccepted,
 } from "./domain-store";
-import { applyContextCutoff, hasSwitchEpoch, type ContextEpochMessageLike } from "../context/context-view";
+import {
+  applyContextCutoff,
+  hasSwitchEpoch,
+  readContextEpochOf,
+  type ContextEpoch,
+  type ContextEpochMessageLike,
+} from "../context/context-view";
 
 /** `attachments` 表名（P5 第 2 段：外置附件预热也走端口） */
 const ATTACHMENT_TABLE = "attachments";
@@ -2029,6 +2035,542 @@ export function listDisplayMessages(sessionId: string, limit?: number): Message[
     return timeline.slice(-Math.floor(limit));
   }
   return timeline;
+}
+
+// ========== DisplayView 分页（2026-12：fork / 手机不再整份物化） ==========
+
+/**
+ * ## 为什么要有分页版 DisplayView（以及它和 `listDisplayMessages` 的关系）
+ *
+ * `listDisplayMessages` 是**显式整份读**：它先把整条时间线读成数组（判断有没有
+ * `switch` epoch），没有 switch 时再读一遍模型投影。两个生产调用点（分叉 / 手机
+ * `session.get`）因此都会把整会话正文搬进渲染进程 —— 大会话上就是 OOM 根因。
+ *
+ * 这里把它拆成两件**有界**的事：
+ *
+ * 1. `resolveDisplayViewShape`：只用 `listTimelinePage` 分页扫描时间线（每页 ≤500），
+ *    判定「有没有 switch epoch」并选出最新 epoch —— **不保留整份数组**；
+ * 2. 按形态读**一页**：有 switch 读时间线（旧段全保留），没有 switch 读模型投影
+ *    （最新 marker + cutoff 之后，排除 excluded / hidden）—— 与 `listDisplayMessages`
+ *    逐条同源。
+ *
+ * ### 为什么不直接用 `context_epochs` 派生索引判断
+ *
+ * 它是**派生表**：只在打开完整历史/审计时投影，`performSegmentSwitch` 同步写 marker
+ * 时不写库。拿它判「有没有 switch」会把「刚换段但还没投影」的会话判成没有 ——
+ * 而读侧一旦判错就是**静默丢段**（D11 的原始缺陷形态）。时间线 marker 才是权威。
+ *
+ * ### 代价（已知并接受）
+ *
+ * 没有 switch 时判定要扫完整条时间线（分页、内存 O(页)）。这是正确性要求：
+ * `switch` 可能比最新 `compact` 更早（换段后还会继续压缩），只看到最新 epoch
+ * 判断不出来。扫描是**只读 marker 元数据**的流式扫描，不留正文数组。
+ */
+export interface DisplayViewPageOptions {
+  /** 本页最多几条（1..500，缺省 50；与会话分页同一套夹取） */
+  limit?: number;
+  /** 向上翻页游标：只取严格早于 `(beforeTimestamp, beforeId)` 的显示视图元素 */
+  beforeTimestamp?: number;
+  beforeId?: string;
+  /** 是否带上工具调用（分叉复制需要；手机列表也需要） */
+  includeToolCalls?: boolean;
+}
+
+/** DisplayView 的一页（`view` 说明这一页来自哪个视图，供日志/判据区分） */
+export interface DisplayViewPage extends MessagePage {
+  view: "timeline" | "model";
+}
+
+/** 显示视图形态（内部）：决定分页走时间线还是模型投影 */
+interface DisplayViewShape {
+  view: "timeline" | "model";
+  /** 显示视图元素数（时间线行数 / 投影后条数） */
+  total: number;
+  /** 模型投影的最新 epoch marker；null = 没有 epoch 或 cutoff fail-open */
+  marker: Message | null;
+  /** 模型投影的 cutoff 消息坐标（marker 存在时才有效） */
+  cutoffTimestamp: number;
+  cutoffId: string;
+  /** epoch 声明要从投影尾部排除的 id（异常形态；正常为空） */
+  excludedIds: Set<string>;
+}
+
+/** 视图扫描的页大小 = 引擎硬上限；扫描只保留边界与 marker，不保留消息数组 */
+const DISPLAY_VIEW_SCAN_LIMIT = MAX_MESSAGE_PAGE_LIMIT;
+
+function messagePosCompare(
+  a: { timestamp?: number; id?: string },
+  b: { timestamp?: number; id?: string },
+): number {
+  const at = Number(a.timestamp ?? 0);
+  const bt = Number(b.timestamp ?? 0);
+  if (at !== bt) return at - bt;
+  const ai = String(a.id ?? "");
+  const bi = String(b.id ?? "");
+  return ai < bi ? -1 : ai > bi ? 1 : 0;
+}
+
+function pageCursorOf(message: { timestamp?: number; id?: string }): {
+  beforeTimestamp: number;
+  beforeId: string;
+} {
+  return { beforeTimestamp: Number(message.timestamp ?? 0), beforeId: String(message.id ?? "") };
+}
+
+/**
+ * 读出会话的 **DisplayView 形态**（有界分页，不物化整会话）。
+ *
+ * - 时间线逐页倒序扫描，遇到任意 `kind="switch"` epoch 即判定「完整时间线」；
+ * - 没有 switch 时按 `createdAt / seq / 位置` 选出最新 epoch（与
+ *   `listTimelineMessages` + `hasSwitchEpoch` 的语义同一份口径）；
+ * - 最新 epoch 存在时再分页扫可见行，量出 cutoff 之后还有多少条（模型投影的尾部）；
+ *   cutoff 找不到 = `applyContextCutoff` 的 fail-open ⇒ 投影就是完整可见行。
+ */
+async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewShape> {
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  let timelineTotal = 0;
+  let hasSwitch = false;
+  let indexFromEnd = 0;
+  let best: { epoch: ContextEpoch; marker: Message; indexFromEnd: number } | null = null;
+
+  for (;;) {
+    const page = await listTimelinePage(sessionId, { limit: DISPLAY_VIEW_SCAN_LIMIT, ...cursor });
+    if (!cursor) timelineTotal = page.total;
+    const items = page.items;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const message = items[i];
+      const epoch = readContextEpochOf(message as unknown as ContextEpochMessageLike);
+      indexFromEnd += 1;
+      if (!epoch) continue;
+      if (epoch.kind === "switch") {
+        hasSwitch = true;
+        break;
+      }
+      const newer =
+        !best ||
+        epoch.createdAt > best.epoch.createdAt ||
+        (epoch.createdAt === best.epoch.createdAt && epoch.seq > best.epoch.seq) ||
+        (epoch.createdAt === best.epoch.createdAt &&
+          epoch.seq === best.epoch.seq &&
+          indexFromEnd < best.indexFromEnd);
+      if (newer) best = { epoch, marker: message, indexFromEnd };
+    }
+    if (hasSwitch) break;
+    if (!page.hasMore || items.length === 0) break;
+    cursor = pageCursorOf(items[0]);
+  }
+
+  if (hasSwitch) {
+    return {
+      view: "timeline",
+      total: timelineTotal,
+      marker: null,
+      cutoffTimestamp: 0,
+      cutoffId: "",
+      excludedIds: new Set(),
+    };
+  }
+
+  const noEpochShape: DisplayViewShape = {
+    view: "model",
+    total: 0,
+    marker: null,
+    cutoffTimestamp: 0,
+    cutoffId: "",
+    excludedIds: new Set(),
+  };
+  if (!best) {
+    const probe = await listMessagesPage(sessionId, { limit: 1 });
+    return { ...noEpochShape, total: probe.total };
+  }
+
+  /**
+   * 量出模型投影的尾部：从最新往回数到 cutoff（含），同时数出投影要排除的 id。
+   *
+   * 只数不存：这一步的驻留是「一页可见行 + 三个计数」，与会话长度无关。
+   */
+  let visibleCursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  let visibleTotal = 0;
+  let tailCount = 0;
+  let excludedInTail = 0;
+  let markerInTail = 0;
+  let cutoffMessage: Message | null = null;
+  for (;;) {
+    const page = await listMessagesPage(sessionId, { limit: DISPLAY_VIEW_SCAN_LIMIT, ...visibleCursor });
+    if (!visibleCursor) visibleTotal = page.total;
+    const items = page.items;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const message = items[i];
+      tailCount += 1;
+      if (message.id === best.marker.id) markerInTail += 1;
+      if (best.epoch.excludedMessageIds.includes(message.id)) excludedInTail += 1;
+      if (message.id === best.epoch.cutoffMessageId) {
+        cutoffMessage = message;
+        break;
+      }
+    }
+    if (cutoffMessage) break;
+    if (!page.hasMore || items.length === 0) break;
+    visibleCursor = pageCursorOf(items[0]);
+  }
+
+  if (!cutoffMessage) {
+    /* cutoff 不在可见集合里：applyContextCutoff 走 fail-open ⇒ 投影 = 完整可见行 */
+    return { ...noEpochShape, total: visibleTotal };
+  }
+
+  return {
+    view: "model",
+    total: Math.max(0, 1 + tailCount - excludedInTail - markerInTail),
+    marker: best.marker,
+    cutoffTimestamp: Number(cutoffMessage.timestamp ?? 0),
+    cutoffId: cutoffMessage.id,
+    excludedIds: new Set(best.epoch.excludedMessageIds),
+  };
+}
+
+/**
+ * 模型投影（无 switch + 有 epoch）的一页：`[marker, ...cutoff 之后的可见行]`。
+ *
+ * 分页方向与引擎一致（从新到旧）。marker 是投影的**第一条**，所以它只会在
+ * 「翻到最老那页」时出现；本函数在触达 cutoff 后把它补在页首（时间升序）。
+ */
+async function readProjectedModelPage(
+  sessionId: string,
+  shape: DisplayViewShape,
+  opts: DisplayViewPageOptions,
+): Promise<MessagePage> {
+  const marker = shape.marker as Message;
+  const limit = pageLimitOf(opts.limit);
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  if (opts.beforeTimestamp !== undefined) {
+    if (opts.beforeId === undefined) {
+      throw new MessagePageError("contract", "分页游标必须同时给 beforeTimestamp 与 beforeId");
+    }
+    cursor = { beforeTimestamp: opts.beforeTimestamp, beforeId: opts.beforeId };
+  }
+  /* 游标就是 marker：视图没有更早的元素 */
+  if (cursor && cursor.beforeId === marker.id) {
+    return { items: [], hasMore: false, oldestTimestamp: null, total: shape.total };
+  }
+  const cutoffPos = { timestamp: shape.cutoffTimestamp, id: shape.cutoffId };
+  /**
+   * 游标已经到 cutoff（或更老）：投影里更早的元素**只剩 marker**。
+   *
+   * 为什么不能交给引擎游标继续翻：marker 的 timestamp 是 `cutoffTs - 1` 之外还可能是
+   * 「比 cutoff 更新」的物理位置（例如 fixture 里 marker 时间戳在 cutoff 之后），
+   * 引擎的 `before` 游标翻不到它 —— 投影把它挪到了视图最前，必须由这里补。
+   */
+  if (cursor && messagePosCompare(
+    { timestamp: cursor.beforeTimestamp, id: cursor.beforeId },
+    cutoffPos,
+  ) <= 0) {
+    return {
+      items: [marker],
+      hasMore: false,
+      oldestTimestamp: Number(marker.timestamp ?? 0),
+      total: shape.total,
+    };
+  }
+
+  const newestFirst: Message[] = [];
+  let reachedStart = false;
+  let markerIncluded = false;
+  while (newestFirst.length < limit) {
+    const fetchLimit = Math.min(
+      MAX_MESSAGE_PAGE_LIMIT,
+      Math.max(limit - newestFirst.length + shape.excludedIds.size + 1, 1),
+    );
+    const page = await listMessagesPage(sessionId, {
+      limit: fetchLimit,
+      includeToolCalls: opts.includeToolCalls === true,
+      ...(cursor ?? {}),
+    });
+    const items = page.items;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const message = items[i];
+      if (message.id === shape.cutoffId) {
+        /* cutoff 是投影尾部的第一条：本页到此为止（它自己被 excluded 时也不进视图） */
+        reachedStart = true;
+        if (!shape.excludedIds.has(message.id) && newestFirst.length < limit) {
+          newestFirst.push(message);
+        }
+        break;
+      }
+      if (messagePosCompare(message, cutoffPos) < 0) {
+        /* 已经越过 cutoff：更老的可见行都不在投影里 */
+        reachedStart = true;
+        break;
+      }
+      if (message.id === marker.id || shape.excludedIds.has(message.id)) continue;
+      newestFirst.push(message);
+      if (newestFirst.length >= limit) break;
+    }
+    if (reachedStart || newestFirst.length >= limit) break;
+    if (!page.hasMore || items.length === 0) {
+      reachedStart = true;
+      break;
+    }
+    cursor = pageCursorOf(items[0]);
+  }
+
+  /* marker 是投影的第一条：翻到起点且本页还有位置时补在最前（升序） */
+  if (reachedStart && newestFirst.length < limit) {
+    newestFirst.push(marker);
+    markerIncluded = true;
+  }
+  newestFirst.reverse();
+  return {
+    items: newestFirst,
+    /* 到起点后仍未发出 marker（本页被 cutoff 一条填满）⇒ 更早的方向还有 */
+    hasMore: reachedStart ? !markerIncluded : true,
+    oldestTimestamp: newestFirst.length > 0 ? Number(newestFirst[0].timestamp ?? 0) : null,
+    total: shape.total,
+  };
+}
+
+async function readDisplayViewPageWithShape(
+  sessionId: string,
+  shape: DisplayViewShape,
+  opts: DisplayViewPageOptions,
+): Promise<MessagePage> {
+  if (shape.view === "timeline") return listTimelinePage(sessionId, opts);
+  if (!shape.marker) return listMessagesPage(sessionId, opts);
+  return readProjectedModelPage(sessionId, shape, opts);
+}
+
+/**
+ * **DisplayView 的分页读**（fork / 手机 `session.get` 的唯一历史读法）。
+ *
+ * 语义与 `listDisplayMessages(sessionId, limit)` 的尾页一致：
+ * - 有 `switch` epoch ⇒ 完整时间线（旧段不丢）；
+ * - 没有 ⇒ 模型投影（最新 marker + cutoff 之后），与 `listMessages` 同源；
+ * - `limit` 仍取「最后 N 条」；`hasMore` 由分页边界如实给出，不靠行数猜。
+ *
+ * 返回**只有这一页**；调用方要更早的历史时带上一页最旧一条的 `(timestamp,id)` 作游标。
+ */
+export async function listDisplayMessagesPage(
+  sessionId: string,
+  opts: DisplayViewPageOptions = {},
+): Promise<DisplayViewPage> {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw new MessagePageError("contract", "listDisplayMessagesPage 需要非空 sessionId");
+  }
+  /* 先校验 limit/游标（与 listMessagesPage 同一套契约，失败不静默） */
+  pageLimitOf(opts.limit);
+  if (opts.beforeId !== undefined && opts.beforeTimestamp === undefined) {
+    throw new MessagePageError("contract", "分页游标必须同时给 beforeTimestamp 与 beforeId");
+  }
+  const shape = await resolveDisplayViewShape(sessionId);
+  const page = await readDisplayViewPageWithShape(sessionId, shape, opts);
+  return { ...page, view: shape.view };
+}
+
+/** 升序枚举的选项 */
+export interface DisplayViewAscendingOptions {
+  /**
+   * 只枚举 `[0, maxIndex)`（缺省 = 整个显示视图）。
+   *
+   * 分叉用它把「复制到这一轮结束」变成**有界前缀**：先给
+   * `messageIndex + 1 + 一页余量`，不够再由调用方追加。
+   */
+  maxIndex?: number;
+  /** 页大小（缺省 500；夹在 1..500） */
+  pageLimit?: number;
+  /** 是否带上工具调用（分叉复制需要；缺省 false，列表扫描不需要） */
+  includeToolCalls?: boolean;
+}
+
+export interface DisplayViewAscendingResult {
+  /** 显示视图总长（元素个数） */
+  total: number;
+  /** 实际交给 visit 的条数（≤ maxIndex） */
+  visited: number;
+  /** 两趟合计读了多少页（诊断/判据用） */
+  pages: number;
+  /** visit 是否主动叫停（返回 false） */
+  stopped: boolean;
+}
+
+/**
+ * **按时间升序、分页**把 DisplayView 交给调用方（fork 复制专用）。
+ *
+ * ## 为什么是两趟（引擎只有「从新到旧」的 keyset）
+ *
+ * 复制的插入顺序必须与源会话一致（同毫秒消息靠 id 排，倒序复制会改变顺序）。
+ * 引擎分页只有 `before` 游标，所以：
+ * 1. 第一趟倒序扫描，只记**每页的游标与条数**（内存 O(页数)，不是 O(条数)）；
+ * 2. 第二趟按「最老页 → 最新页」重读每页，升序交给 `visit` —— 每页 ≤500，
+ *    任意时刻驻留不超过一页。
+ *
+ * ## 视图语义与 `listDisplayMessages` 一致
+ *
+ * - switch ⇒ 时间线（含 hidden/旧段）；
+ * - 无 switch、无 epoch ⇒ 可见行；
+ * - 无 switch、有 epoch ⇒ `[marker, ...cutoff 之后]`（排除 excluded 与 hidden）。
+ *
+ * @returns 实际枚举条数；`visit` 返回 `false` 可提前叫停（分叉到下一轮 user 为止）。
+ */
+export async function forEachDisplayMessageAscending(
+  sessionId: string,
+  visit: (items: Message[], indexStart: number) => boolean | void,
+  options: DisplayViewAscendingOptions = {},
+): Promise<DisplayViewAscendingResult> {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw new MessagePageError("contract", "forEachDisplayMessageAscending 需要非空 sessionId");
+  }
+  const pageLimit = pageLimitOf(options.pageLimit === undefined ? MAX_MESSAGE_PAGE_LIMIT : options.pageLimit);
+  const shape = await resolveDisplayViewShape(sessionId);
+  const total = shape.total;
+  const rawMax = options.maxIndex === undefined ? total : Math.floor(Number(options.maxIndex));
+  const target = Math.max(0, Math.min(Number.isFinite(rawMax) ? rawMax : total, total));
+  const result: DisplayViewAscendingResult = { total, visited: 0, pages: 0, stopped: false };
+  if (target === 0) return result;
+
+  const emit = (items: Message[], indexStart: number): boolean => {
+    if (items.length === 0) return true;
+    result.visited += items.length;
+    return visit(items, indexStart) !== false;
+  };
+
+  /* 模型投影的 marker 是视图第 0 条：先发它，再按升序发尾部 */
+  const hasMarker = shape.marker !== null;
+  if (hasMarker) {
+    if (!emit([shape.marker as Message], 0)) {
+      result.stopped = true;
+      return result;
+    }
+  }
+  const tailTarget = target - (hasMarker ? 1 : 0);
+  if (tailTarget <= 0) return result;
+
+  const reader = shape.view === "timeline" ? listTimelinePage : listMessagesPage;
+  const cutoffPos = { timestamp: shape.cutoffTimestamp, id: shape.cutoffId };
+  const reject = (message: Message): boolean => {
+    if (!hasMarker) return false;
+    if (message.id === (shape.marker as Message).id) return true;
+    if (shape.excludedIds.has(message.id)) return true;
+    return messagePosCompare(message, cutoffPos) < 0;
+  };
+
+  /**
+   * 第一趟：倒序扫到「投影的起点」（时间线 = 扫到底；模型投影 = 扫到 cutoff），
+   * 只记游标与每页可计入的条数。
+   */
+  const chunks: Array<{ cursor?: { beforeTimestamp: number; beforeId: string }; count: number }> = [];
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  let sawCutoff = false;
+  const scanOpts = { limit: pageLimit, includeToolCalls: options.includeToolCalls === true };
+  for (;;) {
+    const page = await reader(sessionId, { ...scanOpts, ...(cursor ?? {}) });
+    result.pages += 1;
+    let count = 0;
+    for (let i = page.items.length - 1; i >= 0; i -= 1) {
+      const message = page.items[i];
+      if (hasMarker && message.id === shape.cutoffId) {
+        sawCutoff = true;
+        if (!reject(message)) count += 1;
+        break;
+      }
+      if (reject(message)) continue;
+      count += 1;
+    }
+    chunks.push({ cursor, count });
+    if (sawCutoff) break;
+    if (!page.hasMore || page.items.length === 0) break;
+    cursor = pageCursorOf(page.items[0]);
+  }
+
+  /**
+   * 第二趟：从最老页开始升序重读；总共只发 `tailTarget` 条（前缀语义）。
+   * 每页最多驻留 `pageLimit` 条，发完即弃。
+   */
+  let emitted = 0;
+  for (let k = chunks.length - 1; k >= 0; k -= 1) {
+    const chunk = chunks[k];
+    if (emitted >= tailTarget) break;
+    if (chunk.count === 0) continue;
+    const page = await reader(sessionId, { ...scanOpts, ...(chunk.cursor ?? {}) });
+    result.pages += 1;
+    const accepted: Message[] = [];
+    for (const message of page.items) {
+      if (reject(message)) continue;
+      accepted.push(message);
+    }
+    const keep = Math.min(chunk.count, tailTarget - emitted);
+    if (keep <= 0) continue;
+    const kept = accepted.slice(0, keep);
+    if (!emit(kept, (hasMarker ? 1 : 0) + emitted)) {
+      result.stopped = true;
+      return result;
+    }
+    emitted += kept.length;
+  }
+  return result;
+}
+
+/**
+ * 一批 id 在 DisplayView 里的**绝对下标**（分叉的「窗口下标 → 会话内下标」用）。
+ *
+ * 只读页面、不建数组：`index = total - 1 - (从新往旧数到它时的位置)`。
+ * 找不到的 id 不出现在 `indices` 里（调用方据此走保守回退）。
+ */
+export async function findDisplayViewIndices(
+  sessionId: string,
+  ids: readonly string[],
+): Promise<{ total: number; indices: Map<string, number> }> {
+  const wanted = new Set(ids.filter((id) => typeof id === "string" && id.length > 0));
+  const shape = await resolveDisplayViewShape(sessionId);
+  const indices = new Map<string, number>();
+  if (shape.total === 0 || wanted.size === 0) return { total: shape.total, indices };
+  let positionFromEnd = 0;
+  let opts: DisplayViewPageOptions = { limit: DISPLAY_VIEW_SCAN_LIMIT };
+  for (;;) {
+    const page = await readDisplayViewPageWithShape(sessionId, shape, opts);
+    const items = page.items;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const message = items[i];
+      if (wanted.has(message.id) && !indices.has(message.id)) {
+        indices.set(message.id, shape.total - 1 - positionFromEnd);
+      }
+      positionFromEnd += 1;
+    }
+    if (indices.size >= wanted.size) break;
+    if (!page.hasMore || items.length === 0) break;
+    opts = { limit: DISPLAY_VIEW_SCAN_LIMIT, ...pageCursorOf(items[0]) };
+  }
+  return { total: shape.total, indices };
+}
+
+/**
+ * 显示视图里 `timestamp >= 基准` 的条数（分叉下标回退路径用）。
+ *
+ * 时间线/投影都按时间升序，所以倒序扫到第一条更旧的就可以停；找不到就全扫。
+ */
+export async function countDisplayViewAtOrAfter(
+  sessionId: string,
+  timestamp: number,
+): Promise<{ total: number; count: number }> {
+  const shape = await resolveDisplayViewShape(sessionId);
+  if (shape.total === 0) return { total: 0, count: 0 };
+  let count = 0;
+  let opts: DisplayViewPageOptions = { limit: DISPLAY_VIEW_SCAN_LIMIT };
+  for (;;) {
+    const page = await readDisplayViewPageWithShape(sessionId, shape, opts);
+    const items = page.items;
+    let done = false;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const at = Number(items[i].timestamp ?? 0);
+      if (at < timestamp) {
+        done = true;
+        break;
+      }
+      count += 1;
+    }
+    if (done || !page.hasMore || items.length === 0) break;
+    opts = { limit: DISPLAY_VIEW_SCAN_LIMIT, ...pageCursorOf(items[0]) };
+  }
+  return { total: shape.total, count };
 }
 
 /**

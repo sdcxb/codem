@@ -238,10 +238,19 @@ export function readContextWaterLevel(sessionId: string): ContextWaterLevel {
     /**
      * 最近一次真实请求的 promptTokens 只在「可见消息 id 完全一致」时可用：
      * 新消息、删除、压缩都会改变 id 集合，此时退回估算，避免拿上一轮的真实值冒充这一轮。
+     *
+     * ★ 2026-12：快照可能只记录**请求的有界窗口**（长会话只发尾部一段）。窗口口径下
+     *   必须额外证明它覆盖了整会话，否则「id 集合长度恰好相等」也不能当整会话对齐
+     *   —— 宁可退回估算，也不拿窗口的 promptTokens 冒充整会话水位。
      */
+    const snapshotCoversWholeVisibleSet = !!snapshot
+      && (snapshot.visibleScope === "session"
+        || (typeof snapshot.visibleTotal === "number"
+          && snapshot.visibleTotal === snapshot.visibleIds.length));
     const sameVisibleSet = !!snapshot
       && snapshot.promptTokens > 0
       && snapshot.contextWindow === contextWindow
+      && snapshotCoversWholeVisibleSet
       && snapshot.visibleFingerprint === messageSetFingerprint(visible as never[])
       && snapshot.visibleIds.length === visible.length
       && visible.every((m, i) => m.id === snapshot.visibleIds[i]);

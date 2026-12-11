@@ -53,7 +53,7 @@ describe("fork 下标换算 × DisplayView", () => {
     vi.restoreAllMocks();
   });
 
-  it("FI-1: 换过段时按 DisplayView 算偏移（用小了会丢换段前的内容）", () => {
+  it("FI-1: 换过段时按 DisplayView 算偏移（用小了会丢换段前的内容）", async () => {
     createMessage({ id: "m1", role: "user", content: "换段之前", timestamp: 1, status: "done" }, S);
     createMessage({
       id: "compact-switch-2",
@@ -82,14 +82,14 @@ describe("fork 下标换算 × DisplayView", () => {
     const window = listMessages(S).map((m) => ({ id: m.id, timestamp: m.timestamp }));
     const clicked = window.findIndex((m) => m.id === "m3");
 
-    const result = resolveForkIndexForSession(S, clicked, window);
+    const result = await resolveForkIndexForSession(S, clicked, window);
 
     /* m3 在 DisplayView 里的位置是 3；用投影下标 + 时间戳偏移会算成 2（指向 m2） */
     expect(result.absoluteIndex, "必须指到被点消息在 DisplayView 里的位置（m3 → 3）").toBe(3);
     expect(result.windowStartAbsoluteIndex, "窗口首条 marker 在 DisplayView 的第 1 位").toBe(1);
   });
 
-  it("FI-1b: 换段后又压缩过（投影把 marker 挪到最前）仍按 id 定位", () => {
+  it("FI-1b: 换段后又压缩过（投影把 marker 挪到最前）仍按 id 定位", async () => {
     createMessage({ id: "m1", role: "user", content: "第一段", timestamp: 1, status: "done" }, S);
     createMessage({
       id: "compact-switch-2",
@@ -131,13 +131,13 @@ describe("fork 下标换算 × DisplayView", () => {
 
     const window = projection.map((m) => ({ id: m.id, timestamp: m.timestamp }));
     const clicked = window.findIndex((m) => m.id === "m3");
-    const result = resolveForkIndexForSession(S, clicked, window);
+    const result = await resolveForkIndexForSession(S, clicked, window);
 
     expect(result.absoluteIndex, "m3 在 DisplayView 的第 3 位（不是投影第 1 位）").toBe(3);
     expect(display[result.absoluteIndex].id, "定位到的必须就是被点的那条").toBe("m3");
   });
 
-  it("FI-2: 没换过段时与旧行为（注入 listMessages）逐值相同", () => {
+  it("FI-2: 没换过段时与旧行为（注入 listMessages）逐值相同", async () => {
     createMessage({ id: "m1", role: "user", content: "一", timestamp: 1, status: "done" }, S);
     createMessage({
       id: "compact-100-1",
@@ -151,7 +151,7 @@ describe("fork 下标换算 × DisplayView", () => {
     createMessage({ id: "m4", role: "user", content: "四", timestamp: 4, status: "done" }, S);
 
     const window = listDisplayMessages(S).slice(-2).map((m) => ({ id: m.id, timestamp: m.timestamp }));
-    const next = resolveForkIndexForSession(S, 1, window);
+    const next = await resolveForkIndexForSession(S, 1, window);
     const prev = resolveSessionAbsoluteIndex(S, 1, window, (sid) => listMessages(sid));
 
     expect(next.offset).toBe(prev.offset);
