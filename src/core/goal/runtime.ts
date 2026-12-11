@@ -321,7 +321,7 @@ export type StartGoalResult =
   | { handled: true; goalId: string }
   | {
       handled: false;
-      reason: "disabled" | "not-candidate" | "single-phase" | "question" | "plan-failed" | "already-active" | "storage-failed" | "error";
+      reason: "disabled" | "disabled-after-plan" | "not-candidate" | "single-phase" | "question" | "plan-failed" | "already-active" | "storage-failed" | "error";
       detail?: string;
     };
 
@@ -375,6 +375,14 @@ export async function maybeStartGoalMode(args: {
         `🧭 目标模式的深规划没有产出合格计划：${planned.reason}\n已按普通自主执行继续这次任务（不影响你这次要做的事）。`,
       );
       return { handled: false, reason: "plan-failed", detail: planned.reason };
+    }
+
+    // 用户在规划期间点了“关闭目标模式”：丢弃这次规划，不再建目标/开跑。
+    // 规划调用本身无法中途 abort（模型请求已发出），但结果必须被忽略。
+    if (!isGoalModeEnabled()) {
+      markGoalPlanning(sessionId, false);
+      announce(sessionId, "🧭 已关闭长程目标模式；本次深规划结果已丢弃，按普通自主执行继续。");
+      return { handled: false, reason: "disabled-after-plan" };
     }
 
     // ---- 建契约 + 落库（两步都要读回来确认，否则就是"假持久化"）----

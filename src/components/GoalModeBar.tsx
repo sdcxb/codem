@@ -139,13 +139,26 @@ export function GoalModeBar({ sessionId }: { sessionId: string | null | undefine
   const [statement, setStatement] = useState("");
   const [nonGoals, setNonGoals] = useState("");
   const [note, setNote] = useState("");
+  const [dismissedPlanning, setDismissedPlanning] = useState(false);
 
   if (!sessionId) return null;
   if (!view) {
-    if (!planning) return null;
+    if (!planning || dismissedPlanning) return null;
     return (
       <div data-testid="goal-planning-bar" style={{ padding: "4px 0", color: "var(--text-muted)", fontSize: "var(--fs-sm)", display: "flex", alignItems: "center", gap: 6 }}>
         <Compass size={16} aria-hidden /> {zh ? "深规划中…（只读分析，不写工作区）" : "Deep planning… (read-only)"}
+        <button
+          type="button"
+          className="guidance-action-btn"
+          data-testid="goal-planning-disable"
+          title={zh ? "关闭长程目标模式；本次规划结果会被丢弃" : "Disable long-horizon goal mode; this plan will be discarded"}
+          onClick={() => {
+            setGoalModeSetting("off");
+            setDismissedPlanning(true);
+          }}
+        >
+          {zh ? "关闭目标模式" : "Disable goal mode"}
+        </button>
       </div>
     );
   }
