@@ -1239,6 +1239,14 @@ export async function listSessionLogsWithSize(): Promise<Array<{ id: string; siz
   }
 }
 
+/** 单个会话日志的文件大小；`null` = 目录/文件不可读（不是 0） */
+export async function sessionLogSize(sessionId: string): Promise<number | null> {
+  if (!sessionId) return null;
+  const rows = await listSessionLogsWithSize();
+  const hit = rows.find((r) => r.id === sessionId);
+  return hit ? hit.size : null;
+}
+
 export async function listSessionLogs(): Promise<string[]> {
   try {
     const dir = await sessionsDir();

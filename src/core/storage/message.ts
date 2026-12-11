@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, sessionLogSize } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -2004,8 +2004,30 @@ export async function hydrateSessionLog(sessionId: string): Promise<number> {
    * 这次读取期间若发生过释放，它读回来的正文**已经过期** —— 丢弃写入，
    * 于是"释放瞬间正好在途的那次 hydrate"不会把刚释放的正文又写回来。
    * 返回值照常给条数（调用方不受影响）。
+   *
+   * ⚠️ 必须放在**任何 await 之前**（包括下面的 sessionLogSize）：否则“读取期间
+   * 被释放”的判据会从释放之后才开始记账，LC-4 会退回 hydrated。
    */
   const epochAtStart = logReleaseEpoch.get(sessionId) ?? 0;
+  /**
+   * 峰值护栏：readSessionMessages 会先把整份 JSONL 解析成对象再截尾。
+   * 超大日志（>64MiB）即使稳态只保留 500 条，解析峰值仍可能把渲染进程打爆。
+   * 此时不读全文：标 failed（界面说“读不到”，不是“空会话”），历史正文走 messages.page。
+   */
+  const MAX_LOG_HYDRATE_BYTES = 64 * 1024 * 1024;
+  try {
+    const size = await sessionLogSize(sessionId);
+    if (size !== null && size > MAX_LOG_HYDRATE_BYTES) {
+      logReadFailures.add(sessionId);
+      console.warn(
+        `[SessionJSONL] 会话 ${sessionId} 日志 ${size} 字节 > ${MAX_LOG_HYDRATE_BYTES}：` +
+          "不在渲染进程整份解析；历史正文请走 messages.page，索引缺失时显示“读不到”而不是欢迎页",
+      );
+      return 0;
+    }
+  } catch {
+    /* 取大小失败不阻塞后面的原有读取：不存在/不可读会在 readSessionMessages 里如实失败 */
+  }
   try {
     const { messages } = await readSessionMessages(sessionId);
     if ((logReleaseEpoch.get(sessionId) ?? 0) !== epochAtStart) {

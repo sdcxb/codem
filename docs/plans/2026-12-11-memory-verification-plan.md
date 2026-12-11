@@ -271,7 +271,7 @@ listTimelinePage(sessionId, opts): Promise<MessagePage>
 | WS2 存储分页 | 完成 | Rust `messages_page` 8 passed；full crate 246 passed；命令 parity 109 |
 | WS3 UI 窗口 | 完成 | ChatPanel 无 `readContextHistory`/`warmMirror`；store 只走 page；FullHistory paged |
 | WS4 缓存/维护 | 完成（有界稳态） | 日志缓存 64MB/500 条 + partial；附件 32MB；merge 8MB；backfill 默认不 hydrate |
-| WS5 集成 | 真机窗口验收通过 | tsc 0；全量 **10641 passed / 18 skipped**；5M 安装版渲染进程 314.2MB → 100 次 PageUp 后 307.1MB，无 OOM |
+| WS5 集成 | 真机窗口验收通过 | tsc 0；全量 **10643 passed / 18 skipped**；5M 安装版渲染进程 314.2MB → 100 次 PageUp 后 307.1MB，无 OOM |
 
 ### 追加收口（独立审计后的 P0/P1）
 
@@ -291,7 +291,7 @@ listTimelinePage(sessionId, opts): Promise<MessagePage>
 
 ### 尚未关闭的残余（不掩盖）
 
-1. **峰值仍可能高**：`hydrateSessionLog` 仍先 `readSessionMessages()` 全量解析，再截尾到 500 条；且 partial 会话的 `allIds` 仍可能很大（FTS keep_ids）。需要 JSONL 尾部窗口读 + 引擎侧 FTS 重建（后续）。
+1. **大日志峰值**：`hydrateSessionLog` 已加 **64MiB 硬护栏**：超过就不在渲染进程 `readSessionMessages`，标 `failed`（界面“读不到”，不是空会话），正文走 `messages.page`。64MiB 以内的日志仍可能有较大的 `allIds`（FTS keep_ids），尚未改成引擎侧重建。
 2. **内部全量读者**：fork / 手机 `session.get` / gateway sync / thread-history / context-switch / memory-extraction 仍可能经 `listMessages` 全量读。镜像硬上限已保证不 OOM，但超过 64MiB/5000 行时会变成“不可用/尾部”而不是自动分页；这些路径要迁到 `messages.page`。
 3. **Agent 上下文**：`agentic-loop.buildMessages` 仍调用 `listMessages`；镜像硬上限使其有界，但大会话超出上限时模型看到的是不可用/尾部，而不是完整分页上下文。需要模型侧分页/压缩预算。
 4. **真机完整验收**：5M 是“库总量”（848 会话），不是单会话 5M；已在最终安装版上做 100 次 PageUp（renderer 314.2MB → 307.1MB），但尚未对单会话 30–50 万消息做发送+压缩+维护日的完整采样。
