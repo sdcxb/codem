@@ -76,7 +76,7 @@ function seedHealthySession(sessionId = SID): void {
   log.append(sessionId, "tool_result", { toolCallId: "tc1", status: "completed", result: "输出" });
 }
 
-const validate = (sessionId = SID) => getEventProjection().validateReplay(sessionId);
+const validate = async (sessionId = SID) => getEventProjection().validateReplay(sessionId);
 
 beforeEach(() => {
   installTauriStub();
@@ -92,34 +92,34 @@ afterEach(() => {
 });
 
 describe("RV：事件回放结构自检（该报的报）", () => {
-  it("RV-1: 完好的日志 → 0 条结构错误（判据不能自己对正常库报警）", () => {
+  it("RV-1: 完好的日志 → 0 条结构错误（判据不能自己对正常库报警）", async () => {
     installPort();
     seedHealthySession();
-    expect(validate(), "正常会话被判成有结构错误 = 假报警").toEqual([]);
+    expect(await validate(), "正常会话被判成有结构错误 = 假报警").toEqual([]);
   });
 
-  it("RV-2: 未知事件类型 → 报出来（带上 seq，便于定位）", () => {
+  it("RV-2: 未知事件类型 → 报出来（带上 seq，便于定位）", async () => {
     installPort();
     seedHealthySession();
     const bogus = getEventLog().append(SID, "totally_bogus_type_zz", { x: 1 });
 
-    const errs = validate();
+    const errs = await validate();
     expect(errs).toHaveLength(1);
     expect(errs[0]).toContain("Unknown event type");
     expect(errs[0]).toContain("totally_bogus_type_zz");
     expect(errs[0], "报错要带 seq").toContain(String(bogus.seq));
   });
 
-  it("RV-3: `tool_result` 找不到对应的 `tool_call` → 报出来", () => {
+  it("RV-3: `tool_result` 找不到对应的 `tool_call` → 报出来", async () => {
     installPort();
     seedHealthySession();
     getEventLog().append(SID, "tool_result", { toolCallId: "never-called", status: "completed" });
 
-    const errs = validate();
+    const errs = await validate();
     expect(errs.some((e) => e.includes("unknown toolCallId") && e.includes("never-called"))).toBe(true);
   });
 
-  it("RV-4: 重复 seq → 报出来（真引擎造不出该状态，是**合并/分页**的防御判据）", () => {
+  it("RV-4: 重复 seq → 报出来（真引擎造不出该状态，是**合并/分页**的防御判据）", async () => {
     /*
      * 说清这条判据的边界：`session_events.seq` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`，
      * 真引擎里**不可能**有两条同 seq 的行。它防的是"读侧把同一行读回来两次"
@@ -134,7 +134,7 @@ describe("RV：事件回放结构自检（该报的报）", () => {
     });
     expect(getEventLog().readAll(SID), "夹具前提：镜像里真的是两行同 seq").toHaveLength(2);
 
-    const errs = validate();
+    const errs = await validate();
     expect(errs.filter((e) => e.includes("Duplicate seq"))).toHaveLength(1);
     expect(errs.join("；")).toContain("Duplicate seq: 7");
   });
@@ -199,7 +199,7 @@ describe("RV：事件回放结构自检（该报的报）", () => {
 });
 
 describe("RV：事件回放结构自检（不该报的绝不报 —— 这一轮修的两处假报警）", () => {
-  it("RV-5: 合法的 `session_snapshot` **不是**未知类型（引擎把它字面写在 events_compact 里）", () => {
+  it("RV-5: 合法的 `session_snapshot` **不是**未知类型（引擎把它字面写在 events_compact 里）", async () => {
     installPort();
     seedHealthySession();
     getEventLog().append(SID, "session_snapshot", {
@@ -209,14 +209,14 @@ describe("RV：事件回放结构自检（不该报的绝不报 —— 这一轮
       atSeq: 1,
     });
 
-    const errs = validate();
+    const errs = await validate();
     expect(
       errs.filter((e) => e.includes("Unknown event type")),
       "把引擎真实写入的快照类型报成未知 = 判据自己在造假警报（这正是修之前的行为）",
     ).toEqual([]);
   });
 
-  it("RV-6: `tool_call` 在快照里、`tool_result` 在快照之后 → 不算结构错误", () => {
+  it("RV-6: `tool_call` 在快照里、`tool_result` 在快照之后 → 不算结构错误", async () => {
     /*
      * 快照的语义是"它之前的事件已被删除、状态固化在这条事件里"。
      * 所以这个日志形状**完全正常**：配对信息在快照的 messages 里。
@@ -240,12 +240,12 @@ describe("RV：事件回放结构自检（不该报的绝不报 —— 这一轮
     log.append(SID, "tool_result", { toolCallId: "tc-in-snapshot", status: "completed", result: "ok" });
 
     expect(
-      validate(),
+      await validate(),
       "快照之后的 tool_result 是合法日志；报成孤儿就等于对任何做过压缩的会话永远报警",
     ).toEqual([]);
   });
 
-  it("RV-7: `compaction` 引用的消息 id 在日志里找不到 → **不算**错误（那是压缩的语义）", () => {
+  it("RV-7: `compaction` 引用的消息 id 在日志里找不到 → **不算**错误（那是压缩的语义）", async () => {
     /*
      * 这一点原注释说得比实现多（注释写着"Compaction events don't reference non-existent
      * messages"，实现里没有这条）。第 60 轮**刻意不补成错误判据**，理由是：
@@ -261,20 +261,20 @@ describe("RV：事件回放结构自检（不该报的绝不报 —— 这一轮
       messagesAfter: 2,
     });
 
-    expect(validate(), "把压缩语义判成结构错误就是假报警").toEqual([]);
+    expect(await validate(), "把压缩语义判成结构错误就是假报警").toEqual([]);
   });
 
-  it("RV-8: 但 `compaction` 载荷形状不对（removedMessageIds 不是数组）→ 必须报", () => {
+  it("RV-8: 但 `compaction` 载荷形状不对（removedMessageIds 不是数组）→ 必须报", async () => {
     installPort();
     seedHealthySession();
     // 刻意给一个非数组值：这是"写入侧写坏了"的真实信号
     getEventLog().append(SID, "compaction", { removedMessageIds: "不是数组", summary: "x" });
 
-    const errs = validate();
+    const errs = await validate();
     expect(errs.some((e) => e.includes("invalid removedMessageIds"))).toBe(true);
   });
 
-  it("RV-13: 形状不对的 `compaction` 会让**投影整个抛错** → 已改成按「不删任何消息」处理（真机数据逼出来的）", () => {
+  it("RV-13: 形状不对的 `compaction` 会让**投影整个抛错** → 已改成按「不删任何消息」处理（真机数据逼出来的）", async () => {
     /*
      * ## 这条来自真机（第 60 轮的结构自检第一次真的读到了事件之后）
      *
@@ -303,12 +303,12 @@ describe("RV：事件回放结构自检（不该报的绝不报 —— 这一轮
     });
 
     const projection = getEventProjection();
-    expect(() => projection.projectAll(SID), "投影不许因为一条历史遗留形状而整体抛错").not.toThrow();
-    expect(() => projection.getActiveGenerations(SID), "同一形状在 generations 里也要容错").not.toThrow();
+    await expect(projection.projectAll(SID), "投影不许因为一条历史遗留形状而整体抛错").resolves.toBeDefined();
+    await expect(projection.getActiveGenerations(SID), "同一形状在 generations 里也要容错").resolves.toBeDefined();
     // 消息一条都不该被误删（形状不认识 → 按"没删除任何消息"处理）
-    expect(projection.projectAll(SID).length).toBeGreaterThan(0);
+    expect((await projection.projectAll(SID)).length).toBeGreaterThan(0);
     // 但**判据不放宽**：这一行仍然要被报出来
-    expect(validate().some((e) => e.includes("invalid removedMessageIds"))).toBe(true);
+    expect((await validate()).some((e) => e.includes("invalid removedMessageIds"))).toBe(true);
   });
 });
 

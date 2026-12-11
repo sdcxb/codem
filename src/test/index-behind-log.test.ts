@@ -105,10 +105,21 @@ async function installPort(opts: { indexRows: number }) {
   };
   data.command = async (cmd: string, params?: Record<string, unknown>) => {
     if (cmd === "messages.count") return { count: opts.indexRows, hidden: 0, total: opts.indexRows, visible: opts.indexRows };
+    /*
+     * R3：索引重建已改成**逐会话流式**（`messages.upsert_index` 逐条写，
+     * 不再有整批 `messages.rebuild_index`）。判据关心的仍是「真的按会话重建了」，
+     * 所以把流式写入记成同一条证据链。
+     */
+    if (cmd === "messages.upsert_index") {
+      rebuildCalls.push(String((params as { session_id?: string })?.session_id ?? "?"));
+      return { written: 1 };
+    }
     if (cmd === "messages.rebuild_index") {
       rebuildCalls.push(String((params as { sessions?: Array<{ id?: string }> })?.sessions?.[0]?.id ?? "?"));
       return { index_message_count: 3, messages: 3, sessions: 1, tool_calls: 0 };
     }
+    if (cmd === "messages.delete") return { written: 0 };
+    if (cmd === "sessions.upsert") return { written: 1 };
     if (cmd === "integrity_check") return { ok: true, detail: "ok" };
     if (cmd === "crud.list") return { items: [], has_more: false };
     return {};

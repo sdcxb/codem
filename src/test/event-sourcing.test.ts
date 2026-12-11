@@ -83,7 +83,7 @@ describe("P0-1: Event Sourcing", () => {
   });
 
   describe("EventLog", () => {
-    it("should append events with incrementing sequence numbers", () => {
+    it("should append events with incrementing sequence numbers", async () => {
       const e1 = eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       const e2 = eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "hi" });
 
@@ -93,7 +93,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(e2.type).toBe("assistant_text");
     });
 
-    it("should read all events in order", () => {
+    it("should read all events in order", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "hi" });
 
@@ -103,7 +103,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(events[1].type).toBe("assistant_text");
     });
 
-    it("should isolate events between sessions", () => {
+    it("should isolate events between sessions", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       eventLog.append("sess2", "user_message", { messageId: "m2", content: "world" });
 
@@ -113,11 +113,11 @@ describe("P0-1: Event Sourcing", () => {
       expect(eventLog.readAll("sess2")[0].payload.content).toBe("world");
     });
 
-    it("should fork a session (copy events)", () => {
+    it("should fork a session (copy events)", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "response" });
 
-      const count = eventLog.forkSession("sess1", "sess2");
+      const count = await eventLog.forkSession("sess1", "sess2");
       expect(count).toBe(2);
       expect(eventLog.count("sess2")).toBe(2);
 
@@ -126,7 +126,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(forkedEvents[1].type).toBe("assistant_text");
     });
 
-    it("should read events from a specific sequence", () => {
+    it("should read events from a specific sequence", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "first" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "second" });
       eventLog.append("sess1", "user_message", { messageId: "m3", content: "third" });
@@ -137,7 +137,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(from2[1].seq).toBe(3);
     });
 
-    it("should get latest sequence number", () => {
+    it("should get latest sequence number", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "hi" });
 
@@ -145,7 +145,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(eventLog.getLatestSeq("nonexistent")).toBe(0);
     });
 
-    it("should append batch atomically", () => {
+    it("should append batch atomically", async () => {
       const events = eventLog.appendBatch("sess1", [
         { type: "user_message", payload: { messageId: "m1", content: "hello" } },
         { type: "assistant_text", payload: { messageId: "m2", content: "hi" } },
@@ -161,11 +161,11 @@ describe("P0-1: Event Sourcing", () => {
   });
 
   describe("EventProjection", () => {
-    it("should produce user and assistant messages", () => {
+    it("should produce user and assistant messages", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "hello" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "Hi there!" });
 
-      const messages = projection.projectAll("sess1");
+      const messages = await projection.projectAll("sess1");
       expect(messages.length).toBe(2);
       expect(messages[0].role).toBe("user");
       expect(messages[0].content).toBe("hello");
@@ -173,7 +173,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(messages[1].content).toBe("Hi there!");
     });
 
-    it("should produce tool call and tool result messages", () => {
+    it("should produce tool call and tool result messages", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "read file" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "" });
       eventLog.append("sess1", "tool_call", {
@@ -190,7 +190,7 @@ describe("P0-1: Event Sourcing", () => {
         status: "completed",
       });
 
-      const messages = projection.projectAll("sess1");
+      const messages = await projection.projectAll("sess1");
       // user + assistant(with tool_use content block) + tool result
       expect(messages.length).toBe(3);
       expect(messages[0].role).toBe("user");
@@ -203,7 +203,7 @@ describe("P0-1: Event Sourcing", () => {
       expect(messages[2].content).toBe("file content here");
     });
 
-    it("should handle compaction event", () => {
+    it("should handle compaction event", async () => {
       // Add initial messages
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "old question" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "old answer" });
@@ -218,7 +218,7 @@ describe("P0-1: Event Sourcing", () => {
         messagesAfter: 3, // 2 kept + 1 summary marker
       });
 
-      const messages = projection.projectAll("sess1");
+      const messages = await projection.projectAll("sess1");
       // Should have: summary + m3 + m4 = 3 messages
       expect(messages.length).toBe(3);
       expect(messages[0].role).toBe("system");
@@ -229,16 +229,16 @@ describe("P0-1: Event Sourcing", () => {
       expect(messages[2].content).toBe("new answer");
     });
 
-    it("should handle empty session", () => {
-      const messages = projection.projectAll("nonexistent");
+    it("should handle empty session", async () => {
+      const messages = await projection.projectAll("nonexistent");
       expect(messages.length).toBe(0);
     });
 
-    it("should handle incremental projection", () => {
+    it("should handle incremental projection", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "first" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "reply1" });
 
-      const prevMessages = projection.projectAll("sess1");
+      const prevMessages = await projection.projectAll("sess1");
       expect(prevMessages.length).toBe(2);
 
       // Add more events
@@ -246,7 +246,7 @@ describe("P0-1: Event Sourcing", () => {
       eventLog.append("sess1", "assistant_text", { messageId: "m4", content: "reply2" });
 
       // Incremental projection from seq 3
-      const newMessages = projection.projectIncremental(
+      const newMessages = await projection.projectIncremental(
         "sess1",
         3,
         prevMessages,
@@ -259,11 +259,11 @@ describe("P0-1: Event Sourcing", () => {
       expect(newMessages[3].content).toBe("reply2");
     });
 
-    it("should do full rebuild when compaction exists in new events", () => {
+    it("should do full rebuild when compaction exists in new events", async () => {
       eventLog.append("sess1", "user_message", { messageId: "m1", content: "first" });
       eventLog.append("sess1", "assistant_text", { messageId: "m2", content: "reply1" });
 
-      const prevMessages = projection.projectAll("sess1");
+      const prevMessages = await projection.projectAll("sess1");
 
       // Add compaction in new events
       eventLog.append("sess1", "compaction", {
@@ -274,7 +274,7 @@ describe("P0-1: Event Sourcing", () => {
       });
       eventLog.append("sess1", "user_message", { messageId: "m3", content: "after compaction" });
 
-      const newMessages = projection.projectIncremental(
+      const newMessages = await projection.projectIncremental(
         "sess1",
         3, // from seq 3
         prevMessages,

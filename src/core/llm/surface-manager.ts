@@ -44,8 +44,8 @@ export class SurfaceManager {
   /**
    * 获取会话的当前 surface 状态。
    */
-  getSurfaceState(sessionId: string): SurfaceState {
-    const surface = getEventProjection().projectSurface(sessionId);
+  async getSurfaceState(sessionId: string): Promise<SurfaceState> {
+    const surface = await getEventProjection().projectSurface(sessionId);
     const hasSummary = surface.messages.some(
       (m) => m.id === "compaction-summary",
     );
@@ -79,8 +79,8 @@ export class SurfaceManager {
    * 正确处置：没有事件就**什么都不说**。注入元信息的价值来自"准确"，
    * 一句不确定的数字比没有这句话更糟（模型会据此低估自己掌握的上下文）。
    */
-  buildSurfaceNotice(sessionId: string): string {
-    const state = this.getSurfaceState(sessionId);
+  async buildSurfaceNotice(sessionId: string): Promise<string> {
+    const state = await this.getSurfaceState(sessionId);
 
     // 见上：空的读结果 = "未知"，不是 "0 条" —— 不注入任何结论
     if (state.totalEvents === 0) return "";

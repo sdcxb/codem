@@ -23,6 +23,7 @@
 
 import type { AgentDefinition } from "./agent";
 import { getEventLog } from "../storage/event-log";
+import { forEachEventPage } from "../storage/event-page-reader";
 
 // ========== Types ==========
 
@@ -330,18 +331,25 @@ getEventLog().append(sessionId, "session_meta", {
  * 读取会话选择的 preset。
  * 从事件日志中查找最后一次 preset_selected。
  */
-function getSessionPreset(sessionId: string): string | null {
-const events = getEventLog().readAll(sessionId);
-  for (let i = events.length - 1; i >= 0; i--) {
-    const evt = events[i];
-    if (
-      evt.type === "session_meta" &&
-      (evt.payload as any)?.action === "preset_selected"
-    ) {
-      return (evt.payload as any).presetId;
+async function getSessionPreset(sessionId: string): Promise<string | null> {
+  /**
+   * 2026-12 事件读收口：逐页扫描，只保留**最后一次** `preset_selected` 的 presetId。
+   *
+   * 这是"latest marker"语义；正向流式（`after_seq`）不需要把整会话事件装进数组，
+   * 也不需要反向分页契约 —— 状态只有一个字符串。
+   */
+  let latest: string | null = null;
+  await forEachEventPage(sessionId, (items) => {
+    for (const evt of items) {
+      if (
+        evt.type === "session_meta" &&
+        (evt.payload as any)?.action === "preset_selected"
+      ) {
+        latest = (evt.payload as any).presetId ?? null;
+      }
     }
-  }
-  return null;
+  });
+  return latest;
 }
 
 

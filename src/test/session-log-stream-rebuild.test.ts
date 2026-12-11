@@ -22,6 +22,8 @@
  * - **墓碑**用"重建前索引里有一条已删消息"的种子：不删它，总数就对不上。
  */
 import { beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { resetPersistFailures } from "../core/storage/persist-failure";
 import { setStoragePort, type StoragePort } from "../core/storage/port";
@@ -330,4 +332,81 @@ describe("STR —— 流式读取 + 索引重建（20k 条 / 200 MB）", () => {
     expect(lean.rows.has("b"), "被墓碑删掉的消息不许留在索引里").toBe(false);
     expect(lean.deletes.at(-1), "删除必须真的发出去，且只删墓碑 id").toEqual(["b"]);
   });
+
+  /**
+   * STR-5（R3）：**桥接入口**也不再整批物化。
+   *
+   * 旧 `rebuildIndexFromSessionLogs` 把每个会话的全部消息读进 `batches[]`，
+   * 再一次性发 `messages.rebuild_index`。本用例用同一份 20k / 200 MB 虚拟日志
+   * 走**桥接入口**，要求：
+   * - 索引真值 = 20k（不是"调了几次"）；
+   * - 写入命令是**逐条 `messages.upsert_index`**，`messages.rebuild_index` 一次都不发
+   *   （整批数组若回来，这条会同时破）；
+   * - 源码层面不许再出现 `readSessionMessages(`（结构性判据：把整份读偷渡回来必红）。
+   *
+   * 用 O(1) 的 Map 记账，不把时间花在假端口的 O(n²) 上（理由同 STR-2）。
+   */
+  it(
+    "STR-5: 桥接重建 20k 走逐会话流式（无整批数组、无 messages.rebuild_index）",
+    async () => {
+      const rows = new Map<string, Record<string, unknown>>();
+      const commands: string[] = [];
+      const port = {
+        data: {
+          command: async (cmd: string, params?: Record<string, unknown>) => {
+            commands.push(cmd);
+            const p = (params ?? {}) as Record<string, any>;
+            if (cmd === "messages.upsert_index") {
+              rows.set(String(p.id), p);
+              return { session_message_count: rows.size };
+            }
+            if (cmd === "messages.delete") return { written: 0 };
+            if (cmd === "messages.count") {
+              return { total: rows.size, count: rows.size, visible: rows.size, hidden: 0 };
+            }
+            if (cmd === "sessions.upsert") return { written: 1, id: String(p.id ?? "") };
+            throw new Error(`lean-port: 未实现 ${cmd}`);
+          },
+          execute: async () => ({ written: 0 }),
+        },
+        // 会话行存在 ⇒ 桥接不需要建行（建行路径由 FIXB-1f 守）
+        domains: {
+          isReady: (_table: string) => true,
+          ensureLoaded: (_table: string, _onReady: () => void) => {},
+          all: (table: string) =>
+            table === "sessions"
+              ? [{ id: SESSION, project_id: "p1", title: "t", created_at: 0, last_message_at: 0, message_count: 0 }]
+              : [],
+          find: () => [],
+        },
+        kind: "rust",
+        ready: async () => true,
+        health: () => ({ ok: true }),
+        query: async () => ({ items: [], next_cursor: null, has_more: false }),
+        execute: async () => ({ written: 0 }),
+        append: async () => ({ written: 0 }),
+        config: { get: async () => undefined, set: async () => undefined },
+        messages: { isLoaded: () => false },
+      };
+      setStoragePort(port as unknown as StoragePort);
+      const bridge = await import("../core/storage/session-log-bridge");
+      const rebuilt = await bridge.rebuildIndexFromSessionLogs(undefined, { refreshMirror: false });
+
+      expect(rebuilt.sessions, "20k 的会话必须被重建").toBe(1);
+      expect(rebuilt.messages, "一条都不许丢").toBe(TOTAL);
+      expect(rebuilt.skippedEmpty).toBe(0);
+      expect(rows.size, "索引里的真值 = 20k").toBe(TOTAL);
+      expect(
+        commands.filter((c) => c === "messages.rebuild_index"),
+        "整批命令必须一次都不发（整批数组若回来，这条会红）",
+      ).toHaveLength(0);
+      expect(commands.filter((c) => c === "messages.upsert_index")).toHaveLength(TOTAL);
+
+      const src = readFileSync(join(__dirname, "..", "core", "storage", "session-log-bridge.ts"), "utf8");
+      const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+      expect(code, "重建不许再整份读会话消息").not.toMatch(/readSessionMessages\s*\(/);
+      expect(code, "必须走逐会话流式重建").toMatch(/rebuildSessionIndexFromLog\(/);
+    },
+    180_000,
+  );
 });

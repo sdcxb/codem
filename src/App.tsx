@@ -2143,7 +2143,8 @@ flushStreamBuffer(); // flush all on unmount
           await (await import("./core/storage/bootstrap")).repairSearchIndexOnce();
           // 搜索侧车回填不阻塞 BootSplash：大历史用户可能几十分钟；后台续跑，
           // 搜索未完成时由 session_search 如实报“索引重建中”，而不是 No results。
-          void (await import("./core/storage/bootstrap")).repairSearchStoreOnce();
+          // 2026-12：必须等首屏 ready 后再起（见文件末尾的调度）——5M/20GB 实测
+          // 立即起会占住引擎命令队列，BootSplash 卡在 75% 一分多钟。
           performance.measure('boot:repairFts','boot:fts-start');
           // 旧库路径在这里解析一次并传入：让该函数的依赖显式可见（也便于测试替身）
           await importSettingsFromLegacyDb("storage.settings-import", await (await import("./core/storage/bootstrap")).legacyDbPath());
@@ -2422,6 +2423,25 @@ flushStreamBuffer(); // flush all on unmount
 
       // All initialization complete — transition boot splash to ready
       setBootSplashPhase("ready");
+      /**
+       * 搜索侧车回填放在**首屏 ready 之后**再启动（5M/20GB 真机：在启动中途启动会
+       * 占住引擎命令队列，把 75% 阶段拖到 2 分钟）。历史搜索晚几秒可用，
+       * 任何消息读写都不受影响。
+       */
+      const runSearchBackfill = async (): Promise<void> => {
+        try {
+          const m = await import("./core/storage/bootstrap");
+          const r = await m.repairSearchStoreOnce();
+          // 每次只处理一批（100×5 会话）；仍有剩余就**让出 2s 再续**，
+          // 而不是一个长命令/长循环把引擎队列占住（5M 真机三条 IPC 超时横幅的根因）。
+          if (r.kind === "skipped" && /仍有剩余/.test(r.reason)) {
+            setTimeout(() => void runSearchBackfill(), 2_000);
+          }
+        } catch (e) {
+          console.warn("[Storage] 搜索侧车回填启动失败（不影响启动）:", e);
+        }
+      };
+      setTimeout(() => void runSearchBackfill(), 5_000);
     })();
   }, []);
 

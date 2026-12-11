@@ -18,6 +18,7 @@
  */
 
 import { getEventLog } from "../storage/event-log";
+import { forEachEventPage } from "../storage/event-page-reader";
 import { domainDelete, domainPortRegistered, domainReadMany, domainReadOne, domainWrite } from "../storage/domain-store";
 import { reportPersistFailure } from "../storage/persist-failure";
 
@@ -113,19 +114,27 @@ export function recordSessionFeedback(
  * —— 也就是说 `/feedback` 写进去的东西，今天在**产品里没有任何读路径**
  * （没有面板、没有导出、没有喂给模型）。App 的回执文案已如实说明这一点。
  */
-export function listSessionFeedback(sessionId: string): SessionFeedbackEntry[] {
-  const events = getEventLog().readAll(sessionId);
-  return events
-    .filter(
-      (e) =>
+export async function listSessionFeedback(sessionId: string): Promise<SessionFeedbackEntry[]> {
+  /**
+   * 2026-12 事件读收口：逐页过滤 `session_meta` 反馈事件。
+   * 输出本身是命中列表（只累积命中，不保留事件数组）。
+   */
+  const entries: SessionFeedbackEntry[] = [];
+  await forEachEventPage(sessionId, (items) => {
+    for (const e of items) {
+      if (
         e.type === "session_meta" &&
-        (e.payload as any)?.action === "feedback_record",
-    )
-    .map((e) => ({
-      seq: e.seq,
-      text: (e.payload as any).text,
-      timestamp: e.timestamp,
-    }));
+        (e.payload as any)?.action === "feedback_record"
+      ) {
+        entries.push({
+          seq: e.seq,
+          text: (e.payload as any).text,
+          timestamp: e.timestamp,
+        });
+      }
+    }
+  });
+  return entries;
 }
 
 // ========== Message-Level Feedback (Sidecar) ==========

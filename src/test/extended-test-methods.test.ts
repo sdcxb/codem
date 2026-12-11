@@ -365,7 +365,7 @@ describe("链路探针 (Probe) — 关键链路数据流验证", () => {
     const log = getEventLog();
     log.append("sess-probe2", "user_message", { messageId: "p1", content: "probe" });
     const projection = new EventProjection();
-    const messages = projection.projectAll("sess-probe2");
+    const messages = await projection.projectAll("sess-probe2");
     expect(messages.length).toBeGreaterThan(0);
     const userMsg = messages.find(m => m.role === "user");
     expect(userMsg).toBeDefined();
@@ -386,7 +386,7 @@ describe("链路探针 (Probe) — 关键链路数据流验证", () => {
     const log = getEventLog();
     log.append("sess-probe-crash", "user_message", { messageId: "u1", content: "do" });
     log.append("sess-probe-crash", "tool_call", { toolCallId: "tc-probe", tool: "read", messageId: "a1", status: "running" });
-    const result = repairCrashedSession("sess-probe-crash");
+    const result = await repairCrashedSession("sess-probe-crash");
     expect(result.repairedCount).toBe(1);
     expect(result.repairs[0].toolCallId).toBe("tc-probe");
     // 验证 EventLog 中合成的 result 有匹配的 toolCallId

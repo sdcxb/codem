@@ -112,7 +112,7 @@
 
 ### 最终验证
 
-- 全量：**1053 文件 / 10732 passed / 18 skipped**
+- 全量：**1055 文件 / 10746 passed / 18 skipped**
 - Rust：**270 passed / 0 failed / 1 ignored**
 - `tsc --noEmit`：0；上报点 324/324
 - 500k 单会话（安装版，201MB JSONL）：
@@ -120,14 +120,22 @@
   - 耐久自举：500,000 条在 60s 内完成（摘要核验 + 单条 SQL）
   - 裁剪：**499,500 条在 90s 内完成**（`messages.trim_session` 单语句）
   - 主对话仍按 200 条窗口虚拟化；完整历史走 FullHistory 分页（100 次 PageUp 在窗口尽头是 no-op，不是数据丢失）
+- 5M / 20GB 库（安装版）：
+  - BootSplash 15%→75%→ready **约 81s**（此前 15% 卡死、或 75% 卡 2 分钟）
+  - 100 次 PageUp 后 renderer **357MB**，宿主 87MB，无 OOM、无失败横幅
+  - 搜索侧车回填改为首屏 ready 后每批 5 会话、批间让出，搜索工具在回填完成前如实说“索引重建中”
 - 500k 库（非单会话）：renderer 416MB → 100 次 PageUp 后 464MB，宿主 87MB
-- 亮色截图：`.preview-shot/light-final-root.png`（实机安装版）
+- 亮色截图：`.preview-shot/light-final-root.png`（实机安装版）；5M 截图：`.preview-shot/light-5m-ready2.png`
 
-### 仍存的非消息路径
+### 仍存的显式全量语义（非热路径）
 
-- `getEventLog().readAll(sessionId)` 仍存在于少数**显式整事件聚合**（postmortem / session-search / event-projection / feedback 等）；不在会话打开、发送、维护热路径。消费热路径（time-context/runtime-invariants）已改分页。
-- 事件日志全量聚合的下一步是逐一把这些工具改 `events.page`；它们不读消息正文，也不影响本次“任意大消息会话可读/可维护”的结论。
-- fork/导出这类显式全量语义已改页，但调用方仍可能聚合结果；这是“用户明确要全量”的场景，不是 UI/发送热路径。
-- 批量 trim 路径不回传 500k ids，因此进程内日志镜像不会即时同步 `trimmed`；下一次整会话加载会与引擎对齐（引擎是权威）。
+- **生产 `getEventLog().readAll(sessionId)` 消费点 = 0**（20k 事件测试用 spy 让 readAll 抛错仍全绿）。唯一 `readAll` 引用在 `event-page-reader` 的 **mock/老测试替身**分支；真实 `EventLog` always has `readPage`。
+- `EventLog.readAll` 方法定义保留作为显式全事件聚合的兼容面；它已无生产调用者。
+- `readContextHistory` 是**仅测试使用的兼容入口**（窗口结果，内部仍经 `listTimelineMessages` 合并）；`ChatPanel/FullHistoryPanel` 生产路径只用 `readContextHistoryPage`。
+- fork/导出/`listDisplayMessages`/`listVisibleMessages` 仍是显式全视图 API；调用方明确要求全量绝对顺序，不在打开/发送/维护热路径。
+- 批量 trim 的镜像同步已补：resident tail 窗口按 keep 标记并保留 partial；批量路径无 id 回传，窗口外由下一次加载与引擎对齐。
+- 耐久摘要不一致时仍退回逐批 500-id 标记（慢但正确）；要再快需引擎侧 subset diff，未放宽闸门。
+- 5M 启动 81s 仍是 20GB 冷库的物理开销；本次已消除“卡死/假失败横幅”，未把它说成 <10s。
+
 
 

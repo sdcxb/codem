@@ -82,6 +82,28 @@ function makeTransport(initial: StoredEvent[] = [], opts: { failAppend?: boolean
           result: { items, has_more: all.length > limit, next_cursor: null },
         } as never;
       }
+      // 2026-12：forkSession 改为 events.page 逐页复制（不再 readAll）
+      if (command === "events.page") {
+        const sessionId = String(p.session_id ?? "");
+        const limit = Number(p.limit ?? 0);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          return { ok: false, error: { code: "INVALID", message: "limit must be 1..=500" } } as never;
+        }
+        const after = p.after_seq === undefined || p.after_seq === null ? -1 : Number(p.after_seq);
+        const all = db
+          .filter((e) => e.session_id === sessionId && e.seq > after)
+          .sort((a, b) => a.seq - b.seq);
+        const items = all.slice(0, limit);
+        return {
+          ok: true,
+          result: {
+            items,
+            has_more: all.length > limit,
+            next_after_seq: items.length > 0 ? items[items.length - 1].seq : null,
+            total: db.filter((e) => e.session_id === sessionId).length,
+          },
+        } as never;
+      }
       if (command === "events.append") {
         if (opts.failAppend) {
           return { ok: false, error: { code: "IO", message: "磁盘错误", retryable: true } } as never;
@@ -323,7 +345,7 @@ describe("只追加面 —— 路由规则（读与写必须在同一处）", ()
     port.events.ensureLoaded("dst");
     await settle();
 
-    const n = log.forkSession("src", "dst");
+    const n = await log.forkSession("src", "dst");
     expect(n).toBe(2);
     expect(log.count("src"), "源会话不受影响").toBe(2);
     expect(log.count("dst"), "目标会话应拿到副本").toBe(2);

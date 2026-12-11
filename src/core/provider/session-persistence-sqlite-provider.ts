@@ -35,6 +35,26 @@ export const sessionPersistenceSqliteProvider: Plugin = (ctx: any) => {
 
     // Message CRUD
     createMessage(msg: any, sessionId: string) { return MessageStorage.createMessage(msg, sessionId) },
+    /*
+     * 分页读（R3，无界会话收尾）：扩展点对外**优先**暴露有界读法。
+     *
+     * `listMessages(sessionId)` 会把整会话（日志合并 + 索引镜像 + 排序）读进内存，
+     * 大会话上正是 WS2/WS3 要消灭的形态。新增的两个方法只读**一页**（≤500 条），
+     * 与 UI/引擎同一条 keyset 契约；插件消费者应改用它们。
+     */
+    listMessagesPage(sessionId: string, opts?: any) {
+      return MessageStorage.listMessagesPage(sessionId, opts)
+    },
+    listTimelinePage(sessionId: string, opts?: any) {
+      return MessageStorage.listTimelinePage(sessionId, opts)
+    },
+    /*
+     * 保留 `listMessages` 是**显式兼容**，不是默认读法：本仓库内没有消费者
+     * （只有插件注册元数据），外部插件可能仍在用它。契约上它仍是"整会话读"，
+     * 新增代码一律用上面的分页方法 —— 不要在这里悄悄改语义。
+     *
+     * @deprecated 用 `listMessagesPage` / `listTimelinePage`（有界）。
+     */
     listMessages(sessionId: string) { return MessageStorage.listMessages(sessionId) },
     deleteMessagesByIds(ids: string[]) { return MessageStorage.deleteMessagesByIds(ids) },
     messagesToLLMMessages(messages: any[]) { return MessageStorage.messagesToLLMMessages(messages) },

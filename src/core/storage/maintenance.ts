@@ -1856,7 +1856,7 @@ export async function auditInvariantsForSessions(
           }
         }
         try {
-          const errs = getEventProjection().validateReplay(
+          const errs = await getEventProjection().validateReplay(
             sid,
             injected?.events as readonly MirrorEvent[] | undefined,
           );

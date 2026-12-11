@@ -12,6 +12,7 @@ import {
   trimIndexedMessages,
   hydrateSessionLog,
   rebuildSessionFts,
+  rebuildSessionIndexFromLog,
   sessionLogReadState,
   releaseSessionLogCache,
   countIndexedMessages,
@@ -22,7 +23,7 @@ import {
   listSessionLogs,
   flushSessionLogWrites,
   compactSessionLog,
-  hiddenFlagOf,
+  forEachSessionMessageBatch,
 } from "./session-jsonl";
 import { hydrateAttachmentsForSession } from "./attachment-files";
 import { getStoragePort, hasStoragePort } from "./port";
@@ -599,6 +600,81 @@ export async function countSessionLogs(): Promise<number> {
   return (await listSessionLogs()).length;
 }
 
+/**
+ * 给「日志还在、`sessions` 行没了」的会话补一行会话元数据（流式、不物化正文）。
+ *
+ * ## 为什么需要它（R3 换掉整批 `messages.rebuild_index` 的副产物）
+ *
+ * 旧聚合命令在引擎侧**顺手 upsert 了 sessions 行**（title / project / 时间）；
+ * 逐会话流式重建只写 `messages.upsert_index`，而 `messages` 表对 `sessions` 有外键
+ * （见 `repo.rs` 的 `FOREIGN KEY constraint failed` 校验）—— 所以空库恢复
+ * （行没了、JSONL 还在）必须先建行。
+ *
+ * ## 为什么先扫一遍
+ *
+ * `sessions.upsert` 的 `title` / `created_at` / `last_message_at` 需要日志里的
+ * 第一条用户消息与时间范围；不先扫就只能写占位标题，把用户的会话列表弄脏。
+ * **只有这一种（少见）形态读两遍**：正常会话（行已在）一次都不多读。
+ *
+ * `message_count` 刻意写 **0**：真实计数由后续逐条 `messages.upsert_index` 的
+ * `touch_session_on_message_write` 维护（Z-9：重建不许拿日志条数覆盖索引真值）。
+ */
+async function seedMissingSessionRow(
+  port: ReturnType<typeof getStoragePort>,
+  sessionId: string,
+): Promise<"created" | "empty" | "unavailable" | "failed"> {
+  let count = 0;
+  let firstTs: number | null = null;
+  let lastTs = 0;
+  let title = "";
+  const stream = await forEachSessionMessageBatch(sessionId, (batch) => {
+    for (const record of batch.records) {
+      const ts = Number(record.timestamp ?? 0);
+      if (firstTs === null) firstTs = Number.isFinite(ts) ? ts : 0;
+      if (Number.isFinite(ts) && ts > lastTs) lastTs = ts;
+      count += 1;
+      if (!title && record.role === "user" && typeof record.content === "string") {
+        // 与引擎侧 `messages_rebuild_index` 的标题规则对齐：首行、去空白、前 60 字
+        title = record.content.split(/\r?\n/)[0].trim().slice(0, 60);
+      }
+    }
+  });
+  if (!stream.readable) return "unavailable";
+  if (count === 0) return "empty";
+
+  const params = {
+    id: sessionId,
+    // 行不存在 = 归属无从可取：按引擎缺省语义落到全局项目（与旧实现 `""` 一致，刻意不猜）
+    project_id: "",
+    title: title || `会话 ${sessionId}`,
+    created_at: firstTs ?? Date.now(),
+    last_message_at: lastTs || Date.now(),
+    message_count: 0,
+    pinned: 0,
+  };
+  const data = port.data as unknown as {
+    command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    execute?: (cmd: string, params?: Record<string, unknown>) => Promise<unknown>;
+  };
+  try {
+    if (typeof data.command === "function") {
+      await data.command.call(port.data, "sessions.upsert", params);
+    } else if (typeof data.execute === "function") {
+      await data.execute.call(port.data, "sessions.upsert", params);
+    } else {
+      return "unavailable";
+    }
+    return "created";
+  } catch (e) {
+    reportPersistFailure(
+      "sessionLog.seedMissingSessionRow",
+      e,
+      `会话 ${sessionId} 的索引重建没有完成：会话行创建失败（消息表需要它会话行）`,
+    );
+    return "failed";
+  }
+}
+
 // ========== 索引重建（第 91 波：自愈） ==========
 
 /**
@@ -688,6 +764,8 @@ export async function rebuildIndexFromSessionLogs(
    */
   const projectOf = new Map<string, string>();
   const sessionRows = domainReadMany<Record<string, unknown>>("sessions", (r) => r);
+  /** 域镜像是否接手：`undefined` = 还没就绪（此时**不能**把"没有归属"当成"行不存在"） */
+  const sessionsMirrorReady = sessionRows !== undefined;
   if (sessionRows) {
     for (const row of sessionRows) {
       const id = String(row.id ?? "");
@@ -695,17 +773,30 @@ export async function rebuildIndexFromSessionLogs(
     }
   } else {
     console.warn(
-      "[SessionLog] sessions 域镜像未就绪：本次重建的项目归属取不到，复活的会话会落到全局项目（已计入 withoutProject）",
+      "[SessionLog] sessions 域镜像未就绪：本次只重建「能证明会话行存在」的会话；" +
+        "行缺失的会话会延到下一次维护（镜像就绪后）再复活 —— 不拿占位标题覆盖真实会话",
     );
   }
 
-  // 先把日志全部读出来（异步），再决定走端口还是旧路径
-  const batches: Array<{
-    id: string;
-    projectId: string;
-    messages: Awaited<ReturnType<typeof readSessionMessages>>["messages"];
-  }> = [];
-  const { readSessionMessages, isSessionDeleted } = await import("./session-jsonl");
+  /**
+   * ## 2026-12（R3，无界会话收尾）：整批重建 → **逐会话流式重建**
+   *
+   * 旧实现先把**每个会话的全部消息**读进 `batches` 数组，再一次性发给
+   * `messages.rebuild_index` —— 也就是说「修索引」这件事本身要付整份日志的内存代价。
+   * 现在每个会话独立走 `rebuildSessionIndexFromLog`（`forEachSessionMessageBatch`
+   * 按批交记录 + `messages.upsert_index` 逐条写），**同一时刻只驻留一批**。
+   *
+   * 语义保持不变：
+   * - 项目归属仍从 `sessions` 域镜像读（必须在写库前读，见上）；
+   * - `sessions` 行缺失时先建行再写消息（消息表需要会话行，见 `repo.rs` 的外键校验）；
+   * - 计数（`skippedDeleted` / `voidedTombstones` / `skippedEmpty` / `withoutProject`）同口径。
+   *
+   * 与旧实现唯一的取舍：旧实现是**一个事务**，现在**一个会话一个事务**
+   * （单个会话失败不再拖垮其它会话；失败会如实计数/上报告警，下一次维护重试）。
+   */
+  const port = hasStoragePort() ? getStoragePort() : null;
+  if (!port) return out;
+  const { isSessionDeleted } = await import("./session-jsonl");
   for (const sid of targets) {
     try {
       /**
@@ -742,14 +833,50 @@ export async function rebuildIndexFromSessionLogs(
           continue;
         }
       }
-      const { messages } = await readSessionMessages(sid);
-      if (messages.length === 0) {
+      const projectId = projectOf.get(sid);
+      if (projectId === undefined) {
+        if (!sessionsMirrorReady) {
+          /**
+           * 域镜像没接手 ⇒ **无法证明**这个会话行不存在。此时去 `sessions.upsert`
+           * 可能把已有会话的 title / 时间覆盖成占位值（比晚一次重建糟得多），
+           * 所以本次跳过，等下一次维护（镜像就绪）再重建。
+           */
+          out.withoutProject++;
+          continue;
+        }
+        /**
+         * 会话行不存在（空库恢复 / 这个会话只存在于 JSONL）：
+         * 先流式扫一遍算 title / created_at / last_message_at，再建行。
+         * 只有这一种（**少见**）情形会读两遍；正常会话（行已在）只读一遍。
+         */
+        const seeded = await seedMissingSessionRow(port, sid);
+        if (seeded === "empty") {
+          out.skippedEmpty++;
+          continue;
+        }
+        if (seeded !== "created") continue; // 读不到 / 建行失败：不写半截索引
+        out.withoutProject++;
+      }
+      const result = await rebuildSessionIndexFromLog(sid, { quiet: true });
+      if (result.skippedUnavailable) continue;
+      if (!result.readable) {
+        console.warn(`[SessionLog] 会话 ${sid} 日志读取失败（跳过）:`, result.error);
+        continue;
+      }
+      if (result.totalCount === 0) {
         out.skippedEmpty++;
         continue;
       }
-      const projectId = projectOf.get(sid);
-      if (projectId === undefined) out.withoutProject++;
-      batches.push({ id: sid, projectId: projectId ?? "", messages });
+      out.sessions += 1;
+      out.messages += result.upserted;
+      if (result.failedWrites > 0) {
+        console.warn(
+          `[SessionLog] 会话 ${sid} 重建时 ${result.failedWrites} 次索引写失败（本次未完成，下一次维护会重试）`,
+        );
+      }
+      // 重建后把镜像换成新数据（否则镜像里还是崩溃前的旧集合）。
+      // WS4：启动维护的两条重建路径都传 `refreshMirror:false` —— 不把正文读回渲染进程。
+      if (options.refreshMirror !== false) await hydrateSessionLog(sid);
     } catch (e) {
       console.warn(`[SessionLog] 会话 ${sid} 日志读取失败（跳过）:`, e);
     }
@@ -775,128 +902,13 @@ export async function rebuildIndexFromSessionLogs(
         "—— 这些会话会落到全局项目；这个数字应当长期为 0",
     );
   }
-  if (batches.length === 0) return out;
-
-  const port = hasStoragePort() ? getStoragePort() : null;
-  // 第 19 轮：`port && port.kind === "rust"` 的 kind 判据已删（恒为真）。
-  if (port) {
-    const payload = {
-      sessions: batches.map((b) => ({
-        id: b.id,
-        /**
-         * 项目归属（第 45 轮）。引擎侧 `INSERT ... ON CONFLICT(id) DO UPDATE` **不碰这一列**，
-         * 所以它只影响"新建的行" —— 正是需要它影响的那部分（已存在的会话归属不变）。
-         */
-        project_id: b.projectId,
-        messages: b.messages.map((rec) => ({
-          id: rec.id,
-          session_id: b.id,
-          role: rec.role,
-          content: rec.content ?? "",
-          reasoning: (rec as { reasoning?: string | null }).reasoning ?? null,
-          timestamp: rec.timestamp ?? Date.now(),
-          model: (rec as { model?: string | null }).model ?? null,
-          status: (rec as { status?: string }).status ?? "done",
-          /*
-           * 压缩状态必须还原（否则被压缩的消息会复活）。
-           *
-           * ⚠️ 第 47 轮补（数据面审计 P1-1）：这里原来读的是 `(rec as {hidden?}).hidden ?? 0`
-           * —— 而**日志从来没有写过 `hidden`**（`JsonlMessageRecord` 的白名单里没有它）。
-           * 于是这一行恒等于 0，注释里那句"必须还原"是一句**做不到的承诺**：
-           * 索引重建之后（`hidden=1` 的行被当新行插入）所有被压缩的消息原地复活，
-           * 用户列表凭空多出几百条旧消息、模型上下文跟着涨回去。
-           * 现在写侧把非 0 的 `hidden` 记进日志、这里读回来，重建路径按它落库。
-           *
-           * ⚠️ 第 184 波存储审计 S2：`hidden` 是**数字**（日志写的是 `Number(...)`），
-           * 所以这里改成共用 `session-jsonl.ts::hiddenFlagOf` —— 写侧 / 读侧
-           * （`logMirrorMessage`）/ 这里 / 合并防线（`listMessagesMerged`）**同一份判定**，
-           * 不再各写一遍（其中一份曾把数字与布尔比，那道防线因此从未生效）。
-           *
-           * ⚠️ 刻意**不**在这里传 `trimmed`：引擎的 `MessageFields` 里没有这个字段，
-           * 送了也不会被读 —— 传一个"没人读的参数"会让下一个人以为它生效了。
-           * 新插入行的 `trimmed` 由 SQL 默认 0（"新行不可能曾经被裁过"），
-           * 已存在行则由引擎保持原值（见 `repo.rs` 里那段长注释）。
-           */
-          hidden: hiddenFlagOf(rec),
-          parent_message_id: (rec as { parentMessageId?: string | null }).parentMessageId ?? null,
-          metadata: (rec as { metadata?: unknown }).metadata ?? null,
-          tool_calls: (rec as { toolCalls?: unknown[] }).toolCalls ?? null,
-          /**
-           * B-3：`generated_files` / `retrieved_sources` 也要还原。
-           *
-           * 这两个 JSON 列在**索引重建**这条路上原来整个缺席（连 `generated_files` 都没传）——
-           * 于是"索引可从日志重建"对它们不成立：重建之后消息上的生成文件标记与引用来源
-           * 永久消失。日志里既然已经记了（见 `session-jsonl.ts` 的白名单），就必须送回去。
-           */
-          generated_files: (rec as { generatedFiles?: unknown }).generatedFiles ?? null,
-          retrieved_sources: (rec as { retrievedSources?: unknown }).retrievedSources ?? null,
-        })),
-      })),
-    };
-    try {
-      /**
-       * ⚠️ **必须用 `command`（结构化结果），不能用 `execute`**（第 14 轮修正）。
-       *
-       * `data.execute` 按契约只返回 `{ written }`（`rust-port.ts`），而这里要读的是
-       * `{ sessions, messages }`（Rust 侧 `messages_rebuild_index` 确实这么返回）。
-       * 用 `execute` 读不到字段 → `?? 0` 兜底 → **真机上"索引重建写成功、计数恒为 0"**：
-       * `runDatabaseMaintenance` 的 `rebuiltIndexMessages` 永远是 0，
-       * 那行"索引已从权威日志重建…"的日志**永远打不出来**。
-       * 这与 `migration.auto` 上踩过的坑（`{written}` 压平）是同一个。
-       */
-      const probe = port.data as unknown as {
-        command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
-      };
-      const r: { sessions?: number; messages?: number } = probe.command
-        ? await probe.command<{ sessions?: number; messages?: number }>("messages.rebuild_index", payload)
-        : ((await port.data.execute("messages.rebuild_index", payload)) as unknown as {
-            sessions?: number;
-            messages?: number;
-          });
-      out.sessions = r?.sessions ?? batches.length;
-      /**
-       * 计数读不到时**不再静默取 0**：旧行为会让"写成功但计数 0"看起来像"没重建"。
-       * 这里以"确实送进去的消息条数"作为下界（写入是单事务，失败会抛而不是返回 0）。
-       */
-      out.messages =
-        typeof r?.messages === "number" && r.messages > 0
-          ? r.messages
-          : batches.reduce((n, b) => n + b.messages.length, 0);
-      // 重建后把镜像换成新数据（否则镜像里还是崩溃前的旧集合）。
-      // WS4：启动维护的两条重建路径都传 `refreshMirror:false` —— 不把正文读回渲染进程。
-      if (options.refreshMirror !== false) {
-        for (const b of batches) await hydrateSessionLog(b.id);
-      }
-      if (out.messages > 0) {
-        console.log(
-          `[Database] 索引已从权威日志重建（Rust 单事务）：${out.sessions} 个会话 / ${out.messages} 条消息` +
-            // B-1：跳过数必须出现在这一行里，否则"整件事做了多少"看不出来
-            (out.skippedDeleted > 0 ? `，跳过 ${out.skippedDeleted} 个已删除会话` : ""),
-        );
-      }
-      return out;
-    } catch (e) {
-      /*
-       * 第 104 轮：这句 `extra` 原来写着「**已回退旧路径重试**」—— 但那段回退**第 17 轮就删了**
-       * （见下面 425 行起的注释：旧库在 B 态刻意不存在，回退只会把真实失败原因换成一个无关异常）。
-       * 也就是说提示条一直在告诉用户"我们重试过了"，而实际上没有。改成事实：
-       * 本次重建没有完成，交给下一次维护重试。
-       */
-      reportPersistFailure(
-        "sessionLog.rebuildIndex",
-        e,
-        "Rust 侧索引重建失败：本次重建**没有完成**（旧路径回退已在第 17 轮删除），下一次维护会再试",
-      );
-    }
+  if (out.messages > 0) {
+    console.log(
+      `[Database] 索引已从权威日志逐会话流式重建（每会话一个事务）：${out.sessions} 个会话 / ${out.messages} 条消息` +
+        // B-1：跳过数必须出现在这一行里，否则"整件事做了多少"看不出来
+        (out.skippedDeleted > 0 ? `，跳过 ${out.skippedDeleted} 个已删除会话` : ""),
+    );
   }
-
-  /**
-   * 第 17 轮（L4）：旧库回退（"回退旧路径再试一次"的整段重建）已删。
-   *
-   * 那段代码在 A 态成立，在 B 态却只会撞上"旧库刻意不存在"，把**真实的失败原因**
-   * （Rust 侧重建报的错）换成另一个无关的异常。现在只剩如实上报 + 返回本次实际结果，
-   * 交给下一次维护重试。
-   */
   return out;
 }
 

@@ -1875,10 +1875,10 @@
       "round": 104
     },
     {
-      "site": "src/core/storage/session-log-bridge.ts::sessionLog.rebuildIndex::#1",
+      "site": "src/core/storage/session-log-bridge.ts::sessionLog.seedMissingSessionRow::#1",
       "kind": "persist",
       "status": "triaged",
-      "reason": "索引重建失败 ⇒ persist（本次重建没完成）。⚠️ 本轮**修掉了这条 extra 里的假话**：原写「已回退旧路径重试」，而回退第 17 轮就删了。",
+      "reason": "日志里有会话、sessions 行缺失（老库/空库恢复）⇒ 补行失败是持久化失败；下次维护重试，绝不跳过该会话",
       "round": 104
     },
     {

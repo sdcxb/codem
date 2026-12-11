@@ -319,7 +319,7 @@ describe("EVENT-TYPE-WRITES 运行期：写入守卫与结构自检", () => {
    * 真机那个 7360：`trajectory_step` / `loop_stopped` 是**我们自己一直在写**的类型。
    * 修法是把它们放进权威集合 ⇒ 结构自检不再把真实事件报成非法类型。
    */
-  it("EVENT-TYPE-WRITES-5: 轨迹与循环停止事件不再被结构自检报成『未知类型』（真机 7360 → 0）", () => {
+  it("EVENT-TYPE-WRITES-5: 轨迹与循环停止事件不再被结构自检报成『未知类型』（真机 7360 → 0）", async () => {
     installPort();
     const log = getEventLog();
     log.append(SID, "session_meta", { preset: "standard" });
@@ -327,17 +327,17 @@ describe("EVENT-TYPE-WRITES 运行期：写入守卫与结构自检", () => {
     log.append(SID, "trajectory_step", { step: { type: "tool_call", timestamp: 2, data: {} } });
     log.append(SID, "loop_stopped", { reason: "done" });
 
-    const errs = getEventProjection().validateReplay(SID);
+    const errs = await getEventProjection().validateReplay(SID);
     expect(
       errs.filter((e) => e.includes("Unknown event type")),
       `这两个类型是我们自己写的，一个都不该被报成未知类型（真机 7360 条假报警的来源）`,
     ).toEqual([]);
   });
 
-  it("EVENT-TYPE-WRITES-6: 野类型照样被自检报出来（守卫**不会**把判据抹平）", () => {
+  it("EVENT-TYPE-WRITES-6: 野类型照样被自检报出来（守卫**不会**把判据抹平）", async () => {
     installPort();
     getEventLog().append(SID, "totally_bogus_type_zz", { x: 1 });
-    const errs = getEventProjection().validateReplay(SID);
+    const errs = await getEventProjection().validateReplay(SID);
     expect(
       errs.filter((e) => e.includes("Unknown event type")),
       "写入守卫只上报、**不自动登记** —— 否则『凡是被写过的都合法』，结构自检再也检不出漂移",

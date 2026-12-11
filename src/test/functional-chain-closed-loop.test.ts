@@ -100,7 +100,7 @@ describe("功能触发→调用→执行闭环测试", () => {
       log.append("sess-chain1", "assistant_text", { messageId: "a2", content: "The file contains test code." });
 
       const projection = new EventProjection();
-      const messages = projection.projectAll("sess-chain1");
+      const messages = await projection.projectAll("sess-chain1");
 
       // 应该投影出消息
       expect(messages.length).toBeGreaterThan(0);
@@ -124,7 +124,7 @@ describe("功能触发→调用→执行闭环测试", () => {
       log.append("sess-crash", "tool_call", { toolCallId: "tc1", tool: "read", messageId: "a1", status: "running" });
 
       // 修复崩溃
-      const result = repairCrashedSession("sess-crash");
+      const result = await repairCrashedSession("sess-crash");
       expect(result.repairedCount).toBe(1);
 
       // 验证事件日志中有合成的 tool_result
@@ -135,7 +135,7 @@ describe("功能触发→调用→执行闭环测试", () => {
 
       // 验证投影能处理合成的事件
       const projection = new EventProjection();
-      const messages = projection.projectAll("sess-crash");
+      const messages = await projection.projectAll("sess-crash");
       expect(messages.length).toBeGreaterThan(0);
     });
   });
@@ -147,7 +147,7 @@ describe("功能触发→调用→执行闭环测试", () => {
       const { recordSessionFeedback, listSessionFeedback } = await import("../core/llm/feedback");
       recordSessionFeedback("sess-fb", "Great!");
       recordSessionFeedback("sess-fb", "Needs improvement");
-      const list = listSessionFeedback("sess-fb");
+      const list = await listSessionFeedback("sess-fb");
       expect(list.length).toBe(2);
     });
   });

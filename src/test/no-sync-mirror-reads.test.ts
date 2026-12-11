@@ -64,6 +64,14 @@ const DATA_LAYER_FILES = new Set([
   "src/core/storage/rust-port.ts",
   "src/core/storage/port.ts",
   "src/core/storage/event-log.ts",
+  /**
+   * 2026-12 事件读收口：所有消费方的事件读边界收敛到 `event-page-reader.ts`
+   * （`forEachEventPage`：严格 ≤500、`after_seq` keyset、只走 `events.page`）。
+   * 它是**数据层实现**，与 `event-log.ts` 同类：为兼容只有 `readAll` 的测试替身，
+   * 文件里保留一条"没有 `readPage` 能力时才走"的回退分支；生产 `EventLog` 一定有
+   * `readPage`（`event-log-streaming-residual.test.ts` 用 readAll 抛错证明走不到）。
+   */
+  "src/core/storage/event-page-reader.ts",
   "src/core/storage/message.ts",
   "src/core/storage/context-history.ts",
   /**
@@ -140,22 +148,17 @@ const BASELINE: Record<string, number> = {
   "src/core/storage/account.ts": 4,
   "src/core/storage/project.ts": 4,
   "src/core/storage/prompt-draft.ts": 4,
-  "src/core/llm/feedback.ts": 3,
+  "src/core/llm/feedback.ts": 2,
   "src/core/llm/tools/show-todo.ts": 3,
   "src/core/storage/agent-profile-storage.ts": 3,
   "src/App.tsx": 1,
   "src/core/remote/desktop-engine.ts": 1,
   "src/core/provider/session-persistence-sqlite-provider.ts": 2,
-  "src/core/agent/preset-discovery.ts": 1,
-  "src/core/llm/compaction-control.ts": 1,
-  "src/core/llm/postmortem.ts": 1,
-  "src/core/llm/tools/session-search.ts": 1,
-  "src/core/provider/ui-trajectory-provider.ts": 1,
   /**
-   * 2026-12：`session-log-bridge.ts` 的整会话 `listMessages(` **已删除** ——
-   * 回填改走 `messages.page`（`listMessagesPage`）分页读，不再需要消息镜像。
-   * 按"基线只能变小"的规则，这一行随迁移一起删掉；将来若又出现 `listMessages(`，
-   * SYNC-1 会把它当成新依赖直接判红。
+   * 2026-12 事件读收口：以下文件的事件整会话读（`readAll(`）已全部改为
+   * `forEachEventPage`/`events.page`，按"基线只能变小"删除对应行
+   * （preset-discovery / compaction-control / postmortem / session-search /
+   * ui-trajectory-provider）。
    */
   "src/core/storage/settings.ts": 1,
   "src/core/storage/v2-session.ts": 1,

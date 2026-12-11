@@ -28,7 +28,9 @@ const listVisibleMessagesMock = vi.fn();
 const deleteMessagesByIdsMock = vi.fn();
 const createMessageMock = vi.fn();
 
-vi.mock("../core/storage/message", () => ({  isHiddenStateAuthoritative: () => true,
+vi.mock("../core/storage/message", () => ({
+  MAX_MESSAGE_PAGE_LIMIT: 500,
+  isHiddenStateAuthoritative: () => true,
 
   listMessages: (...args: unknown[]) => listVisibleMessagesMock(...args),
   listVisibleMessages: (...args: unknown[]) => listVisibleMessagesMock(...args),

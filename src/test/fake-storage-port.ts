@@ -2205,6 +2205,51 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
         } as unknown as T;
       }
       /**
+       * `sessions.upsert`（真引擎 `repo::sessions_upsert`，`bootstrap.ts` 的必需命令之一）。
+       *
+       * 为什么补它（R3）：索引重建改成**逐会话流式**之后，会话行缺失（空库恢复）
+       * 要先建行再写消息（`messages` 对 `sessions` 有外键）。假端口原来落到末尾
+       * `throw 未实现的命令` ⇒ 恢复路径在测试里只能走失败分支。
+       *
+       * 与真引擎逐条对齐：`INSERT … ON CONFLICT(id) DO UPDATE SET title,
+       * last_message_at, message_count, pinned` —— **不更新 `project_id` / `created_at`**
+       * （第 45 轮：重建不许把已有会话挪到别的项目）。
+       */
+      if (command === "sessions.upsert") {
+        persist(command, params); // 写日志 / failWrites 注入与真端口同一口径
+        const id = String(params?.id ?? "");
+        if (!id) throw new Error("fake-port: sessions.upsert 缺少 id");
+        const target = table("sessions");
+        const idx = target.findIndex((r) => r.id === id);
+        const projectId = String(params?.project_id ?? "");
+        const title = String(params?.title ?? `会话 ${id}`);
+        const now = Date.now();
+        const createdAt = Number(params?.created_at ?? now);
+        const lastMessageAt = Number(params?.last_message_at ?? createdAt);
+        const messageCount = Number(params?.message_count ?? 0);
+        const pinned = Number(params?.pinned ?? 0);
+        if (idx >= 0) {
+          target[idx] = {
+            ...target[idx],
+            title,
+            last_message_at: lastMessageAt,
+            message_count: messageCount,
+            pinned,
+          };
+        } else {
+          target.push({
+            id,
+            project_id: projectId,
+            title,
+            created_at: createdAt,
+            last_message_at: lastMessageAt,
+            message_count: messageCount,
+            pinned,
+          });
+        }
+        return { written: 1, id } as unknown as T;
+      }
+      /**
        * 其余命令：真端口里 `command` 与 `execute` 走同一条 dispatch，区别只在**返回值的整形**
        * （`execute` 压成 `{written}`，`command` 给结构化结果）。所以这里也让 `command`
        * 落到同一套 `persist()` 语义上，再补出结构化字段 ——

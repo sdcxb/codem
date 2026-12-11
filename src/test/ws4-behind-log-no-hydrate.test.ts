@@ -98,10 +98,20 @@ async function installPort(opts: { indexRows: number }): Promise<void> {
   data.command = async (cmd: string, params?: Record<string, unknown>) => {
     if (cmd === "messages.count")
       return { count: opts.indexRows, hidden: 0, total: opts.indexRows, visible: opts.indexRows };
+    /*
+     * R3：重建改成逐会话流式（`messages.upsert_index`），把流式写入记成
+     * 「真的按会话重建过」的证据；整批命令保留给仍走它的旧路径。
+     */
+    if (cmd === "messages.upsert_index") {
+      rebuildCalls.push(String((params as { session_id?: string })?.session_id ?? "?"));
+      return { written: 1 };
+    }
     if (cmd === "messages.rebuild_index") {
       rebuildCalls.push(String((params as { sessions?: Array<{ id?: string }> })?.sessions?.[0]?.id ?? "?"));
       return { index_message_count: 3, messages: 3, sessions: 1, tool_calls: 0 };
     }
+    if (cmd === "messages.delete") return { written: 0 };
+    if (cmd === "sessions.upsert") return { written: 1 };
     if (cmd === "integrity_check") return { ok: true, detail: "ok" };
     if (cmd === "crud.list") return { items: [], has_more: false };
     return {};

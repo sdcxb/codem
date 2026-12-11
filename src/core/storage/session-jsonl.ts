@@ -266,6 +266,47 @@ export function isCompressedHidden(record: { hidden?: unknown; trimmed?: unknown
   return isRecordHidden(record) && trimmedFlagOf(record) === 0;
 }
 
+/**
+ * 批量裁剪（`messages.trim_session`）之后的**镜像窗口同步计划**。
+ *
+ * 为什么需要它：单语句裁剪只回计数、**不回 id**（500k 个 id 跨 IPC 约 20 MB，正是它快的原因）。
+ * 而驻留的 JSONL 镜像窗口（≤500 条，`cachedLogMessages`）不会因为库里的 `trimmed` 列而更新 ——
+ * 于是进程内默认列表/分页兜底仍把已被裁的行当成可见行（`trimmed=0`），要等下一次全量加载。
+ *
+ * 判定只依赖**镜像自己**与 keep（引擎语义：保留最新 keep 条可见行）：
+ * - 镜像窗口是日志尾部（`hydrateSessionLog` 的契约）。窗口长度 ≥ keep 时，窗口内最新的
+ *   keep 条必然就是全局最新 keep 条（窗口包含全局最新段）⇒ 更早的那些必然被裁；
+ * - 窗口长度 < keep ⇒ 驻留的每一条都落在保留窗口内 ⇒ 一条都不标；
+ * - `keep === 0` ⇒ 全部可标。
+ *
+ * 只返回**镜像里已经存在的 id**，绝不凭计数编造 id；同 timestamp 的行按镜像原有顺序稳定排序，
+ * 不做跨来源的 id 猜测。`totalCount < records.length` 是自相矛盾的覆盖事实 ⇒ 调用方丢弃缓存，
+ * 让下一次读取以引擎/索引为权威重建（`drop`）。
+ */
+export function planBulkTrimMirrorMarks(
+  records: ReadonlyArray<{ id?: unknown; timestamp?: unknown }>,
+  keep: number,
+  coverage: { partial: boolean; totalCount: number },
+): { markIds: string[]; drop: boolean } {
+  if (coverage.totalCount < records.length) return { markIds: [], drop: true };
+  if (!Number.isFinite(keep) || keep < 0) return { markIds: [], drop: true };
+  const ordered: Array<{ id: string; timestamp: number }> = [];
+  for (const rec of records) {
+    const id = typeof rec?.id === "string" ? rec.id : "";
+    // 没有 id 的行无法对应到库里的行：跳过，不猜
+    if (id.length === 0) continue;
+    const ts = Number(rec.timestamp);
+    ordered.push({ id, timestamp: Number.isFinite(ts) ? ts : Number.NEGATIVE_INFINITY });
+  }
+  if (ordered.length === 0) return { markIds: [], drop: false };
+  const k = Math.floor(keep);
+  if (k >= ordered.length) return { markIds: [], drop: false };
+  // 稳定排序（V8/ES2019 起 sort 稳定）：同 timestamp 保持镜像原有顺序
+  ordered.sort((a, b) => a.timestamp - b.timestamp);
+  const cut = ordered.length - k;
+  return { markIds: ordered.slice(0, cut).map((entry) => entry.id), drop: false };
+}
+
 let cachedDir: string | null = null;
 
 async function sessionsDir(): Promise<string> {

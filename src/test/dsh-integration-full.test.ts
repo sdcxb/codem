@@ -155,7 +155,7 @@ describe("A1: Compaction Control — 压缩锁 + 崩溃修复", () => {
     });
     setStoragePort(port);
 
-    const result = repairCrashedSession("sess-crash");
+    const result = await repairCrashedSession("sess-crash");
     expect(result.repairedCount).toBe(1);
     expect(result.repairs[0].status).toBe("TOOL_OUTCOME_UNKNOWN");
     // 验证合成的 tool_result 事件被追加
@@ -188,7 +188,7 @@ describe("A1: Compaction Control — 压缩锁 + 崩溃修复", () => {
     });
     setStoragePort(port);
 
-    const result = repairCrashedSession("sess-ok");
+    const result = await repairCrashedSession("sess-ok");
     expect(result.repairedCount).toBe(0);
     expect(port.__table("session_events")).toHaveLength(2);
   });
@@ -256,7 +256,7 @@ describe("A3: Feedback — 反馈模块", () => {
   it("recordSessionFeedback — 记录会话级反馈", async () => {
     const { recordSessionFeedback, listSessionFeedback } = await import("../core/llm/feedback");
     recordSessionFeedback("sess-fb", "Great response!");
-    const list = listSessionFeedback("sess-fb");
+    const list = await listSessionFeedback("sess-fb");
     expect(list.length).toBe(1);
     expect(list[0].text).toBe("Great response!");
   });
@@ -598,7 +598,7 @@ describe("C5: EventLog 双写 — user_message + assistant_text", () => {
     log.append("sess-proj", "assistant_text", { messageId: "a1", content: "4" });
 
     const projection = new EventProjection();
-    const messages = projection.projectAll("sess-proj");
+    const messages = await projection.projectAll("sess-proj");
     expect(messages.length).toBe(2);
     expect(messages[0].role).toBe("user");
     expect(messages[1].role).toBe("assistant");

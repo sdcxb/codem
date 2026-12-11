@@ -14,6 +14,7 @@
  */
 import type { Plugin } from '../cordis/src/index.ts'
 import { getEventLog, isSessionEventsReadable } from '../storage/event-log'
+import { forEachEventPage } from '../storage/event-page-reader'
 import { TrajectoryPanel } from '../../components/TrajectoryPanel'
 
 interface TrajectoryStep {
@@ -38,6 +39,10 @@ class TrajectoryService {
   /** 待落库批次（sessionId → 步骤原始数据），DB 未就绪时保留重试。 */
   private pending: Map<string, Array<{ type: string; data: any; duration?: number; timestamp: number }>> = new Map()
   private flushTimer: ReturnType<typeof setInterval> | null = null
+  /** 历史回放：已从事件日志分页加载完成的会话 / 正在加载的 promise / 已投递的 step id */
+  private loadedSessions: Set<string> = new Set()
+  private loadingSessions: Map<string, Promise<void>> = new Map()
+  private deliveredStepIds: Map<string, Set<string>> = new Map()
 
   constructor() {
     // 周期 flush：把 pending 批量写事件日志（一次事务 + 一次文件持久化）。
@@ -99,27 +104,88 @@ class TrajectoryService {
      * 这里不改"事件是权威"的结论：能读到就仍然以事件日志为准（含历史 + 本次运行）。
      * 本方法是**同步**的（面板直接渲染返回值），所以这里不能用 `whenSessionEventsLoaded`
      * 去等 —— 等的版本属于"把面板改成异步"，那是产品改动，不在本轮范围。
+     *
+     * ## 2026-12 事件读收口：同步 API + 后台分页回放
+     *
+     * UI 调用方是同步的（`TrajectoryPanel` 直接渲染返回值），所以签名不能改成 Promise。
+     * 但读事件日志**不能**再走 `readAll`：首次调用返回内存里的本次运行步骤，同时在后台
+     * 用 `forEachEventPage` 逐页回放历史；回放完成后合并进内存缓存，并通过既有的
+     * `subscribe` 通道**只投递尚未交付过的步骤**（面板按增量 append）。
+     * 后续调用直接返回合并后的完整列表；`loadSessionTrajectory()` 可等待回放完成（测试/诊断）。
      */
     if (!isSessionEventsReadable(sessionId)) {
       return this.steps.get(sessionId) || []
     }
-    const out: TrajectoryStep[] = []
-    try {
-      for (const ev of getEventLog().readAll(sessionId)) {
-        if (ev.type !== TRAJECTORY_EVENT_TYPE) continue
-        const step = ev.payload?.step
-        if (step && typeof step.type === 'string' && step.timestamp != null) {
-          out.push({ id: step.id ?? `ev-${ev.seq}`, sessionId, type: step.type, data: step.data ?? {}, timestamp: step.timestamp, ...(step.duration === undefined ? {} : { duration: step.duration }) })
-        }
-      }
-    } catch {
-      // 事件表不可用：回退内存（本次运行内）。
-      return this.steps.get(sessionId) || []
+    const current = this.steps.get(sessionId) || []
+    const delivered = this.deliveredIds(sessionId)
+    for (const s of current) delivered.add(s.id)
+    if (!this.loadedSessions.has(sessionId)) {
+      void this.loadSessionTrajectory(sessionId)
     }
-    return out
+    return current
+  }
+
+  /** 等待某会话的历史回放完成（幂等；错误时返回已缓存的内存步骤） */
+  loadSessionTrajectory(sessionId: string): Promise<void> {
+    const existing = this.loadingSessions.get(sessionId)
+    if (existing) return existing
+    if (this.loadedSessions.has(sessionId)) return Promise.resolve()
+    const p = this.loadTrajectoryPages(sessionId).finally(() => {
+      this.loadingSessions.delete(sessionId)
+    })
+    this.loadingSessions.set(sessionId, p)
+    return p
+  }
+
+  private deliveredIds(sessionId: string): Set<string> {
+    let set = this.deliveredStepIds.get(sessionId)
+    if (!set) {
+      set = new Set()
+      this.deliveredStepIds.set(sessionId, set)
+    }
+    return set
+  }
+
+  /** 逐页回放历史轨迹；输出本身是列表，但只保留轨迹步骤（不是事件数组）。 */
+  private async loadTrajectoryPages(sessionId: string): Promise<void> {
+    const fromLog: TrajectoryStep[] = []
+    try {
+      await forEachEventPage(sessionId, (items) => {
+        for (const ev of items) {
+          if (ev.type !== TRAJECTORY_EVENT_TYPE) continue
+          const step = ev.payload?.step
+          if (step && typeof step.type === 'string' && step.timestamp != null) {
+            fromLog.push({
+              id: step.id ?? `ev-${ev.seq}`,
+              sessionId,
+              type: step.type,
+              data: step.data ?? {},
+              timestamp: step.timestamp,
+              ...(step.duration === undefined ? {} : { duration: step.duration }),
+            })
+          }
+        }
+      })
+    } catch {
+      // 事件表不可用：保留内存缓存（本次运行内），下次调用可重试
+      return
+    }
+    const existing = this.steps.get(sessionId) || []
+    const byId = new Map<string, TrajectoryStep>()
+    for (const s of fromLog) byId.set(s.id, s)
+    for (const s of existing) if (!byId.has(s.id)) byId.set(s.id, s)
+    const merged = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp)
+    this.steps.set(sessionId, merged)
+    const delivered = this.deliveredIds(sessionId)
+    for (const s of merged) {
+      if (delivered.has(s.id)) continue
+      delivered.add(s.id)
+      this.notify(sessionId, s)
+    }
+    this.loadedSessions.add(sessionId)
   }
   getAllSessions(): string[] { return [...this.steps.keys()] }
-  clearSession(sessionId: string) { this.steps.delete(sessionId); this.pending.delete(sessionId) }
+  clearSession(sessionId: string) { this.steps.delete(sessionId); this.pending.delete(sessionId); this.loadedSessions.delete(sessionId); this.loadingSessions.delete(sessionId); this.deliveredStepIds.delete(sessionId) }
   subscribe(listener: (sessionId: string, step: TrajectoryStep) => void) { this.listeners.push(listener); return () => { this.listeners = this.listeners.filter(l => l !== listener) } }
   private notify(sessionId: string, step: TrajectoryStep) { this.listeners.forEach(l => { try { l(sessionId, step) } catch (e) { console.warn('[uiTrajectory] listener failed', e) } }) }
   dispose(): void {
@@ -135,6 +201,7 @@ export const uiTrajectoryProvider: Plugin = Object.assign(
     const dispose = ctx.provide('uiTrajectory', {
       record: (sessionId: string, type: any, data: any, duration?: number) => service.record(sessionId, type, data, duration),
       getSessionTrajectory: (sessionId: string) => service.getSessionTrajectory(sessionId),
+      loadSessionTrajectory: (sessionId: string) => service.loadSessionTrajectory(sessionId),
       getAllSessions: () => service.getAllSessions(),
       clearSession: (sessionId: string) => service.clearSession(sessionId),
       subscribe: (listener: any) => service.subscribe(listener),

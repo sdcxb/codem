@@ -156,7 +156,7 @@ describe("I-3：事件日志的 duration / diagnostics 必须两侧同形", () =
       diagnostics: DIAG,
     });
 
-    const messages = new EventProjection().projectAll(sid);
+    const messages = await new EventProjection().projectAll(sid);
 
     const assistant = messages.find((m) => m.id === "m1")!;
     const block = (assistant.content as any[]).find((b) => b.type === "tool_use");

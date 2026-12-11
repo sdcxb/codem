@@ -37,6 +37,19 @@ import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 
 /**
+ * 2026-12：`compactWithSnapshot` 的投影回调改为"异步事件流 → payload"。
+ * 测试里要 `projectFromEvents` 的数组形态，所以在这里收集（测试夹具允许 materialize，
+ * 生产路径不允许 —— 这正是本次改动的边界）。
+ */
+const collectProjection =
+  (projection: ReturnType<typeof getEventProjection>) =>
+  async (events: AsyncIterable<{ seq: number; sessionId: string; type: string; payload: unknown; timestamp: number }>) => {
+    const list: any[] = [];
+    for await (const e of events) list.push(e);
+    return { messages: projection.projectFromEvents(list) };
+  };
+
+/**
  * 夹具（第 18 轮，L1）：**端口播种**，不再初始化旧库。
  *
  * 原来是 `await initDatabase()` + 两条裸 SQL（`DELETE FROM session_events` 清表、
@@ -85,14 +98,14 @@ function seedSession(sessionId: string, turns: number): void {
 }
 
 describe("事件日志快照式压缩", () => {
-  it("SNAP-1: 压缩会写入快照事件并删掉它之前的事件（session_meta 保留）", () => {
+  it("SNAP-1: 压缩会写入快照事件并删掉它之前的事件（session_meta 保留）", async () => {
     seedSession("s1", 20);
     const log = getEventLog();
     const before = log.readAll("s1").length;
     expect(before).toBe(1 + 20 * 4);
 
     const projection = getEventProjection();
-    const result = log.compactWithSnapshot("s1", (events) => ({ messages: projection.projectFromEvents(events) }));
+    const result = await log.compactWithSnapshot("s1", collectProjection(projection));
 
     expect(result.snapshotSeq).toBeGreaterThan(0);
     expect(result.removedEvents).toBeGreaterThan(0);
@@ -103,14 +116,14 @@ describe("事件日志快照式压缩", () => {
     expect(after.filter((e) => e.type === "session_meta")).toHaveLength(1);
   });
 
-  it("SNAP-2: **回放等价性** —— 压缩后投影与压缩前逐条一致（这条不成立，裁剪就是改数据）", () => {
+  it("SNAP-2: **回放等价性** —— 压缩后投影与压缩前逐条一致（这条不成立，裁剪就是改数据）", async () => {
     seedSession("s1", 25);
     const projection = getEventProjection();
-    const beforeMessages = projection.projectAll("s1");
+    const beforeMessages = await projection.projectAll("s1");
     expect(beforeMessages.length).toBeGreaterThan(0);
 
-    getEventLog().compactWithSnapshot("s1", (events) => ({ messages: projection.projectFromEvents(events) }));
-    const afterMessages = projection.projectAll("s1");
+    await getEventLog().compactWithSnapshot("s1", collectProjection(projection));
+    const afterMessages = await projection.projectAll("s1");
 
     expect(afterMessages.length).toBe(beforeMessages.length);
     expect(afterMessages.map((m) => [m.id, m.role, m.content])).toEqual(
@@ -118,32 +131,32 @@ describe("事件日志快照式压缩", () => {
     );
   });
 
-  it("SNAP-3: 压缩后**新增事件照样能接上**（快照不会吞掉后续消息）", () => {
+  it("SNAP-3: 压缩后**新增事件照样能接上**（快照不会吞掉后续消息）", async () => {
     seedSession("s1", 10);
     const projection = getEventProjection();
-    const before = projection.projectAll("s1");
+    const before = await projection.projectAll("s1");
 
-    getEventLog().compactWithSnapshot("s1", (events) => ({ messages: projection.projectFromEvents(events) }));
+    await getEventLog().compactWithSnapshot("s1", collectProjection(projection));
 
     // 压缩之后继续对话
     const log = getEventLog();
     log.append("s1", "user_message", { messageId: "u-new", content: "压缩之后的问题" });
     log.append("s1", "assistant_text", { messageId: "a-new", content: "压缩之后的回答" });
 
-    const after = projection.projectAll("s1");
+    const after = await projection.projectAll("s1");
     expect(after.length).toBe(before.length + 2);
     expect(after[after.length - 2].content).toBe("压缩之后的问题");
     expect(after[after.length - 1].content).toBe("压缩之后的回答");
   });
 
-  it("SNAP-4: keepEvents 可以保留最近若干条事件（细节与压缩兼顾）", () => {
+  it("SNAP-4: keepEvents 可以保留最近若干条事件（细节与压缩兼顾）", async () => {
     seedSession("s1", 30);
     const log = getEventLog();
     const projection = getEventProjection();
 
-    const result = log.compactWithSnapshot(
+    const result = await log.compactWithSnapshot(
       "s1",
-      (events) => ({ messages: projection.projectFromEvents(events) }),
+      collectProjection(projection),
       { keepEvents: 8 },
     );
 
@@ -201,7 +214,7 @@ describe("事件日志快照式压缩", () => {
         ),
       ).sort((a, b) => a - b);
 
-    it("SNAP-7: 无尾部事件（keepEvents 缺省）—— cutoff_seq 必须等于锚点，快照才活下来", () => {
+    it("SNAP-7: 无尾部事件（keepEvents 缺省）—— cutoff_seq 必须等于锚点，快照才活下来", async () => {
       const seeded = [
         { seq: 1, session_id: "s1", event_type: "session_meta", payload: '{"preset":"std"}', timestamp: 1 },
         { seq: 2, session_id: "s1", event_type: "user_message", payload: '{"messageId":"u1"}', timestamp: 2 },
@@ -212,7 +225,7 @@ describe("事件日志快照式压缩", () => {
 
       const log = getEventLog();
       const projection = getEventProjection();
-      const result = log.compactWithSnapshot("s1", (evs) => ({ messages: projection.projectFromEvents(evs) }));
+      const result = await log.compactWithSnapshot("s1", collectProjection(projection));
 
       const sent = (port as { __writes(): Array<{ command: string; params?: Record<string, unknown> }> })
         .__writes()
@@ -246,7 +259,7 @@ describe("事件日志快照式压缩", () => {
       ).toEqual(engineKept);
     });
 
-    it("SNAP-8: 有尾部事件时 cutoff_seq = 第一条被保留尾部事件的 seq（与引擎逐字等价）", () => {
+    it("SNAP-8: 有尾部事件时 cutoff_seq = 第一条被保留尾部事件的 seq（与引擎逐字等价）", async () => {
       const seeded = [
         { seq: 1, session_id: "s1", event_type: "session_meta", payload: '{"preset":"std"}', timestamp: 1 },
         { seq: 2, session_id: "s1", event_type: "user_message", payload: '{"messageId":"u1"}', timestamp: 2 },
@@ -260,9 +273,9 @@ describe("事件日志快照式压缩", () => {
       const projection = getEventProjection();
 
       /** 保留最近 2 条尾部 → 锚点 = seq 3，第一条被保留的尾部事件是 seq 4 */
-      const result = log.compactWithSnapshot(
+      const result = await log.compactWithSnapshot(
         "s1",
-        (evs) => ({ messages: projection.projectFromEvents(evs) }),
+        collectProjection(projection),
         { keepEvents: 2 },
       );
       const sent = (port as { __writes(): Array<{ command: string; params?: Record<string, unknown> }> })
@@ -340,7 +353,7 @@ describe("事件日志快照式压缩", () => {
     expect(under.compactedSessions).toBe(0);
     expect(log.readAll("s2").length).toBe(before2);
     // 维护之后投影依然可用（不破坏会话）
-    expect(getEventProjection().projectAll("s2").length).toBeGreaterThan(0);
+    expect((await getEventProjection().projectAll("s2")).length).toBeGreaterThan(0);
   });
 
   /**

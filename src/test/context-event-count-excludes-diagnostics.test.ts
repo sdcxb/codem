@@ -44,7 +44,7 @@ async function install() {
 }
 
 /** 读 `totalEvents`（走生产路径 ✓：`projectSurface` ✓） */
-const total = () => getEventProjection().projectSurface(SID).totalEvents;
+const total = async () => (await getEventProjection().projectSurface(SID)).totalEvents;
 
 beforeEach(async () => {
   await install();
@@ -57,26 +57,26 @@ afterEach(() => {
 describe("CTX：上下文里的事件计数不许被诊断事件污染", () => {
   it("CTX-1: `loop_stopped` / `turn_end` 不计入 `totalEvents`", async () => {
     const log = getEventLog();
-    const before = total();
+    const before = await total();
     log.append(SID, "loop_stopped", { reason: "completed_unverified", phase: "heartbeat" });
     log.append(SID, "turn_end", { reason: "loop_end" });
     expect(
-      total(),
+      await total(),
       "诊断类事件**不产生任何消息**，把它们算进『context 里有多少事件』本来就是错的",
     ).toBe(before);
   });
 
   it("CTX-2: 会进上下文的事件**必须照数**（宁可多算，不可漏算）", async () => {
     const log = getEventLog();
-    const before = total();
+    const before = await total();
     log.append(SID, "user_message", { messageId: "u1", content: "你好" });
     log.append(SID, "assistant_text", { messageId: "a1", content: "在" });
-    expect(total(), "这三类都真的进上下文 ⇒ 必须被数到").toBeGreaterThan(before);
+    expect(await total(), "这三类都真的进上下文 ⇒ 必须被数到").toBeGreaterThan(before);
 
-    const mid = total();
+    const mid = await total();
     log.append(SID, "tool_call", { messageId: "a1", toolCallId: "t1", name: "bash", input: {} });
     log.append(SID, "tool_result", { messageId: "a1", toolCallId: "t1", output: "ok" });
-    expect(total(), "工具调用/结果同样进上下文 ⇒ 必须被数到").toBeGreaterThan(mid);
+    expect(await total(), "工具调用/结果同样进上下文 ⇒ 必须被数到").toBeGreaterThan(mid);
 
     /**
      * ## ★ 第 309 波补：把**其余"会产生消息"的类型也钉住** ✓
@@ -93,10 +93,10 @@ describe("CTX：上下文里的事件计数不许被诊断事件污染", () => {
       ["compaction", { summary: "摘要", removedIds: [] }],
       ["session_snapshot", { messages: [] }],
     ] as Array<[string, Record<string, unknown>]>) {
-      const b = total();
+      const b = await total();
       log.append(SID, type, payload);
       expect(
-        total(),
+        await total(),
         `\`${type}\` 也会进上下文体量 ⇒ 必须被数到（翻成"允许名单"时最容易漏的就是它）`,
       ).toBeGreaterThan(b);
     }
@@ -105,11 +105,11 @@ describe("CTX：上下文里的事件计数不许被诊断事件污染", () => {
   it("CTX-3（反向）: 加一条诊断事件**不许**改变 `M`（= 前缀缓存不会被新诊断毁掉）", async () => {
     const log = getEventLog();
     log.append(SID, "user_message", { messageId: "u1", content: "第一轮" });
-    const m1 = total();
+    const m1 = await total();
     /** 模拟"这一轮里写了一条诊断事件"（心跳/出口/停止原因 ✓） */
     log.append(SID, "loop_stopped", { reason: "turn_heartbeat", phase: "heartbeat", iteration: 1 });
     log.append(SID, "loop_stopped", { reason: "completed_unverified", phase: "unrun-family" });
-    const m2 = total();
+    const m2 = await total();
     expect(
       m2,
       "`M` 变了 ⇒ 第二轮不再以第一轮为前缀 ⇒ provider 前缀缓存失效（这就是 dsh-d5 两次被弄红的机制）",

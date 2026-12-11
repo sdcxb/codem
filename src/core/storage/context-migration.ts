@@ -14,7 +14,7 @@
  * - 不删除任何东西，不改墓碑。
  */
 import { listMessagesFromIndex } from "./message";
-import { appendSessionMessage, flushSessionLogWrites, readSessionMessages } from "./session-jsonl";
+import { appendSessionMessage, flushSessionLogWrites, forEachSessionMessageBatch } from "./session-jsonl";
 import type { Message } from "../../store";
 
 export interface ContextMigrationReport {
@@ -64,10 +64,22 @@ export async function migrateSessionLegacyHistory(
   report.hiddenRows = hidden.length;
   if (hidden.length === 0) return report;
 
-  let logIds = new Set<string>();
+  /**
+   * 2026-12（无界会话收尾 R3）：这里原来是 `readSessionMessages(sessionId)` ——
+   * 一次把**整份日志的完整消息**读进数组，只为拿 id 集合。20k 行的会话因此
+   * 在迁移时额外常驻一整份正文（迁移本身只需要「日志里有哪些 id」）。
+   *
+   * 现在改走 `forEachSessionMessageBatch`：**一批记录（≤500 条）**进内存，
+   * 逐批把 id 收进 `Set`（id 级簿记，与 `rebuildSessionIndexFromLog` 同一口径），
+   * 正文随批次丢弃。`Set<string>` 是这里唯一的常驻，与日志体积无关（≈ 几百 KB）。
+   */
+  const logIds = new Set<string>();
   try {
-    const { messages } = await readSessionMessages(sessionId);
-    logIds = new Set(messages.map((m) => String((m as { id?: unknown }).id ?? "")));
+    const stream = await forEachSessionMessageBatch(sessionId, (batch) => {
+      for (const record of batch.records) logIds.add(String(record.id));
+      // 墓碑 id 不算「已经落盘」：`readSessionMessages` 的 messages 同样不含它们
+    });
+    if (!stream.readable) logIds.clear(); // 读不到 = 不知道，按「都没落盘」处理（与旧 catch 一致）
   } catch {
     /* 日志不可读：下面按「都没落盘」处理，追加后再校验 */
   }
@@ -94,8 +106,15 @@ export async function migrateSessionLegacyHistory(
 
   // 回读校验：只有日志真的出现该 id 才算成功；否则把这条从 appended 移进 failed。
   try {
-    const { messages } = await readSessionMessages(sessionId);
-    const after = new Set(messages.map((m) => String((m as { id?: unknown }).id ?? "")));
+    /**
+     * 回读同样**流式**（R3）：只收 id，不物化正文。校验语义与旧实现一致
+     * （`readSessionMessages().messages` → 活记录集合，墓碑不在其中）。
+     */
+    const after = new Set<string>();
+    const stream = await forEachSessionMessageBatch(sessionId, (batch) => {
+      for (const record of batch.records) after.add(String(record.id));
+    });
+    if (!stream.readable) throw stream.error ?? new Error("日志回读不可用");
     for (const m of pending) {
       if (appendedIds.has(m.id) && !after.has(m.id)) {
         report.appended = Math.max(0, report.appended - 1);

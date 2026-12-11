@@ -191,7 +191,9 @@ describe("GAP：空正文 + 有 reasoning 的助手行必须被钉住", () => {
     expect(win, "空正文 + 有 reasoning 的助手行必须在**定稿分支里**被钉 ✓").toMatch(/reasoning/);
     expect(win, "★ 必须要求**空正文**（有正文的已由既有那行写掉）").toMatch(/content/);
     /** ★ 必须**回查事件日志**（`GAP2-1` ✓：判"有没有事件"，不判"有没有工具调用" ✓） */
-    expect(win, "必须回查事件日志里有没有事件引用该 messageId（GAP2-1）").toMatch(/alreadyReferenced|readAll/);
+    expect(win, "必须回查事件日志里有没有事件引用该 messageId（GAP2-1；2026-12 起走分页索引）").toMatch(
+      /ensureReferencedMessageIds|alreadyReferenced|readAll/,
+    );
     /**
      * ★ **不许**再把"零工具调用"当条件 ✗ —— 用**剥掉注释之后**的代码判 ✓
      * （否则会匹配到我留证的那段说明 ✓ —— 那条教训本轮已经犯过四次 ✗）。

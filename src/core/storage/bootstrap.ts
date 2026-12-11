@@ -831,7 +831,7 @@ export async function repairSearchStoreOnce(
         has_more?: boolean;
         failures?: string[];
         cursor?: string | null;
-      }>("search.backfill", { limit: 20 });
+      }>("search.backfill", { limit: 5 });
       processed += res?.processed ?? 0;
       if ((res?.failures ?? []).length > 0) failures.push(...res.failures!);
       if (res?.done) {
@@ -839,6 +839,12 @@ export async function repairSearchStoreOnce(
         break;
       }
       if (!res?.has_more) break;
+      /**
+       * 每批之间让出事件循环：5M/20GB 真机单批 5 个会话仍可能占引擎几十秒，
+       * 不能让搜索回填把同一进程里的 messages.count / mark_log_durable 排到 60s 超时
+       * （真机曾出现三条“IPC 疑似挂死”的假失败横幅）。
+       */
+      await new Promise((r) => setTimeout(r, 25));
     }
     if (failures.length > 0) {
       return {

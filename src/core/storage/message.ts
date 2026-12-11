@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, readSessionLogTail, forEachSessionMessageBatch, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, type JsonlMessageRecord } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, readSessionLogTail, forEachSessionMessageBatch, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, planBulkTrimMirrorMarks, type JsonlMessageRecord } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -10,6 +10,7 @@ import {
 import { storageUnavailable } from "./health";
 import { isSessionDeleted } from "./session-tombstones";
 import { getEventLog, isSessionEventsReadable, whenSessionEventsLoaded } from "./event-log";
+import { forEachEventPage } from "./event-page-reader";
 import { getStoragePort, hasStoragePort, StorageError } from "./port";
 import type { SessionEventType } from "./event-types";
 import type { Message, ToolCall, MessageAttachment, RetrievedSource } from "../../store";
@@ -706,6 +707,37 @@ function markLogMirrorTrimmed(sessionId: string, ids: readonly string[]): void {
   storeLogCacheEntry(sessionId, buildLogCacheEntry(next, trimEntry.totalCount, trimEntry.allIds));
 }
 
+/**
+ * 单语句批量裁剪（`messages.trim_session`）之后的镜像窗口同步。
+ *
+ * 引擎只回计数（不为了同步再把 500k 个 id 查一遍 —— 那会把这条命令的收益全部抵消）。
+ * `keep` 是引擎的保留窗口（最新 keep 条可见行），而驻留镜像窗口是**日志尾部**：
+ * 窗口内最新的 keep 条就是全局最新的 keep 条 ⇒ 更早的驻留行必然已被裁掉。
+ * 只标窗口里**确实存在**的 id，条数/`totalCount`/`allIds` 一律不动（裁剪是软删除，
+ * 日志里的真实条数不变）；镜像覆盖自相矛盾时丢弃缓存，下一次读取以引擎为权威重建。
+ *
+ * 返回标了多少条（诊断/测试用）；没有驻留镜像时返回 0（下一次加载自然是权威）。
+ */
+function syncLogMirrorAfterBulkTrim(sessionId: string, keep: number): number {
+  const entry = cachedLogMessages.get(sessionId);
+  if (!entry) return 0;
+  const plan = planBulkTrimMirrorMarks(entry.messages, keep, {
+    partial: entry.partial,
+    totalCount: entry.totalCount,
+  });
+  if (plan.drop) {
+    dropLogCacheEntry(sessionId);
+    console.warn(
+      `[Index] 会话 ${sessionId} 的日志镜像与真实条数矛盾（窗口 ${entry.messages.length} / ` +
+        `total ${entry.totalCount}）→ 丢弃缓存，下一次读取以引擎为权威重建`,
+    );
+    return 0;
+  }
+  if (plan.markIds.length === 0) return 0;
+  markLogMirrorTrimmed(sessionId, plan.markIds);
+  return plan.markIds.length;
+}
+
 /** 到整批截止时间还剩多少毫秒（至少 0；已过期就立即返回 0 → 走同步快路径判定） */
 function remainingWaitMs(deadline: number): number {
   return Math.max(0, deadline - Date.now());
@@ -1078,9 +1110,15 @@ export async function trimIndexedMessages(
         out.deletedMessages += hidden;
         /*
          * 镜像同步：批量路径**没有 id 数组**（那正是它快的原因 —— 500k 个 id 跨 IPC
-         * 约 20 MB）。引擎是权威：下一次整会话加载会让镜像与引擎对齐。
-         * 这里刻意不为了同步再反向查一遍 id 列表（那会把批量路径的收益全部抵消）。
+         * 约 20 MB），但**不是**「下一次整会话加载会让镜像与引擎对齐」就完事：
+         * 在那之前，本进程的默认列表 / 日志尾部兜底读（`listLogMirrorTail`）会把
+         * 已经被裁的驻留行当成可见行（`trimmed=0`），也就是"维护说裁了、界面还是满的"。
+         *
+         * 这里只用 keep 语义 + 镜像自身的尾部窗口做判定（`syncLogMirrorAfterBulkTrim`）：
+         * 只标窗口里确实存在的 id，条数与 `totalCount` 不变；覆盖自相矛盾时丢缓存。
+         * 绝不为了同步反向拉取全量 id（那会把这条命令的收益全部抵消）。
          */
+        syncLogMirrorAfterBulkTrim(sessionId, keepPerSession);
         return { used: 1, remaining: 0 };
       } catch (e) {
         if (!isUnsupportedTrimSessionError(e)) throw e;
@@ -1971,6 +2009,16 @@ export function listTimelinePage(sessionId: string, opts: MessagePageOptions = {
  *
  * `applyContextCutoff` 只保留**最新** marker，更早的 switch marker 在投影视图里不存在。
  * 拿投影视图判断 = 换段后第一次压缩就把 switch 事实弄丢。
+ *
+ * ## R3（2026-12）：为什么它仍是**显式整份读**
+ *
+ * 调用方要的是**整条有序序列**：`session.get`（手机/远程快照）与 `fork-index`
+ * 的绝对下标要从第 0 条数起 —— 分页 API 给不出「绝对位置」，改成回调流式等于
+ * 要求调用方跨页自己维护下标（把分页语义复制一份）。因此这里保留整份读，并把它
+ * 在契约上明确成 **full-view API**：
+ * - 不在逐 token 的热路径上（两个调用点都是低频用户动作）；
+ * - `limit` 只裁返回值，**不减少**这两趟读的成本（已知取舍，记录在此）；
+ * - 列表/首屏等新读者必须用 `listMessagesPage` / `listTimelinePage`。
  */
 export function listDisplayMessages(sessionId: string, limit?: number): Message[] {
   const timeline = listTimelineMessages(sessionId);
@@ -2715,7 +2763,7 @@ function indexWriteCaller(port: RustMessagePortLike): ((cmd: string, params: Rec
  */
 export async function rebuildSessionIndexFromLog(
   sessionId: string,
-  options: { batchSize?: number } = {},
+  options: { batchSize?: number; quiet?: boolean } = {},
 ): Promise<SessionIndexRebuildResult> {
   const out: SessionIndexRebuildResult = {
     sessionId,
@@ -2790,11 +2838,17 @@ export async function rebuildSessionIndexFromLog(
     } catch {
       /* 重拉失败不影响重建结果：下一次整会话加载会以索引为准 */
     }
-    console.log(
-      `[MessageStorage] 会话 ${sessionId} 的索引已从权威日志流式重建：` +
-        `${out.upserted}/${out.totalCount} 条消息、${out.batches} 批、墓碑删除 ${out.deletedTombstones} 条` +
-        (out.failedWrites > 0 ? `（⚠️ ${out.failedWrites} 次写失败）` : ""),
-    );
+    if (options.quiet !== true) {
+      /**
+       * 批量入口（`session-log-bridge` 的重建）传 `quiet: true`：它自己按**汇总**打一行。
+       * 逐会话各打一行在几百个会话的启动维护里会把日志刷成瀑布（旧整批实现只打一次）。
+       */
+      console.log(
+        `[MessageStorage] 会话 ${sessionId} 的索引已从权威日志流式重建：` +
+          `${out.upserted}/${out.totalCount} 条消息、${out.batches} 批、墓碑删除 ${out.deletedTombstones} 条` +
+          (out.failedWrites > 0 ? `（⚠️ ${out.failedWrites} 次写失败）` : ""),
+      );
+    }
   }
   return out;
 }
@@ -3209,7 +3263,17 @@ export function listMessagesFromIndex(
   return [];
 }
 
-/** List only non-hidden messages (for LLM context building) */
+/**
+ * List only non-hidden messages (for LLM context building)
+ *
+ * ## R3（2026-12）：为什么它仍是**显式整份读**
+ *
+ * 消费者（水位 `water-level` / `agentic-loop` 的兜底路径）要的是**整份可见历史**
+ * 的总量与全量投影：截断后的条数/字符数只是下界，分页读会把「水位」从事实变成
+ * 下界（属于上下文窗口口径，本轮刻意不动）。它也不是列表/首屏读法 —— 后者已经走
+ * `listMessagesPage`。因此保留整份读并在此标注 full-view；
+ * 若将来要有界化，必须同时把水位口径从"总量"改成"窗口"（独立任务）。
+ */
 export function listVisibleMessages(sessionId: string): Message[] {
   const all = listMessages(sessionId);
   return all.filter(m => !(m as any).hidden);
@@ -5087,6 +5151,8 @@ function appendMessageTextEvent(sessionId: string, message: Message): void {
  * 惰性建索引：只在"镜像已就绪"时才建，之后随写入增量维护。
  */
 const persistedTextEventKeys = new Map<string, Set<string>>();
+/** 正在后台分页构建的持久指纹索引（同一会话只构建一次） */
+const persistedTextEventBuilds = new Map<string, Promise<Set<string> | null>>();
 
 /** 持久指纹的键：`type \0 messageId \0 指纹`（会话维度由 Map 的外层键表达） */
 const persistedKeyOf = (type: string, messageId: string, fingerprint: string) =>
@@ -5096,23 +5162,83 @@ const persistedKeyOf = (type: string, messageId: string, fingerprint: string) =>
  * 取该会话的持久指纹索引。
  *
  * @returns 已就绪 ⇒ 索引（可能是空集，那代表"确实没有"）；
- *          **未就绪 ⇒ `null`**（`readAll` 的空数组此时**不代表"没有事件"**，不许据此下结论）。
+ *          **未就绪 ⇒ `null`**（读不到时不许据此下结论）。
+ *
+ * 2026-12 事件读收口：索引改为**后台逐页构建**（`events.page`，500/页），不再 `readAll`。
+ * 首次调用（或构建中）返回 `null` ⇒ 调用方走既有的"延后判定"路径；构建完成后
+ * 缓存命中，后续调用同步返回。构建失败保持 `null`（按"读不到"处理，不是"没有"）。
  */
 function persistedKeysFor(sessionId: string): Set<string> | null {
-  const events = getEventLog().readAll(sessionId); // 顺带触发一次惰性加载（幂等）
+  const cached = persistedTextEventKeys.get(sessionId);
+  if (cached) return cached;
   if (!isSessionEventsReadable(sessionId)) return null;
-  let set = persistedTextEventKeys.get(sessionId);
-  if (!set) {
-    set = new Set<string>();
-    for (const e of events) {
-      if (e.type !== "user_message" && e.type !== "assistant_text") continue;
-      const payload = e.payload as { messageId?: string; content?: string } | null | undefined;
-      if (!payload?.messageId || typeof payload.content !== "string" || !payload.content) continue;
-      set.add(persistedKeyOf(e.type, payload.messageId, textEventFingerprint(payload.content)));
+  // 后台构建；本次返回 null ⇒ 调用方延后判定（与镜像未就绪同一语义）
+  void ensurePersistedTextEventKeys(sessionId);
+  return null;
+}
+
+/** 逐页构建持久指纹索引（同一会话并发调用共享同一个 Promise） */
+function ensurePersistedTextEventKeys(sessionId: string): Promise<Set<string> | null> {
+  const cached = persistedTextEventKeys.get(sessionId);
+  if (cached) return Promise.resolve(cached);
+  const inflight = persistedTextEventBuilds.get(sessionId);
+  if (inflight) return inflight;
+  const p = (async (): Promise<Set<string> | null> => {
+    const set = new Set<string>();
+    try {
+      await forEachEventPage(sessionId, (items) => {
+        for (const e of items) {
+          if (e.type !== "user_message" && e.type !== "assistant_text") continue;
+          const payload = e.payload as { messageId?: string; content?: string } | null | undefined;
+          if (!payload?.messageId || typeof payload.content !== "string" || !payload.content) continue;
+          set.add(persistedKeyOf(e.type, payload.messageId, textEventFingerprint(payload.content)));
+        }
+      });
+    } catch {
+      return null;
     }
     persistedTextEventKeys.set(sessionId, set);
-  }
-  return set;
+    return set;
+  })().finally(() => {
+    persistedTextEventBuilds.delete(sessionId);
+  });
+  persistedTextEventBuilds.set(sessionId, p);
+  return p;
+}
+
+/**
+ * 「事件日志里提到某个 messageId 的事件集合」索引（GAP2-1 回查用）。
+ *
+ * 2026-12 事件读收口：同步写路径不能等分页，所以**后台逐页构建**；
+ * 构建完成前调用方按"不知道"处理（既有口径：宁可有重复也不丢事件）。
+ */
+const referencedMessageIds = new Map<string, Set<string>>();
+const referencedMessageIdBuilds = new Map<string, Promise<Set<string> | null>>();
+
+function ensureReferencedMessageIds(sessionId: string): Promise<Set<string> | null> {
+  const cached = referencedMessageIds.get(sessionId);
+  if (cached) return Promise.resolve(cached);
+  const inflight = referencedMessageIdBuilds.get(sessionId);
+  if (inflight) return inflight;
+  const p = (async (): Promise<Set<string> | null> => {
+    const set = new Set<string>();
+    try {
+      await forEachEventPage(sessionId, (items) => {
+        for (const e of items) {
+          const p2 = e.payload as { messageId?: string } | null | undefined;
+          if (p2?.messageId) set.add(p2.messageId);
+        }
+      });
+    } catch {
+      return null;
+    }
+    referencedMessageIds.set(sessionId, set);
+    return set;
+  })().finally(() => {
+    referencedMessageIdBuilds.delete(sessionId);
+  });
+  referencedMessageIdBuilds.set(sessionId, p);
+  return p;
 }
 
 /**
@@ -5137,7 +5263,11 @@ function writeTextEventOnce(
   if (persisted === null && !allowUnreadableMirror) {
     /* 镜像没就绪 ⇒ **不知道**有没有写过。延后判定（见上面的注释）。 */
     deferredTextEvents.set(key, { sessionId, message, type, fingerprint, key });
-    void whenSessionEventsLoaded(sessionId).then(() => flushDeferredTextEvents(sessionId));
+    void whenSessionEventsLoaded(sessionId).then(async () => {
+      // 2026-12：索引是后台逐页构建的，先等它完成再补判（不是 readAll）
+      await ensurePersistedTextEventKeys(sessionId);
+      flushDeferredTextEvents(sessionId);
+    });
     return;
   }
   const incoming = persistedKeyOf(type, message.id, fingerprint);
@@ -5178,11 +5308,48 @@ function flushDeferredTextEvents(sessionId: string): void {
   }
 }
 
+/**
+ * 测试/诊断用：等待后台索引构建并冲刷延后的文本事件写入。
+ *
+ * 2026-12 事件读收口后，持久指纹索引由 `events.page` **后台**构建，首次写入会走
+ * 延后判定。同步调用方（`createMessage` 等）的签名保持不变，但事件落库发生在索引
+ * 就绪后的微任务里；判据需要"写完了再断言"时调用本函数。
+ */
+export async function __flushDeferredEventWritesForTests(sessionId?: string): Promise<void> {
+  const sids = sessionId
+    ? [sessionId]
+    : Array.from(new Set([...deferredTextEvents.values()].map((p) => p.sessionId)));
+  for (const sid of sids) {
+    await ensurePersistedTextEventKeys(sid);
+    await ensureReferencedMessageIds(sid);
+    flushDeferredTextEvents(sid);
+  }
+  // GAP2 的异步补写也是 fire-and-forget：让它的微任务跑完，再冲刷它新排入的延后写入
+  for (let i = 0; i < 3; i++) {
+    await Promise.resolve();
+    const pendingSids = Array.from(
+      new Set(
+        [...deferredTextEvents.values()]
+          .map((p) => p.sessionId)
+          .filter((sid) => !sessionId || sid === sessionId),
+      ),
+    );
+    if (pendingSids.length === 0) break;
+    for (const sid of pendingSids) {
+      await ensurePersistedTextEventKeys(sid);
+      flushDeferredTextEvents(sid);
+    }
+  }
+}
+
 /** 测试/会话清理用：清掉文本事件指纹（不传则清全部） */
 export function __resetTextEventFingerprints(sessionId?: string): void {
   if (!sessionId) {
     writtenTextEventFingerprints.clear();
     persistedTextEventKeys.clear();
+    persistedTextEventBuilds.clear();
+    referencedMessageIds.clear();
+    referencedMessageIdBuilds.clear();
     deferredTextEvents.clear();
     return;
   }
@@ -5193,6 +5360,8 @@ export function __resetTextEventFingerprints(sessionId?: string): void {
   /* 持久索引与待写队列同样按会话清：持久索引缓存的是"该会话在库里的指纹"，
      删掉会话事件之后它就不再成立（沿用同一处清理入口，避免又出现"两个口径"). */
   persistedTextEventKeys.delete(sessionId);
+  referencedMessageIds.delete(sessionId);
+  referencedMessageIdBuilds.delete(sessionId);
   for (const [key, pending] of Array.from(deferredTextEvents.entries())) {
     if (pending.sessionId === sessionId) deferredTextEvents.delete(key);
   }
@@ -5463,23 +5632,19 @@ export function updateMessage(id: string, update: Partial<Message>): void {
        * （与 `persistedKeysFor` 的既定口径一致 ✓）。读不到 ⇒ **按"不知道"处理** ✓：
        * 仍走 `appendMessageTextEvent` ✓（它的**指纹去重**与**延后判定**会兜住 ✓ ——
        * 宁可有重复也不会丢 ✓，这是既有取舍 ✓）。
+       *
+       * 2026-12 事件读收口：索引改为**后台逐页构建**（`events.page`），不再 `readAll`。
+       * 同步写路径不能等分页，于是"是否补空文本"这个判定延后到索引可用之后：
+       * - 索引已就绪且包含该 messageId ⇒ 不补（与原行为一致）；
+       * - 索引就绪但不含 ⇒ 补；
+       * - 索引构建失败 ⇒ 按"不知道"处理，照旧补（指纹去重会兜住）。
        */
-      const alreadyReferenced = (() => {
-        try {
-          return getEventLog()
-            .readAll(sessionId)
-            .some((e) => {
-              const p = e.payload as { messageId?: string } | null | undefined;
-              return p?.messageId === snapshot.id;
-            });
-        } catch {
-          return false;
-        }
-      })();
-      if (!alreadyReferenced) {
+      void (async () => {
+        const referenced = await ensureReferencedMessageIds(sessionId);
+        if (referenced?.has(snapshot.id)) return;
         /** 直接走既有唯一写入点 ✓ —— 给它一份**空正文**的快照，让指纹与既有两处一致 ✓ */
         appendMessageTextEvent(sessionId, { ...snapshot, content: "" });
-      }
+      })();
     }
   }
 

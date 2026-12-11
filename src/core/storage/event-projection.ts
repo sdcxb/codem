@@ -42,6 +42,7 @@ import type {
 // 值导入（不是 type）：`validateReplay` 的类型判据要用它
 import { isValidEventType } from "./event-types";
 import { getEventLog } from "./event-log";
+import { forEachEventPage } from "./event-page-reader";
 
 /**
  * **不产生任何上下文体量的事件类型** ✓（第 309 波 ✓）—— 见 `projectSurface` 里 `totalEvents`
@@ -97,9 +98,34 @@ export class EventProjection {
    * "primary function used by buildMessages()"，是实现侧的假陈述（已改）。
    * 今天只有测试驱动它，**不要**据此认为 `buildMessages()` 走投影。
    */
-  projectAll(sessionId: string): LLMMessage[] {
-    const events = getEventLog().readAll(sessionId);
-    return this.projectFromEvents(events);
+  async projectAll(sessionId: string): Promise<LLMMessage[]> {
+    const state = this.createState(0);
+    await forEachEventPage(sessionId, (items) => {
+      for (const event of items) this.applyEvent(state, event);
+    });
+    return this.finish(state);
+  }
+
+  /** 新建一个投影累加器（内存里只有投影结果，不含事件数组） */
+  private createState(lastSeq: number): ProjectionState {
+    return {
+      messages: [],
+      toolCallIndex: new Map(),
+      compactionSummary: null,
+      removedMessageIds: new Set(),
+      lastSeq,
+    };
+  }
+
+  /** 收尾：压缩摘要排在最前（`projectAll` / `projectSurface` 共用一套语义） */
+  private finish(state: ProjectionState): LLMMessage[] {
+    if (!state.compactionSummary) return state.messages;
+    const summaryMsg: LLMMessage = {
+      id: "compaction-summary",
+      role: "system",
+      content: `[Previous conversation summary]\n\n${state.compactionSummary}`,
+    };
+    return [summaryMsg, ...state.messages];
   }
 
   /**
@@ -115,21 +141,12 @@ export class EventProjection {
    * 消息表指纹缓存做增量（`agentic-loop.ts:2864-2932`），与事件无关。
    * 今天只有 `event-sourcing.test.ts` 驱动它。保留理由见类头登记表。
    */
-  projectIncremental(
+  async projectIncremental(
     sessionId: string,
     fromSeq: number,
     previousMessages: LLMMessage[],
     previousToolCallIndex: Map<string, number>,
-  ): LLMMessage[] {
-    const events = getEventLog().readFrom(sessionId, fromSeq);
-
-    // If any compaction event exists in the new events, do a full rebuild
-    const hasCompaction = events.some(e => e.type === "compaction");
-    if (hasCompaction) {
-      return this.projectAll(sessionId);
-    }
-
-    // Incremental: continue from previous state
+  ): Promise<LLMMessage[]> {
     const state: ProjectionState = {
       messages: [...previousMessages],
       toolCallIndex: new Map(previousToolCallIndex),
@@ -138,10 +155,21 @@ export class EventProjection {
       lastSeq: fromSeq - 1,
     };
 
-    for (const event of events) {
-      this.applyEvent(state, event);
-    }
+    // `readFrom(fromSeq)` 是闭区间（seq >= fromSeq）；`events.page` 的游标是开区间。
+    let hasCompaction = false;
+    await forEachEventPage(
+      sessionId,
+      (items) => {
+        for (const event of items) {
+          if (event.type === "compaction") hasCompaction = true;
+          this.applyEvent(state, event);
+        }
+      },
+      { afterSeq: Math.max(0, fromSeq - 1) },
+    );
 
+    // If any compaction event exists in the new events, do a full rebuild
+    if (hasCompaction) return this.projectAll(sessionId);
     return state.messages;
   }
 
@@ -508,16 +536,28 @@ export class EventProjection {
    * 而汇总行写着"含事件库结构自检" ✗ ⇒ 印出来的不是真的（文件头第 2 条就是这个教训 ✓）。
    * 维护自检现在用 `port.queryEvents` 取数后注入 ✓，所以"没数据"与"没有异常"不再混在一起 ✓。
    */
-  validateReplay(sessionId: string, injected?: readonly MirrorEvent[]): string[] {
-    const events = injected ?? getEventLog().readAll(sessionId);
-    const errors: string[] = [];
+  async validateReplay(sessionId: string, injected?: readonly MirrorEvent[]): Promise<string[]> {
+    /**
+     * 2026-12 事件读收口：不再 `readAll`（注入路径本来就不读）。
+     *
+     * 单遍流式扫描只累积**校验状态**（seq 集合 / 待配对待调用 / 已知调用 id），
+     * 孤儿结果先记录、扫描结束后统一按"整个日志里是否存在该调用"裁定 ——
+     * 与原来的两遍 `events.some` 口径等价，但内存 O(异常数)，不是 O(事件数)。
+     */
+    const errors: Array<{ order: number; text: string }> = [];
+    let errorOrder = 0;
+    const pushError = (text: string): void => {
+      errors.push({ order: errorOrder++, text });
+    };
+    const orphanResults: Array<{ order: number; seq: number; toolCallId: string }> = [];
     const seenSeqs = new Set<number>();
     const pendingToolCalls = new Set<string>();
+    const knownToolCalls = new Set<string>();
 
-    for (const event of events) {
+    const visit = (event: MirrorEvent): void => {
       // Check for duplicate seq
       if (seenSeqs.has(event.seq)) {
-        errors.push(`Duplicate seq: ${event.seq}`);
+        pushError(`Duplicate seq: ${event.seq}`);
       }
       seenSeqs.add(event.seq);
 
@@ -543,6 +583,7 @@ export class EventProjection {
         }
         case "tool_call": {
           const payload = event.payload as unknown as ToolCallPayload;
+          knownToolCalls.add(String(payload.toolCallId));
           pendingToolCalls.add(payload.toolCallId);
           break;
         }
@@ -567,17 +608,15 @@ export class EventProjection {
              * 取舍说清 ✓：这样就不再检查"结果排在调用之前"这种**顺序**异常 ✗ ——
              * 而正常写入路径（`tool-pipeline.ts` ✓）是在**同一处**先写调用、再写结果 ✓，
              * 唯一会破坏顺序的就是这条修复 ✓ ⇒ 为了"修复能让自检真正恢复干净"✓，这个取舍是对的 ✓。
+             *
+             * 2026-12：全日志存在性改为流式扫描时累积的 `knownToolCalls`，
+             * 孤儿先记录、扫描结束后再裁定（内存 O(异常数)）。
              */
-            const known = events.some(
-              (e) =>
-                e.type === "tool_call" &&
-                String((e.payload as unknown as ToolCallPayload)?.toolCallId ?? "") === String(payload.toolCallId ?? ""),
-            );
-            if (!known) {
-              errors.push(
-                `tool_result at seq ${event.seq} references unknown toolCallId: ${payload.toolCallId}`,
-              );
-            }
+            orphanResults.push({
+              order: errorOrder++,
+              seq: event.seq,
+              toolCallId: String(payload.toolCallId ?? ""),
+            });
           }
           // Remove from pending (a call can have only one result)
           pendingToolCalls.delete(payload.toolCallId);
@@ -587,7 +626,7 @@ export class EventProjection {
           const payload = event.payload as unknown as CompactionPayload;
           // 只校验载荷形状（为什么不校验"引用的消息是否存在"见上面第 3 条）
           if (!Array.isArray(payload.removedMessageIds)) {
-            errors.push(
+            pushError(
               `compaction at seq ${event.seq} has invalid removedMessageIds`,
             );
           }
@@ -600,17 +639,36 @@ export class EventProjection {
            * （引擎字面写入、投影也 `case` 的类型），于是会把合法快照报成未知类型。
            */
           if (!isValidEventType(String(event.type))) {
-            errors.push(`Unknown event type "${event.type}" at seq ${event.seq}`);
+            pushError(`Unknown event type "${event.type}" at seq ${event.seq}`);
           }
       }
+    };
+
+    if (injected) {
+      for (const event of injected) visit(event);
+    } else {
+      await forEachEventPage(sessionId, (items) => {
+        for (const evt of items) visit(evt as unknown as MirrorEvent);
+      });
     }
+
+    // 孤儿结果：只报"整个日志里确实没有这条调用"的（与原来两遍扫描同义）
+    for (const orphan of orphanResults) {
+      if (!knownToolCalls.has(orphan.toolCallId)) {
+        errors.push({
+          order: orphan.order,
+          text: `tool_result at seq ${orphan.seq} references unknown toolCallId: ${orphan.toolCallId}`,
+        });
+      }
+    }
+    errors.sort((a, b) => a.order - b.order);
 
     // Unresolved tool calls (call without result) are a warning, not error
     if (pendingToolCalls.size > 0) {
       // This is OK during an active session — the call is still in progress
     }
 
-    return errors;
+    return errors.map((e) => e.text);
   }
 
   /**
@@ -621,35 +679,26 @@ export class EventProjection {
    * This is the same as projectAll, but also returns metadata about
    * what was compacted/removed.
    */
-  projectSurface(sessionId: string): {
+  async projectSurface(sessionId: string): Promise<{
     messages: LLMMessage[];
     totalEvents: number;
     compactedMessageIds: string[];
     lastSeq: number;
-  } {
-    const events = getEventLog().readAll(sessionId);
-    const state: ProjectionState = {
-      messages: [],
-      toolCallIndex: new Map(),
-      compactionSummary: null,
-      removedMessageIds: new Set(),
-      lastSeq: 0,
-    };
+  }> {
+    /**
+     * 2026-12 事件读收口：逐页应用事件，**不**把整会话事件装进数组。
+     * 输出本身就是聚合（可见消息 + 计数），内存 O(投影状态)，不是 O(events)。
+     */
+    const state = this.createState(0);
+    let totalEvents = 0;
+    await forEachEventPage(sessionId, (items) => {
+      for (const event of items) {
+        this.applyEvent(state, event);
+        if (!CONTEXT_NEUTRAL_EVENT_TYPES.has(event.type)) totalEvents += 1;
+      }
+    });
 
-    for (const event of events) {
-      this.applyEvent(state, event);
-    }
-
-    // Build final messages with compaction summary prepended
-    let messages = state.messages;
-    if (state.compactionSummary) {
-      const summaryMsg: LLMMessage = {
-        id: "compaction-summary",
-        role: "system",
-        content: `[Previous conversation summary]\n\n${state.compactionSummary}`,
-      };
-      messages = [summaryMsg, ...messages];
-    }
+    const messages = this.finish(state);
 
     return {
       messages,
@@ -684,7 +733,7 @@ export class EventProjection {
        * 这里只排除**明确不产生消息**的两类 ✓；其余一律照数 ✓
        * （宁可多算 ✗，也不要漏算一条**真的进了上下文**的事件 ✗ —— 那会让 M 变成假读数 ✓）。
        */
-      totalEvents: events.filter((e) => !CONTEXT_NEUTRAL_EVENT_TYPES.has(e.type)).length,
+      totalEvents,
       compactedMessageIds: Array.from(state.removedMessageIds),
       lastSeq: state.lastSeq,
     };
@@ -712,13 +761,12 @@ export class EventProjection {
    * 断言过世代语义本身**（startSeq/endSeq/isSuperseded 取值的正确性无判据）。
    * 所以它今天既不是活能力，也不是被测试钉住的能力。
    */
-  getActiveGenerations(sessionId: string): Array<{
+  async getActiveGenerations(sessionId: string): Promise<Array<{
     messageId: string;
     startSeq: number;
     endSeq: number;
     isSuperseded: boolean;
-  }> {
-    const events = getEventLog().readAll(sessionId);
+  }>> {
     const generations: Array<{
       messageId: string;
       startSeq: number;
@@ -727,9 +775,11 @@ export class EventProjection {
     }> = [];
 
     let currentGen: { messageId: string; startSeq: number } | null = null;
+    let lastSeq: number | null = null;
     const supersededMessages = new Set<string>();
 
-    for (const event of events) {
+    const visit = (event: SessionEvent): void => {
+      lastSeq = event.seq;
       // Track compaction to mark superseded messages
       if (event.type === "compaction") {
         const payload = event.payload as unknown as CompactionPayload;
@@ -754,14 +804,19 @@ export class EventProjection {
           currentGen = { messageId: payload.messageId, startSeq: event.seq };
         }
       }
-    }
+    };
+
+    await forEachEventPage(sessionId, (items) => {
+      for (const event of items) visit(event);
+    });
 
     // Close last generation
-    if (currentGen) {
+    const lastGen = currentGen as { messageId: string; startSeq: number } | null;
+    if (lastGen) {
       generations.push({
-        ...currentGen,
-        endSeq: events.length > 0 ? events[events.length - 1].seq : currentGen.startSeq,
-        isSuperseded: supersededMessages.has(currentGen.messageId),
+        ...lastGen,
+        endSeq: lastSeq ?? lastGen.startSeq,
+        isSuperseded: supersededMessages.has(lastGen.messageId),
       });
     }
 

@@ -16,7 +16,9 @@
 
 import type { ToolDef, ToolContext, ToolExecuteResult } from "../tools";
 import { domainReadMany } from "../../storage/domain-store";
-import { collapseExactDuplicateTextEvents } from "../../storage/event-types";
+import { isDedupableTextEvent } from "../../storage/event-types";
+import type { SessionEvent } from "../../storage/event-types";
+import { forEachEventPage } from "../../storage/event-page-reader";
 
 interface SessionSearchResult {
   sessionId: string;
@@ -285,7 +287,7 @@ Use this to find specific actions or messages within a known session.`,
       const limit = Math.min(args.limit as number || 20, 100);
 
       try {
-        const { getEventLog, whenSessionEventsLoaded } = await import("../../storage/event-log");
+        const { whenSessionEventsLoaded } = await import("../../storage/event-log");
         /**
          * ## 第 61 轮：**先等事件镜像就绪，再下结论**（这个工具的判据此前会撒谎）
          *
@@ -313,8 +315,6 @@ Use this to find specific actions or messages within a known session.`,
             isError: true,
           };
         }
-        const events = getEventLog().readAll(sessionId);
-
         /**
          * ## O-31：**模型可见面不能出现重复命中**
          *
@@ -328,13 +328,29 @@ Use this to find specific actions or messages within a known session.`,
          *
          * 判据与引擎侧同一份（见 `collapseExactDuplicateTextEvents`）：只收敛
          * `user_message` / `assistant_text` 里**载荷逐字节相同**的事件，保留 `seq` 最小者。
-         * 收敛后再 `slice(limit)` —— 否则重复行会白占配额，把真正不同的命中挤出去。
+         * 收敛后再取前 `limit` 条 —— 否则重复行会白占配额，把真正不同的命中挤出去。
+         *
+         * 2026-12 事件读收口：**逐页**扫描，页内按 seq 升序 ⇒ 首次出现的重复键就是
+         * seq 最小的那条（与 `collapseExactDuplicateTextEvents` 的"保留最小 seq"等价）。
+         * 命中数组最多 `limit` 条（≤100），内存 O(page + limit)。
          */
-        const matching = collapseExactDuplicateTextEvents(events).filter((evt) => {
-          if (eventType && evt.type !== eventType) return false;
-          const payloadStr = JSON.stringify(evt.payload).toLowerCase();
-          return payloadStr.includes(query);
-        }).slice(0, limit);
+        const matching: SessionEvent[] = [];
+        const seenTextKeys = new Set<string>();
+        await forEachEventPage(sessionId, (items) => {
+          for (const evt of items) {
+            if (isDedupableTextEvent(evt)) {
+              const key = `${evt.type}\u0000${JSON.stringify(evt.payload ?? null)}`;
+              if (seenTextKeys.has(key)) continue;
+              seenTextKeys.add(key);
+            }
+            if (eventType && evt.type !== eventType) continue;
+            const payloadStr = JSON.stringify(evt.payload).toLowerCase();
+            if (!payloadStr.includes(query)) continue;
+            matching.push(evt);
+            if (matching.length >= limit) return false;
+          }
+          return undefined;
+        });
 
         if (matching.length === 0) {
           return {

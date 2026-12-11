@@ -13,6 +13,32 @@ vi.mock("../core/storage/session-jsonl", () => ({
     if (readFailure) throw readFailure;
     return { messages: durable, skippedLines: 0, tornTailLines: 0, salvagedLines: 0 };
   },
+  /*
+   * R3：`context-migration` 改成流式读日志（只收 id）。替身必须提供同一条接口，
+   * 否则「日志里已有哪些 id」在测试里恒为空，MIG-1/2 会假红。
+   */
+  forEachSessionMessageBatch: async (
+    _sessionId: string,
+    onBatch: (batch: { records: Array<{ id: string }>; tombstones: string[] }) => unknown,
+  ) => {
+    if (readFailure) throw readFailure;
+    if (durable.length > 0) {
+      await onBatch({ records: durable.map((m) => ({ id: m.id })), tombstones: [] });
+    }
+    return {
+      readable: true,
+      error: null,
+      totalCount: durable.length,
+      batches: durable.length > 0 ? 1 : 0,
+      delivered: durable.length,
+      tombstones: 0,
+      lines: durable.length,
+      skippedLines: 0,
+      tornTailLines: 0,
+      salvagedLines: 0,
+      size: 0,
+    };
+  },
   consumeDeltaWriteFailure: () => false,
   appendSessionDelta: async () => {},
   appendSessionMessage: async (_sessionId: string, message: { id: string; hidden?: number }) => {

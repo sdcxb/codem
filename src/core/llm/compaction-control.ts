@@ -15,6 +15,7 @@
  */
 
 import { getEventLog } from "../storage/event-log";
+import { forEachEventPage } from "../storage/event-page-reader";
 import type { SessionEvent, ToolCallPayload, ToolResultPayload } from "../storage/event-types";
 
 // ========== R3-3.3: Compaction Lock ==========
@@ -170,25 +171,32 @@ export interface CrashRepairResult {
  *
  * 这样投影可以正确重建消息，不会留下悬挂的工具调用。
  */
-export function repairCrashedSession(sessionId: string): CrashRepairResult {
+export async function repairCrashedSession(sessionId: string): Promise<CrashRepairResult> {
   const log = getEventLog();
-  const events = log.readAll(sessionId);
 
   const repairs: CrashRepairResult["repairs"] = [];
   const toolCalls = new Map<string, { seq: number; payload: ToolCallPayload }>();
   const toolResults = new Set<string>();
+  /** tool_result 载荷（按 toolCallId）—— 第二遍补配对用，不再遍历事件数组 */
+  const resultPayloads = new Map<string, ToolResultPayload>();
 
-  // 第一遍：收集所有工具调用和结果
-  for (const evt of events) {
-    if (evt.type === "tool_call") {
-      const payload = evt.payload as unknown as ToolCallPayload;
-      toolCalls.set(payload.toolCallId, { seq: evt.seq, payload });
+  /**
+   * 2026-12 事件读收口：逐页扫描，只累积**工具配对状态**（调用表 + 结果 id 集合），
+   * 不再把整会话事件装进数组。第二遍只遍历内存里的调用表（不是事件流）。
+   */
+  await forEachEventPage(sessionId, (items) => {
+    for (const evt of items) {
+      if (evt.type === "tool_call") {
+        const payload = evt.payload as unknown as ToolCallPayload;
+        toolCalls.set(payload.toolCallId, { seq: evt.seq, payload });
+      }
+      if (evt.type === "tool_result") {
+        const payload = evt.payload as unknown as ToolResultPayload;
+        toolResults.add(payload.toolCallId);
+        resultPayloads.set(String(payload.toolCallId ?? ""), payload);
+      }
     }
-    if (evt.type === "tool_result") {
-      const payload = evt.payload as unknown as ToolResultPayload;
-      toolResults.add(payload.toolCallId);
-    }
-  }
+  });
 
   // 第二遍：找出不完整的调用并修复
   for (const [toolCallId, { seq, payload }] of toolCalls) {
@@ -258,10 +266,7 @@ export function repairCrashedSession(sessionId: string): CrashRepairResult {
    * （它每次都跑，见 `agentic-loop.ts` 的 `repairCrashedSession(sessionId)` ✓）。
    */
   const orphanResults = new Map<string, ToolResultPayload>();
-  for (const evt of events) {
-    if (evt.type !== "tool_result") continue;
-    const payload = evt.payload as unknown as ToolResultPayload;
-    const id = String(payload.toolCallId ?? "");
+  for (const [id, payload] of resultPayloads) {
     if (!id) continue;
     if (!toolCalls.has(id)) orphanResults.set(id, payload);
   }

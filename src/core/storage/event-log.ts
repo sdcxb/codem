@@ -183,7 +183,15 @@ import { isValidEventType } from "./event-types";
 // 上述两个消费方不再经过它。
 
 /** 事件分页的页大小硬上限（与 Rust `EVENTS_PAGE_MAX_LIMIT`、`messages.page` 同一契约） */
-export const EVENTS_PAGE_MAX_LIMIT = 500;
+export { EVENTS_PAGE_MAX_LIMIT, forEachEventPage } from "./event-page-reader";
+export type {
+  ForEachEventPageOptions,
+  ForEachEventPageResult,
+} from "./event-page-reader";
+import {
+  EVENTS_PAGE_MAX_LIMIT as EVENTS_PAGE_LIMIT,
+  forEachEventPage,
+} from "./event-page-reader";
 
 /** 一页事件的读取参数 */
 export interface EventPageOptions {
@@ -522,24 +530,101 @@ export class EventLog {
    * @param projectUpTo 用"截至锚点的事件"计算快照载荷（保持 storage 层不反向依赖 projection）
    * @returns 删除的事件数与快照 seq
    */
-  compactWithSnapshot(
+  async compactWithSnapshot(
     sessionId: string,
-    projectUpTo: (events: SessionEvent[]) => Record<string, unknown>,
+    projectUpTo: (
+      events: AsyncIterable<SessionEvent>,
+    ) => Promise<Record<string, unknown>> | Record<string, unknown>,
     opts: { keepEvents?: number } = {},
-  ): { removedEvents: number; snapshotSeq: number } {
-    const events = this.readAll(sessionId);
-    if (events.length === 0) return { removedEvents: 0, snapshotSeq: 0 };
+  ): Promise<{ removedEvents: number; snapshotSeq: number }> {
+    /**
+     * ## 2026-12 事件读收口：压缩不再 `readAll`
+     *
+     * 压缩需要"截至锚点的事件投影"与"锚点之后要保留的事件"。两者都能**逐页**得到：
+     * 1. `events.page` 的 `total` 是整会话 COUNT（一条事件都不读）⇒ 锚点下标可直接算出；
+     * 2. 一遍分页只收集**投影前缀**（交给调用方的 async iterable，逐条喂它的累积器）
+     *    与**镜像需要保留的集合**（`session_meta` + 尾部事件）；内存 O(page + 尾部)。
+     *
+     * `projectUpTo` 因此从"数组 → payload"改为"异步事件流 → payload"：调用方不再被
+     * 要求先拿一个整会话数组，聚合状态由它自己累积（`projectFromEvents` 仍是纯函数，
+     * 需要数组的测试可以自己收集，但生产路径不会 materialize）。
+     */
+    const probe = await this.readPage(sessionId, { limit: 1 });
+    const total = probe.total;
+    if (total === 0) return { removedEvents: 0, snapshotSeq: 0 };
 
     const keepEvents = Math.max(0, opts.keepEvents ?? 0);
-    const cutoffIndex = events.length - keepEvents; // 锚点之后的事件要保留
+    const cutoffIndex = total - keepEvents; // 锚点之后的事件要保留
     if (cutoffIndex <= 0) return { removedEvents: 0, snapshotSeq: 0 };
-    const anchor = events[cutoffIndex - 1];
 
-    // 快照载荷 = 锚点及其之前所有事件的投影结果
-    const payload = projectUpTo(events.slice(0, cutoffIndex));
+    let anchor: SessionEvent | null = null;
+    let anchorSeqNum = NaN;
+    let maxSeq = 0;
+    let hasNonMetaAboveAnchor = false;
+    const metaEvents: SessionEvent[] = [];
+    const tailEvents: SessionEvent[] = [];
+    let index = 0;
+    await forEachEventPage(sessionId, (items) => {
+      for (const evt of items) {
+        const seq = Number(evt.seq);
+        if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        if (evt.type === "session_meta") metaEvents.push(evt);
+        if (index === cutoffIndex - 1) {
+          anchor = evt;
+          anchorSeqNum = seq;
+        }
+        if (index >= cutoffIndex) {
+          tailEvents.push(evt);
+          if (Number.isFinite(seq) && seq > anchorSeqNum && evt.type !== "session_meta") {
+            hasNonMetaAboveAnchor = true;
+          }
+        }
+        index += 1;
+      }
+    });
+    if (!anchor) return { removedEvents: 0, snapshotSeq: 0 };
+    const anchorEvent = anchor as SessionEvent;
+    const firstKept = tailEvents[0];
+
+    /**
+     * 快照载荷 = 锚点及其之前所有事件的投影结果。
+     *
+     * 这里返回的 async iterable **只消费前缀**（到锚点为止）；投影状态由调用方累积，
+     * 本函数不保留任何前缀事件数组。
+     */
+    const log = this;
+    const prefixEvents = async function* (): AsyncGenerator<SessionEvent> {
+      let seen = 0;
+      let cursor: number | undefined;
+      for (;;) {
+        const page = await log.readPage(sessionId, {
+          limit: EVENTS_PAGE_LIMIT,
+          ...(cursor === undefined ? {} : { afterSeq: cursor }),
+        });
+        for (const evt of page.items) {
+          if (seen >= cutoffIndex) return;
+          seen += 1;
+          yield evt;
+        }
+        if (!page.hasMore || page.items.length === 0) return;
+        const next = page.nextAfterSeq ?? page.items[page.items.length - 1].seq;
+        if (
+          typeof next !== "number" ||
+          !Number.isFinite(next) ||
+          (cursor !== undefined && next <= cursor)
+        ) {
+          throw new EventReadError(
+            "contract",
+            `events.page 游标没有推进（prefix，afterSeq=${String(cursor)}）`,
+          );
+        }
+        cursor = next;
+      }
+    };
+    const payload = await projectUpTo(prefixEvents());
     const payloadStr = JSON.stringify({
       ...payload,
-      atSeq: anchor.seq,
+      atSeq: anchorEvent.seq,
       compactedAt: Date.now(),
       coveredEvents: cutoffIndex,
     });
@@ -556,7 +641,7 @@ export class EventLog {
      */
     const routed = rustEventPort(sessionId);
     if (routed) {
-      const anchorSeq = anchor.seq;
+      const anchorSeq = anchorEvent.seq;
       const now = Date.now();
       /**
        * ## `cutoff_seq` 怎么算（第 20 轮，真引擎取证——这是 B-2 的真 bug）
@@ -602,19 +687,15 @@ export class EventLog {
        * 而 `seq < 81` 会把锚点之后的一切都删掉。所以这里一律先 `Number()`。
        */
       const anchorNum = Number(anchorSeq);
-      const seqNumbers = events.map((e) => Number(e.seq)).filter((n) => Number.isFinite(n));
-      const maxSeq = seqNumbers.length > 0 ? Math.max(...seqNumbers) : anchorNum;
-      const firstKept = events[cutoffIndex];
       /**
        * **无尾部时的守卫**：锚点若不是最高位事件，说明镜像里的 seq 非单调
-       * （正常路径下 `readAll` 按 seq 排序返回、`appendLocal` 的本地占位也大于水位，
+       * （正常路径下事件按 seq 升序返回、`appendLocal` 的本地占位也大于水位，
        * 所以这条分支在产品里不可达）。此时 `cutoff_seq = anchorNum` 仍会**留下**锚点之上
        * 那些非 meta 行（`seq >= cutoff_seq`），而镜像按下标把它们剔了 —— 两边不一致。
        * 与其静默产生分歧，不如**不落库**并如实上报：权威侧保持原样，代价只是"这次没省空间"。
+       *
+       * （这两个值在分页元数据遍历时已经算好，不保留事件数组。）
        */
-      const hasNonMetaAboveAnchor = events.some(
-        (e, i) => i > cutoffIndex - 1 && Number(e.seq) > anchorNum && e.type !== "session_meta",
-      );
       let cutoffSeq: number;
       if (firstKept !== undefined) {
         cutoffSeq = Number(firstKept.seq);
@@ -636,26 +717,40 @@ export class EventLog {
        * 那个集合**不含锚点自己**（锚点下标是 `cutoffIndex - 1`），于是"镜像留下的"里
        * 从来没有快照：SNAP-1/2/3 在假端口变严格之后立刻红（`readAll` 里看不到 `session_snapshot`）。
        * 现在按引擎规则取：`seq >= cutoff_seq` ∪ `session_meta` —— 锚点（秒=快照）自然在其中。
+       * 分页遍历时已经只收集了这两类事件（`metaEvents` + `tailEvents`），内存 O(meta + keepEvents)。
        */
-      const replaced = events
-        .filter((e) => Number(e.seq) >= cutoffSeq || e.type === "session_meta")
-        .map((e) =>
-          Number(e.seq) === anchorNum
-            ? {
-                seq: anchorNum,
-                sessionId,
-                type: "session_snapshot",
-                payload: payloadStr,
-                timestamp: now,
-              }
-            : {
-                seq: Number(e.seq),
-                sessionId,
-                type: String(e.type),
-                payload: JSON.stringify(e.payload ?? {}),
-                timestamp: e.timestamp,
-              },
-        );
+      /**
+       * `metaEvents` 与 `tailEvents` 可能重叠（尾部里也有 session_meta）⇒ 按 seq 去重，
+       * 与原 `events.filter` 的"每条事件只出现一次"语义一致。快照占用锚点 seq 的替换
+       * 在去重前完成（同一条只保留快照版本）。
+       */
+      const replacedBySeq = new Map<number, {
+        seq: number;
+        sessionId: string;
+        type: string;
+        payload: string;
+        timestamp: number;
+      }>();
+      for (const item of [...metaEvents, ...tailEvents].map((e) =>
+        Number(e.seq) === anchorNum
+          ? {
+              seq: anchorNum,
+              sessionId,
+              type: "session_snapshot",
+              payload: payloadStr,
+              timestamp: now,
+            }
+          : {
+              seq: Number(e.seq),
+              sessionId,
+              type: String(e.type),
+              payload: JSON.stringify(e.payload ?? {}),
+              timestamp: e.timestamp,
+            },
+      )) {
+        replacedBySeq.set(item.seq, item);
+      }
+      const replaced = [...replacedBySeq.values()];
       /**
        * 锚点若本身就是 `session_meta`（它在 filter 里被保留、但不是快照位置），要单独补上快照。
        * 用 `Number()` 比较：`seq` 从镜像读回来时可能是字符串，`===` 会漏判。
@@ -670,7 +765,7 @@ export class EventLog {
         });
       }
       replaced.sort((a, b) => a.seq - b.seq);
-      const removedEvents = Math.max(0, events.length - replaced.length);
+      const removedEvents = Math.max(0, total - replaced.length);
       /**
        * ## ⚠️ 顺序：**先"写穿"（引擎那两条 SQL），再刷镜像**
        *
@@ -701,7 +796,7 @@ export class EventLog {
       new Error("端口未接手（该域镜像未注册或未就绪）"),
       "事件压缩未落库（端口侧事件通道不可用）",
     );
-    return { removedEvents: 0, snapshotSeq: anchor.seq };
+    return { removedEvents: 0, snapshotSeq: anchorEvent.seq };
   }
 
   /**
@@ -777,10 +872,10 @@ export class EventLog {
       throw new EventReadError("contract", "readPage 需要非空 sessionId");
     }
     const limit = Number(opts?.limit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > EVENTS_PAGE_MAX_LIMIT) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > EVENTS_PAGE_LIMIT) {
       throw new EventReadError(
         "contract",
-        `limit 必须是 1..=${EVENTS_PAGE_MAX_LIMIT} 的整数（收到 ${String(opts?.limit)}）`,
+        `limit 必须是 1..=${EVENTS_PAGE_LIMIT} 的整数（收到 ${String(opts?.limit)}）`,
       );
     }
     const afterSeq = opts.afterSeq === undefined ? undefined : Number(opts.afterSeq);
@@ -960,61 +1055,55 @@ export class EventLog {
    * Fork: copy events from one session to another.
    * Used for session forking — the new session starts with a copy of the source session's events.
    */
-  forkSession(sourceSessionId: string, targetSessionId: string): number {
-    const events = this.readAll(sourceSessionId);
-    if (events.length === 0) {
-      /**
-       * 源会话读不到任何事件：**两种原因必须分开**。
-       *
-       * - 源会话本来就是空的（正常）→ 什么都不上报（否则每 fork 一次空会话就误报一次失败）；
-       * - **端口根本没接手**（未注册 / 不是 rust）→ 这是 A 态，即本批删掉的那条路：
-       *   `readAll` 已不再回退旧库，所以"读不到"就是"这次 fork 拿不到数据"，
-       *   如实上报（**不允许**静默返回 0 让调用方以为"源会话是空的"）。
-       *
-       * 中间态（端口在 rust、但源会话镜像还没加载完）**保持原样**：`readAll` 会顺带
-       * 触发惰性加载，下一次调用即成；这里不额外上报，避免"仓库里有数据却报失败"的误报
-       * （那是 B 态语义，不属于本批要删的 A 态）。
-       */
-      if (!hasStoragePort()) {
-        reportPersistFailure(
-          "eventLog.forkSession",
-          new Error("端口未接手（该域镜像未注册或未就绪）"),
-          "会话事件未复制（fork 未生效：源会话事件读不到）",
-        );
-      }
+  async forkSession(sourceSessionId: string, targetSessionId: string): Promise<number> {
+    /**
+     * 2026-12 事件读收口：fork 不再 `readAll` 源会话。
+     *
+     * 先读一页拿 `total`（COUNT，一条事件都不保留）区分"源会话为空"与"端口没接手"；
+     * 然后逐页 `appendLocal` + `appendEventBatchAsync`，每页 500 条，内存 O(page)。
+     */
+    let total: number;
+    try {
+      total = (await this.readPage(sourceSessionId, { limit: 1 })).total;
+    } catch (e) {
+      reportPersistFailure(
+        "eventLog.forkSession",
+        e instanceof Error ? e : new Error(String(e)),
+        "会话事件未复制（fork 未生效：源会话事件读不到）",
+      );
+      return 0;
+    }
+    if (total === 0) return 0;
+
+    // 两端端口都在才走镜像（fork 会同时写源与目标两侧的镜像状态）
+    const srcOk = rustEventPort(sourceSessionId) !== null;
+    const dstPort = rustEventPort(targetSessionId);
+    if (!srcOk || !dstPort) {
+      reportPersistFailure(
+        "eventLog.forkSession",
+        new Error("端口未接手（该域镜像未注册或未就绪）"),
+        "会话事件未复制（fork 未生效）",
+      );
       return 0;
     }
 
-    // 两端都已加载完才走镜像（fork 会同时写源与目标两侧的镜像状态）
-    const srcOk = rustEventPort(sourceSessionId) !== null;
-    const dstPort = rustEventPort(targetSessionId);
-    if (srcOk && dstPort) {
-      const timestamp = Date.now();
-      const prepared = events.map((evt) => {
+    const timestamp = Date.now();
+    let copied = 0;
+    await forEachEventPage(sourceSessionId, (items) => {
+      const prepared = items.map((evt) => {
         const payloadStr = JSON.stringify(evt.payload);
-        const placeholder = dstPort.events.appendLocal(targetSessionId, String(evt.type), payloadStr, timestamp);
+        const placeholder = dstPort.events.appendLocal(
+          targetSessionId,
+          String(evt.type),
+          payloadStr,
+          timestamp,
+        );
         return { type: String(evt.type), payload: payloadStr, timestamp, placeholderSeq: placeholder.seq };
       });
       dstPort.appendEventBatchAsync(targetSessionId, prepared);
-      return prepared.length;
-    }
-
-    /**
-     * **端口没接手（源或目标任一侧不可用）→ 如实上报，返回 0。**
-     *
-     * 返回 `0` 与原来门控那句 `if (!shouldFallbackToLegacy()) return 0;` 语义一致，
-     * 但**多了一次失败上报**：`0` 既可以读成"源会话本来就没有事件"，
-     * 也可以读成"这次没拷贝成功"，只有上报能把后者说出来（不然就是 B 类假成功）。
-     *
-     * 旧库的 `BEGIN/INSERT/COMMIT` + `persistDatabase()` 已在 L4 收尾时删除
-     * （写进旧库而读走镜像 = 本进程内读写分裂，且 rust 模式下旧库刻意不存在）。
-     */
-    reportPersistFailure(
-      "eventLog.forkSession",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
-      "会话事件未复制（fork 未生效）",
-    );
-    return 0;
+      copied += prepared.length;
+    });
+    return copied;
   }
 }
 

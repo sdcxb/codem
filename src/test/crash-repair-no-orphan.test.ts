@@ -73,7 +73,7 @@ function orphans(events: Array<{ type: string; payload: Record<string, unknown> 
 }
 
 describe("第 164 波：崩溃修复不许产出孤儿 tool_result", () => {
-  it("ORPH-1: 只给'有调用没结果'的那个补结果，且修完之后一个孤儿都没有", () => {
+  it("ORPH-1: 只给'有调用没结果'的那个补结果，且修完之后一个孤儿都没有", async () => {
     log = makeLog([
       /** ① 完整的一对 ✓ */
       { type: "tool_call", payload: { toolCallId: "call-A", messageId: "m1", tool: "read", status: "completed" } },
@@ -82,7 +82,7 @@ describe("第 164 波：崩溃修复不许产出孤儿 tool_result", () => {
       { type: "tool_call", payload: { toolCallId: "call-B", messageId: "m1", tool: "bash", status: "running" } },
     ]);
 
-    const result = repairCrashedSession("s1");
+    const result = await repairCrashedSession("s1");
     const events = log.__events();
 
     expect(result.repairs.length, "应当只修那一个不完整的调用").toBe(1);
@@ -98,7 +98,7 @@ describe("第 164 波：崩溃修复不许产出孤儿 tool_result", () => {
     ).toBe(1);
   });
 
-  it("ORPH-2: 反方向的缺口（有结果没调用）也要被修好，而且**幂等**（第 170 波 ✓）", () => {
+  it("ORPH-2: 反方向的缺口（有结果没调用）也要被修好，而且**幂等**（第 170 波 ✓）", async () => {
     /**
      * 用户每次维护都被报一次的那处存量 ✗：
      * `tool_result at seq 13835 references unknown toolCallId: call_00_…` ✓
@@ -112,7 +112,7 @@ describe("第 164 波：崩溃修复不许产出孤儿 tool_result", () => {
       { type: "tool_result", payload: { toolCallId: "call-ORPHAN", messageId: "m9", status: "completed", result: "旧结果" } },
     ]);
 
-    const first = repairCrashedSession("s2");
+    const first = await repairCrashedSession("s2");
     expect(first.repairedCount, "应当补一条调用").toBe(1);
     expect(first.repairs[0].action).toBe("synthesized_call");
     let events = log.__events();
@@ -121,7 +121,7 @@ describe("第 164 波：崩溃修复不许产出孤儿 tool_result", () => {
     expect(recovered.length, "补出来的调用必须**明确标记** recovered ✓（不冒充原始记录 ✗）").toBe(1);
 
     /** ② 幂等：再跑一遍不许再补 ✓ */
-    const second = repairCrashedSession("s2");
+    const second = await repairCrashedSession("s2");
     events = log.__events();
     expect(second.repairedCount, "第二遍不该再补（已有配对 ✓）").toBe(0);
     expect(

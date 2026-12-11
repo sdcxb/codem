@@ -194,6 +194,14 @@ describe("`hidden` 按数字判、且四处同源（第 184 波存储审计 S2�
     );
     expect(msgSrc, "读侧（logMirrorMessage）必须用共用判定").toMatch(/hiddenFlagOf\(rec\)/);
     expect(msgSrc, "合并防线必须用共用判定（且区分裁剪）").toMatch(/isCompressedHidden\(rec\)/);
-    expect(bridgeSrc, "重建侧必须用共用判定").toMatch(/hidden:\s*hiddenFlagOf\(rec\)/);
+    /*
+     * R3：重建的写参从 bridge 挪到了 `message.ts::indexParamsFromLogRecord`
+     * （逐会话流式重建的同一份参数构造）。判据跟着实现走，但守的是同一件事：
+     * **重建侧必须使用共用判定**，不能自己写一份 `hidden ?? 0`。
+     */
+    expect(msgSrc, "重建侧（indexParamsFromLogRecord）必须用共用判定").toMatch(/hidden:\s*hiddenFlagOf\(rec\)/);
+    expect(bridgeSrc, "重建必须走流式逐条写（共用判定在 indexParamsFromLogRecord 里）").toMatch(
+      /rebuildSessionIndexFromLog\(/,
+    );
   });
 });

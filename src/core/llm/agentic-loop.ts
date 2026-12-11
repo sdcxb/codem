@@ -2641,7 +2641,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     // R3-3.4: Crash repair — fix incomplete tool calls from previous session
     try {
       const { repairCrashedSession } = await import("./compaction-control");
-      const repairResult = repairCrashedSession(sessionId);
+      const repairResult = await repairCrashedSession(sessionId);
       if (repairResult.repairedCount > 0) {
         console.log(`[AgenticLoop.run] Crash repair: fixed ${repairResult.repairedCount} incomplete tool calls`);
       }
@@ -3385,7 +3385,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       // 原实现（`sysMsg.content += ...`）因为 ① 的判据错误从来没生效过；现在它真的
       // 会到达模型，但仍不碰前缀 —— 前缀稳定性是这条缺陷的核心判据。
       const { getSurfaceManager } = await import("./surface-manager");
-      const surfaceNotice = getSurfaceManager().buildSurfaceNotice(sessionId);
+      const surfaceNotice = await getSurfaceManager().buildSurfaceNotice(sessionId);
       if (surfaceNotice) {
         trailingTurnContext += (trailingTurnContext ? "\n" : "") + surfaceNotice;
       }

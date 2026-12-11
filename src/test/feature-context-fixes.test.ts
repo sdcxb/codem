@@ -85,6 +85,7 @@ import {
   deleteMessagesByIds,
   copyMessageToSession,
   __resetTextEventFingerprints,
+  __flushDeferredEventWritesForTests,
 } from "../core/storage/message";
 import { getEventLog } from "../core/storage/event-log";
 import { getEventProjection } from "../core/storage/event-projection";
@@ -216,11 +217,12 @@ afterEach(() => {
 // ======================================================================
 
 describe("FC-D0：主聊天事件双写（P0-D0）", () => {
-  it("FC-D0a: 用户消息写 user_message；助手定稿写一条 assistant_text（内容=定稿正文），流式中间态一条都不写", () => {
+  it("FC-D0a: 用户消息写 user_message；助手定稿写一条 assistant_text（内容=定稿正文），流式中间态一条都不写", async () => {
     const S = sid("d0a");
     seedSession(S);
 
     createMessage({ id: "u1", role: "user", content: "帮我看一下 A 文件", timestamp: 1, status: "done" }, S);
+    await __flushDeferredEventWritesForTests(S);
     const userEvents = eventsOf(S).filter((e) => e.event_type === "user_message");
     expect(userEvents, "主聊天的 user_message 必须真的写进事件日志（改前恒为 0 条）").toHaveLength(1);
     expect(JSON.parse(String(userEvents[0].payload))).toEqual({
@@ -243,6 +245,7 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
       { id: "a1", role: "assistant", content: "这个文件里有一个未处理的错误分支。", timestamp: 2, status: "done" },
       S,
     );
+    await __flushDeferredEventWritesForTests(S);
     const assistantEvents = eventsOf(S).filter((e) => e.event_type === "assistant_text");
     expect(assistantEvents, "定稿恰好写一条").toHaveLength(1);
     expect(JSON.parse(String(assistantEvents[0].payload))).toMatchObject({
@@ -251,21 +254,23 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
     });
   });
 
-  it("FC-D0b: 同一份定稿正文反复落库不再增行；正文被改写才补一条（投影后写者胜）", () => {
+  it("FC-D0b: 同一份定稿正文反复落库不再增行；正文被改写才补一条（投影后写者胜）", async () => {
     const S = sid("d0b");
     seedSession(S);
     const final = { id: "a2", role: "assistant" as const, content: "完成：已修复 3 处", timestamp: 5, status: "done" as const };
     createMessage(final, S);
     createMessage(final, S); // saveMessages 再次全量写一遍（指纹相同）
     createMessage({ ...final }, S);
+    await __flushDeferredEventWritesForTests(S);
     expect(eventsOf(S).filter((e) => e.event_type === "assistant_text")).toHaveLength(1);
 
     // 正文被改写（纠错回写 / 编辑重发）→ 补一条，投影取最新
     createMessage({ ...final, content: "完成：已修复 4 处" }, S);
+    await __flushDeferredEventWritesForTests(S);
     const list = eventsOf(S).filter((e) => e.event_type === "assistant_text");
     expect(list, "正文变了才补一条").toHaveLength(2);
     expect(JSON.parse(String(list[1].payload)).content).toBe("完成：已修复 4 处");
-    expect(getEventProjection().projectSurface(S).messages.find((m) => m.id === "a2")?.content).toBe(
+    expect((await getEventProjection().projectSurface(S)).messages.find((m) => m.id === "a2")?.content).toBe(
       "完成：已修复 4 处",
     );
   });
@@ -283,7 +288,7 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
    * 再落库同一份定稿正文：事件表**不得新增行**。
    * 反向对照（同一条用例里）：正文**真的被改写**时必须补一条 —— 去重不能把改写也吞掉。
    */
-  it("FC-D0d: 重载（内存指纹清空）后再落库同一份定稿正文，事件表不得新增行（O-29）", () => {
+  it("FC-D0d: 重载（内存指纹清空）后再落库同一份定稿正文，事件表不得新增行（O-29）", async () => {
     const S = sid("d0d");
     seedSession(S);
     const userMsg = { id: "u-reload", role: "user" as const, content: "重载前那条正文", timestamp: 11, status: "done" as const };
@@ -292,6 +297,7 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
 
     createMessage(userMsg, S);
     createMessage(assistantMsg, S);
+    await __flushDeferredEventWritesForTests(S);
     expect(countOf("user_message"), "首次落库写一条").toBe(1);
     expect(countOf("assistant_text"), "首次落库写一条").toBe(1);
 
@@ -300,30 +306,33 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
 
     createMessage(userMsg, S);
     createMessage(assistantMsg, S);
+    await __flushDeferredEventWritesForTests(S);
     expect(countOf("user_message"), "重载后重复落库同一份正文 ⇒ 不该新增事件行").toBe(1);
     expect(countOf("assistant_text"), "重载后重复落库同一份正文 ⇒ 不该新增事件行").toBe(1);
 
     /* 反向对照：正文真的被改写 ⇒ 必须补一条（持久判据只挡"同类型+同 id+同内容"） */
     createMessage({ ...assistantMsg, content: "重载后改写过的回复" }, S);
+    await __flushDeferredEventWritesForTests(S);
     expect(countOf("assistant_text"), "正文变了要补一条，去重不能把改写吞掉").toBe(2);
     const list = eventsOf(S).filter((e) => e.event_type === "assistant_text");
     expect(JSON.parse(String(list[1].payload)).content).toBe("重载后改写过的回复");
   });
 
-  it("FC-D0c: 消费方语义 —— 投影里的助手正文等于定稿正文，用户消息按 messageId 去重", () => {
+  it("FC-D0c: 消费方语义 —— 投影里的助手正文等于定稿正文，用户消息按 messageId 去重", async () => {
     const S = sid("d0c");    seedSession(S);
     createMessage({ id: "u9", role: "user", content: "问题", timestamp: 1, status: "done" }, S);
     createMessage({ id: "a9", role: "assistant", content: "", timestamp: 2, status: "streaming" }, S);
     createMessage({ id: "a9", role: "assistant", content: "答案", timestamp: 2, status: "done" }, S);
     // 再写一遍同一条用户消息（不同的写入路径，例如 fork 复制后的列表落库）
     createMessage({ id: "u9", role: "user", content: "问题", timestamp: 1, status: "done" }, S);
+    await __flushDeferredEventWritesForTests(S);
 
     expect(eventsOf(S).filter((e) => e.event_type === "user_message")).toHaveLength(1);
-    const surface = getEventProjection().projectSurface(S);
+    const surface = await getEventProjection().projectSurface(S);
     expect(surface.messages.map((m) => `${m.role}:${m.content}`)).toEqual(["user:问题", "assistant:答案"]);
   });
 
-  it("FC-D0d: 端口没接手时事件不会写，指纹不记账 ⇒ 端口恢复后仍能补写（不丢事件）", () => {
+  it("FC-D0d: 端口没接手时事件不会写，指纹不记账 ⇒ 端口恢复后仍能补写（不丢事件）", async () => {
     const S = sid("d0d");
     setStoragePort(null); // A 态：没有任何存储
     void getEventLog().append(S, "user_message", { messageId: "x", content: "y" });
@@ -332,6 +341,7 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
     seedSession(S2);
     createMessage({ id: "u2", role: "user", content: "端口回来了", timestamp: 1, status: "done" }, S2);
     createMessage({ id: "u2", role: "user", content: "端口回来了", timestamp: 1, status: "done" }, S2);
+    await __flushDeferredEventWritesForTests(S2);
     expect(eventsOf(S2).filter((e) => e.event_type === "user_message")).toHaveLength(1);
   });
 });
@@ -341,23 +351,24 @@ describe("FC-D0：主聊天事件双写（P0-D0）", () => {
 // ======================================================================
 
 describe("FC-D1：SurfaceNotice（P1-D1）", () => {
-  it("FC-D1a: 事件日志为空（含镜像未就绪）→ 不注入任何结论（返回空串，而不是 Context: 0 visible messages）", () => {
+  it("FC-D1a: 事件日志为空（含镜像未就绪）→ 不注入任何结论（返回空串，而不是 Context: 0 visible messages）", async () => {
     const S = sid("d1a");
     seedSession(S);
     // 有消息、但一条事件都没有（端口刚起来 / 事件域还没就绪 —— 正是真机常见形态）
     seedMessage({ id: "m1", role: "user", content: "你好", timestamp: 1, status: "done" }, S);
     expect(getEventLog().readAll(S)).toHaveLength(0);
     expect(
-      getSurfaceManager().buildSurfaceNotice(S),
+      await getSurfaceManager().buildSurfaceNotice(S),
       "空的读结果 = 我不知道，不是 0 条 —— 不能把假事实喂进系统提示词",
     ).toBe("");
   });
 
-  it("FC-D1b: 有事件时正常给出条数（注入是准确的）", () => {
+  it("FC-D1b: 有事件时正常给出条数（注入是准确的）", async () => {
     const S = sid("d1b");
     seedSession(S);
     createMessage({ id: "m1", role: "user", content: "你好", timestamp: 1, status: "done" }, S);
-    const notice = getSurfaceManager().buildSurfaceNotice(S);
+    await __flushDeferredEventWritesForTests(S);
+    const notice = await getSurfaceManager().buildSurfaceNotice(S);
     expect(notice).toContain("1 visible messages");
     expect(notice).toContain("total events");
   });
@@ -749,7 +760,7 @@ describe("FC-D3：分叉的字段继承与附件归属（P1-D3）", () => {
 // ======================================================================
 
 describe("FC-D6：分叉的事件与消息主键一致性（P2-D6）", () => {
-  it("FC-D6a: 子会话不继承源会话事件；子会话自己的事件全部指向子会话真实存在的消息", () => {
+  it("FC-D6a: 子会话不继承源会话事件；子会话自己的事件全部指向子会话真实存在的消息", async () => {
     const SRC = sid("d6a-src");
     useProjectStore.setState({ projects: [] as any, currentProject: null, sessions: [] });
     seedSession(SRC, "p1");
@@ -761,6 +772,7 @@ describe("FC-D6：分叉的事件与消息主键一致性（P2-D6）", () => {
     seedEvent(SRC, "session_meta", { action: "feedback_record" }, 3);
 
     const child = useProjectStore.getState().forkSession(SRC, 1, "Fork");
+    await __flushDeferredEventWritesForTests(child.id);
 
     const childEvents = eventsOf(child.id);
     expect(

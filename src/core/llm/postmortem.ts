@@ -15,7 +15,8 @@
  * 报告存储在 `~/.codem/postmortem/` 目录下。
  */
 
-import { getEventLog, whenSessionEventsLoaded } from "../storage/event-log";
+import { whenSessionEventsLoaded } from "../storage/event-log";
+import { forEachEventPage } from "../storage/event-page-reader";
 
 // ========== Types ==========
 
@@ -83,7 +84,6 @@ const inMemoryReports: PostmortemReport[] = [];
  * @returns 生成的报告（同时也尝试保存到文件，非关键路径失败不阻塞）
  */
 export async function generatePostmortem(sessionId: string, error: string): Promise<PostmortemReport> {
-  const eventLog = getEventLog();
   /**
    * ## 第 61 轮：**先等事件镜像就绪**，否则这份报告会写下一个假的原因
    *
@@ -102,36 +102,52 @@ export async function generatePostmortem(sessionId: string, error: string): Prom
    * 并明确写出"统计不完整"，而不是编一个原因。
    */
   const eventsReadable = await whenSessionEventsLoaded(sessionId);
-  const events = eventLog.readAll(sessionId);
 
-  // 事件摘要
-  const lastEvents = events
-    .slice(-MAX_EVENTS_IN_REPORT)
-    .map((evt) => ({
-      seq: evt.seq,
-      type: evt.type,
-      timestamp: evt.timestamp,
-      payloadPreview: JSON.stringify(evt.payload).slice(0, 200),
-    }));
-
-  // 工具调用统计
+  /**
+   * 2026-12 事件读收口：**逐页统计**，不再 `readAll`。
+   *
+   * 需要的输出全是聚合量：总数、最后 N 条摘要、工具统计、abort/compaction 是否出现、
+   * 未配对调用。单遍流式扫描只保留这些状态（lastEvents 是长度 20 的环形缓冲），
+   * 内存 O(page + 20)，不是 O(events)。
+   */
+  const lastEvents: PostmortemReport["eventSummary"]["lastEvents"] = [];
+  let totalEvents = 0;
   const toolBreakdown: Record<string, number> = {};
   let successfulCalls = 0;
   let failedCalls = 0;
+  let sawAbort = false;
+  let sawCompaction = false;
+  const pendingCalls = new Set<string>();
 
-  for (const evt of events) {
-    if (evt.type === "tool_call") {
-      const toolName = (evt.payload as any)?.tool as string;
-      if (toolName) {
-        toolBreakdown[toolName] = (toolBreakdown[toolName] || 0) + 1;
+  await forEachEventPage(sessionId, (items) => {
+    for (const evt of items) {
+      totalEvents += 1;
+      const preview = {
+        seq: evt.seq,
+        type: evt.type,
+        timestamp: evt.timestamp,
+        payloadPreview: JSON.stringify(evt.payload).slice(0, 200),
+      };
+      lastEvents.push(preview);
+      if (lastEvents.length > MAX_EVENTS_IN_REPORT) lastEvents.shift();
+
+      if (evt.type === "tool_call") {
+        const toolName = (evt.payload as any)?.tool as string;
+        if (toolName) {
+          toolBreakdown[toolName] = (toolBreakdown[toolName] || 0) + 1;
+        }
+        pendingCalls.add((evt.payload as any)?.toolCallId);
       }
+      if (evt.type === "tool_result") {
+        const status = (evt.payload as any)?.status as string;
+        if (status === "completed") successfulCalls++;
+        else if (status === "error") failedCalls++;
+        pendingCalls.delete((evt.payload as any)?.toolCallId);
+      }
+      if (evt.type === "abort") sawAbort = true;
+      if (evt.type === "compaction") sawCompaction = true;
     }
-    if (evt.type === "tool_result") {
-      const status = (evt.payload as any)?.status as string;
-      if (status === "completed") successfulCalls++;
-      else if (status === "error") failedCalls++;
-    }
-  }
+  });
 
   // 可能的原因分析
   const possibleCauses: string[] = [];
@@ -148,27 +164,17 @@ export async function generatePostmortem(sessionId: string, error: string): Prom
       "Event log was NOT readable when this report was generated (event index not loaded yet) — " +
         "event/tool statistics below are INCOMPLETE and MUST NOT be read as 'there were no events'",
     );
-  } else if (events.length === 0) {
+  } else if (totalEvents === 0) {
     possibleCauses.push("No events in session log — session may not have started properly");
   }
   if (failedCalls > 0) {
     possibleCauses.push(`${failedCalls} tool call(s) failed — check tool error messages`);
   }
-  if (events.some((e) => e.type === "abort")) {
+  if (sawAbort) {
     possibleCauses.push("Session was aborted — check if user cancelled or timeout occurred");
   }
-  if (events.some((e) => e.type === "compaction")) {
+  if (sawCompaction) {
     possibleCauses.push("Context compaction occurred — important context may have been lost");
-  }
-  // Check for unpaired tool calls
-  const pendingCalls = new Set<string>();
-  for (const evt of events) {
-    if (evt.type === "tool_call") {
-      pendingCalls.add((evt.payload as any)?.toolCallId);
-    }
-    if (evt.type === "tool_result") {
-      pendingCalls.delete((evt.payload as any)?.toolCallId);
-    }
   }
   if (pendingCalls.size > 0) {
     possibleCauses.push(`${pendingCalls.size} unpaired tool call(s) — session may have crashed mid-call`);
@@ -181,7 +187,7 @@ export async function generatePostmortem(sessionId: string, error: string): Prom
     error,
     eventsReadable,
     eventSummary: {
-      totalEvents: events.length,
+      totalEvents,
       lastEvents,
     },
     toolCallStats: {
