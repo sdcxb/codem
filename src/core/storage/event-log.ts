@@ -170,6 +170,103 @@ function emitToBus(event: SessionEvent): void {
 import type { SessionEvent, SessionEventType } from "./event-types";
 import { isValidEventType } from "./event-types";
 
+// ========== 有界事件读（2026-12：整会话 readAll 的引擎侧替代） ==========
+//
+// 事件读长期只有 `readAll` 一种形态：消费方（时间上下文、不变量审计）每轮/每次维护
+// 都要把**整个会话的事件**读进渲染进程再自己扫。事件 payload 里装着工具输出
+// （真机单条可达数百 KB），大会话上这是无界读 —— 而这两个消费方真正需要的只是
+// 「最大时间戳」与「逐页比对 id」。所以新增两条引擎侧命令：
+// - `events.page`：`after_seq` keyset 分页（严格 1..=500），回 rows + has_more + total；
+// - `events.latest`：只回 `MAX(timestamp)/MAX(seq)/COUNT`，**一行事件都不回**。
+//
+// `readAll` 保留给"确实需要整份事件"的显式聚合路径（投影 / 压缩 / fork）；
+// 上述两个消费方不再经过它。
+
+/** 事件分页的页大小硬上限（与 Rust `EVENTS_PAGE_MAX_LIMIT`、`messages.page` 同一契约） */
+export const EVENTS_PAGE_MAX_LIMIT = 500;
+
+/** 一页事件的读取参数 */
+export interface EventPageOptions {
+  /** 本页最多几条，**严格** 1..=500（没有"省略 = 全量"这种形态） */
+  limit: number;
+  /** keyset 游标：只取 `seq > afterSeq` 的行（开区间；省略 = 从头读） */
+  afterSeq?: number;
+}
+
+/** 一页事件（**只有这一页**；不含整会话数组） */
+export interface EventPage {
+  /** seq 升序的一页事件 */
+  items: SessionEvent[];
+  /** 是否还有更晚的事件（由引擎给，不靠"行数 == limit"猜） */
+  hasMore: boolean;
+  /** 本页最后一行的 seq（空页 → null）；下一页的 `afterSeq` */
+  nextAfterSeq: number | null;
+  /** 整个会话的事件行数（COUNT，不随游标变化） */
+  total: number;
+}
+
+/** 事件读的失败形状（与 `MessagePageError` 同构：**读不到 ≠ 没有**） */
+export class EventReadError extends Error {
+  constructor(
+    public readonly code: "no-port" | "unsupported" | "contract" | "read",
+    message: string,
+    public readonly detail?: unknown,
+  ) {
+    super(message);
+    this.name = "EventReadError";
+  }
+
+  static is(e: unknown): e is EventReadError {
+    return e instanceof EventReadError;
+  }
+}
+
+interface EventPageWire {
+  items?: unknown;
+  has_more?: unknown;
+  next_after_seq?: unknown;
+  total?: unknown;
+}
+
+interface EventLatestWire {
+  max_timestamp?: unknown;
+  max_seq?: unknown;
+  count?: unknown;
+}
+
+/**
+ * 取端口的 `data.command` 能力（**不碰镜像、不触发 ensureLoaded**）。
+ *
+ * 这是本组 API 与 `readAll` 的关键区别：镜像版的每次读都会经
+ * `rustEventPort(sessionId)` 把整会话装进内存；分页读必须绕开它。
+ */
+function eventCommandPort(): {
+  command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+} | null {
+  if (!hasStoragePort()) return null;
+  const data = getStoragePort().data as unknown as {
+    command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+  };
+  return typeof data?.command === "function"
+    ? (data as { command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T> })
+    : null;
+}
+
+/** 引擎失败 → `EventReadError`（`UNSUPPORTED` 必须是能力缺失，不许冒充"没有事件"） */
+function toEventReadError(e: unknown): EventReadError {
+  if (EventReadError.is(e)) return e;
+  const code = (e as { code?: unknown })?.code;
+  const text = e instanceof Error ? e.message : String(e);
+  if (code === "UNSUPPORTED" || /unsupported|未知命令|不支持|未实现|unknown command/i.test(text)) {
+    return new EventReadError(
+      "unsupported",
+      `存储引擎不支持事件分页读（这是能力缺失，不代表这个会话没有事件）：${text}`,
+      e,
+    );
+  }
+  return new EventReadError("read", `事件分页读失败：${text}`, e);
+}
+
 // ========== Schema ==========
 
 export const EVENT_SCHEMA = `
@@ -655,6 +752,144 @@ export class EventLog {
     if (mirror) return mirror.latestSeq(sessionId);
     // 端口没接手 → 0（"没有已知事件"），与原来门控那句 `return 0` 语义一致；旧库已移除
     return 0;
+  }
+
+  /**
+   * **读一页事件**（`events.page`，`after_seq` keyset 分页）。
+   *
+   * ## 为什么不是 `readAll().slice(...)`
+   *
+   * `readAll` 会把整会话事件装进渲染进程（并顺带触发镜像加载）；本方法直接走引擎分页，
+   * **不碰镜像、不触发 `ensureLoaded`**，只把这一页读过线。消费方（不变量审计）因此
+   * 可以在 2 万条会话上逐页比对而不 materialize 整份事件语料。
+   *
+   * ## 失败语义（读不到 ≠ 没有）
+   *
+   * - 端口未注册 → `EventReadError("no-port")`
+   * - 引擎不支持该命令 → `EventReadError("unsupported")`
+   * - limit/游标/返回形状不合契约 → `EventReadError("contract")`
+   * - 其它引擎失败 → `EventReadError("read")`
+   *
+   * 任何情况下都**不**回退到 `readAll`，也不返回空页冒充"到头了"。
+   */
+  async readPage(sessionId: string, opts: EventPageOptions): Promise<EventPage> {
+    if (typeof sessionId !== "string" || sessionId.length === 0) {
+      throw new EventReadError("contract", "readPage 需要非空 sessionId");
+    }
+    const limit = Number(opts?.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > EVENTS_PAGE_MAX_LIMIT) {
+      throw new EventReadError(
+        "contract",
+        `limit 必须是 1..=${EVENTS_PAGE_MAX_LIMIT} 的整数（收到 ${String(opts?.limit)}）`,
+      );
+    }
+    const afterSeq = opts.afterSeq === undefined ? undefined : Number(opts.afterSeq);
+    if (afterSeq !== undefined && (!Number.isSafeInteger(afterSeq) || afterSeq < 0)) {
+      throw new EventReadError("contract", `afterSeq 必须是 ≥ 0 的整数（收到 ${String(opts.afterSeq)}）`);
+    }
+    const data = eventCommandPort();
+    if (!data) {
+      throw new EventReadError(
+        "no-port",
+        "存储端口尚未注册（或缺少 data.command 能力）：事件分页读无法进行（这不代表这个会话没有事件）",
+      );
+    }
+    let wire: EventPageWire;
+    try {
+      wire = await data.command<EventPageWire>("events.page", {
+        session_id: sessionId,
+        limit,
+        ...(afterSeq === undefined ? {} : { after_seq: afterSeq }),
+      });
+    } catch (e) {
+      throw toEventReadError(e);
+    }
+    if (!wire || !Array.isArray(wire.items)) {
+      throw new EventReadError("contract", "events.page 未返回 items 数组（形状不合契约）");
+    }
+    const total = Number(wire.total);
+    if (!Number.isFinite(total) || total < 0) {
+      throw new EventReadError("contract", "events.page 未返回合法的 total（形状不合契约）");
+    }
+    if (typeof wire.has_more !== "boolean") {
+      throw new EventReadError("contract", "events.page 未返回合法的 has_more（形状不合契约）");
+    }
+    const items = (wire.items as Parameters<typeof toSessionEvent>[0][]).map(toSessionEvent);
+    const nextRaw = Number(wire.next_after_seq);
+    const nextAfterSeq = Number.isFinite(nextRaw)
+      ? nextRaw
+      : items.length > 0
+        ? items[items.length - 1].seq
+        : null;
+    return { items, hasMore: wire.has_more, nextAfterSeq, total };
+  }
+
+  /**
+   * **该会话最新一条（可过滤类型）事件的时间戳** —— 只回聚合，不回事件行。
+   *
+   * `time-context` 需要的只是"上一条模型可见消息的时间"，它原来 `readAll` 整会话扫尾部。
+   * 现在由引擎一条 `MAX(timestamp)` 回答；`eventTypes` 必须由调用方显式给出
+   * （否则工具/维护事件更晚的时间戳会把"上次活动"算得太近）。
+   *
+   * 返回 `null` 只在两种**明确**情况下发生：没有端口（没有引擎可问）、
+   * 或过滤范围内 `count === 0`（确实没有事件）。引擎报错会抛出，绝不折算成"没有"。
+   */
+  async latestTimestamp(sessionId: string, eventTypes?: readonly string[]): Promise<number | null> {
+    if (typeof sessionId !== "string" || sessionId.length === 0) {
+      throw new EventReadError("contract", "latestTimestamp 需要非空 sessionId");
+    }
+    let types: string[] | undefined;
+    if (eventTypes !== undefined) {
+      if (
+        !Array.isArray(eventTypes) ||
+        eventTypes.length === 0 ||
+        eventTypes.some((t) => typeof t !== "string" || t.length === 0)
+      ) {
+        throw new EventReadError("contract", "eventTypes 必须是非空字符串数组（省略即不过滤）");
+      }
+      types = [...eventTypes];
+    }
+    const data = eventCommandPort();
+    if (!data) return null;
+    let wire: EventLatestWire;
+    try {
+      wire = await data.command<EventLatestWire>("events.latest", {
+        session_id: sessionId,
+        ...(types === undefined ? {} : { event_types: types }),
+      });
+    } catch (e) {
+      throw toEventReadError(e);
+    }
+    const count = Number(wire?.count);
+    if (!Number.isFinite(count) || count <= 0) return null;
+    const ts = Number(wire?.max_timestamp);
+    return Number.isFinite(ts) ? ts : null;
+  }
+
+  /**
+   * 引擎侧事件计数（`events.count`）。
+   *
+   * 与同步的 `count()` 的区别：后者依赖镜像已加载（未加载 → 0，且会触发加载），
+   * 这里直接问引擎 —— 不 materialize 任何事件，也不把"读不到"当成 0。
+   * 端口缺失时返回 0（与 `count()` 的既有空结果语义一致）。
+   */
+  async countAsync(sessionId: string): Promise<number> {
+    if (typeof sessionId !== "string" || sessionId.length === 0) {
+      throw new EventReadError("contract", "countAsync 需要非空 sessionId");
+    }
+    const data = eventCommandPort();
+    if (!data) return 0;
+    let wire: { count?: unknown };
+    try {
+      wire = await data.command<{ count?: unknown }>("events.count", { session_id: sessionId });
+    } catch (e) {
+      throw toEventReadError(e);
+    }
+    const n = Number(wire?.count);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new EventReadError("contract", "events.count 未返回合法的 count（形状不合契约）");
+    }
+    return n;
   }
 
   /**

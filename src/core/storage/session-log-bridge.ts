@@ -14,6 +14,7 @@ import {
   rebuildSessionFts,
   sessionLogReadState,
   releaseSessionLogCache,
+  countIndexedMessages,
 } from "./message";
 import {
   backfillSessionLogBatch,
@@ -451,11 +452,28 @@ export async function backfillAllSessions(
     /** 每页最多几条（透传 `backfillSessionLogFromIndex`；默认 200） */
     pageLimit?: number;
     hydrateLogMirror?: boolean;
+    /**
+     * 维护对账时**已经数出来**的日志活消息数（会话 id → 条数）。
+     *
+     * 用途只有一个：判定"日志是否已经覆盖索引"（`logCount >= index.total`），
+     * 覆盖时**跳过**该会话的分页回填与 FTS 重建。500k 已回填会话如果照旧分页，
+     * 要为 2500 页 × (读 200 行 + 比对) 付一遍读放大，而实际**一行都不会追加** ——
+     * 真机实测投影 26.5 分钟。判定只在调用方提供了可信计数时生效
+     * （没提供 ⇒ 行为与旧实现完全一致，不做任何猜测）。
+     */
+    logCounts?: ReadonlyMap<string, number>;
   } = {},
 ): Promise<{
   backfilled: number;
   skippedUnreadable: number;
   deferredSessions: number;
+  /**
+   * 因**日志已覆盖索引**而跳过回填的会话数。
+   *
+   * 与"没做完"（`skippedUnreadable`）和"推迟"（`deferredSessions`）都不同：
+   * 这是"确实没有可回填的"，且判据可复述（日志唯一 id 数 ≥ 索引总行数）。
+   */
+  skippedCovered: number;
 }> {
   // 第 17 轮（L4）：原来的 `await initDatabase()` 已删 —— 它的唯一作用是"确保旧库存在"，
   // 而新架构下旧库刻意不加载（那次调用只会把 sql.js 拖进渲染进程）。
@@ -472,10 +490,12 @@ export async function backfillAllSessions(
     // 第 17 轮（L4）：旧库回退（`SELECT DISTINCT session_id FROM messages`）已删 ——
     // 镜像未就绪时如实跳过，下次维护重试（静默"回填 0 条"才是要避免的那种假正常）。
     console.warn("[SessionLog] sessions 域镜像未就绪，本次跳过回填（下次维护会重试）");
-    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0 };
+    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0, skippedCovered: 0 };
   }
   const allIds = [...new Set(fromPort.map((r) => String(r.id ?? "")).filter((id) => id.length > 0))].sort();
-  if (allIds.length === 0) return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0 };
+  if (allIds.length === 0) {
+    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0, skippedCovered: 0 };
+  }
 
   /**
    * ## 轮转窗口（2026-12 补：否则"推迟"会变成"永远不扫"）
@@ -518,8 +538,28 @@ export async function backfillAllSessions(
    */
   let total = 0;
   let skippedUnreadable = 0;
+  let skippedCovered = 0;
   for (const sessionId of sweep) {
     try {
+      /**
+       * ## 2026-12：日志已覆盖索引 ⇒ 这一轮**没有可回填的行**
+       *
+       * 判据：对账阶段数出的日志唯一 id 数 ≥ `messages.count.total`（含 hidden）。
+       * 与 `detectSessionsBehindLog` 的"索引行数 < 日志 id 数"是同一条集合语义的
+       * 两个方向：反向（索引有、日志缺）在"日志 id 数 ≥ 索引行数"时不可能成立。
+       *
+       * 覆盖时不做 `fts.rebuild` 也不分页 —— 两者都只会读完整会话再原样写回。
+       * 500k 已回填会话的分页投影是 26.5 分钟（真机），而追加数恒为 0。
+       * 没有可信计数（`logCounts` 未提供 / 读缓存失败）时退回旧行为，绝不猜。
+       */
+      const knownLogCount = opts.logCounts?.get(sessionId);
+      if (knownLogCount !== undefined && knownLogCount > 0) {
+        const counted = await countIndexedMessages(sessionId);
+        if (counted && counted.total > 0 && knownLogCount >= counted.total) {
+          skippedCovered += 1;
+          continue;
+        }
+      }
       // 索引与日志对齐（含孤儿清理与补齐）—— 与旧实现同一条顺序，失败时本会话本次视为没做完
       await rebuildSessionFts(sessionId);
       const result = await backfillSessionLogFromIndex(sessionId, {
@@ -536,6 +576,12 @@ export async function backfillAllSessions(
       console.warn(`[SessionLog] 会话 ${sessionId} 回填失败（本次没做完，下次维护重试）:`, e);
     }
   }
+  if (skippedCovered > 0) {
+    console.log(
+      `[SessionLog] ${skippedCovered} 个会话的日志已覆盖索引（日志唯一 id 数 ≥ 索引总行数）→` +
+        ` 跳过回填与 FTS 重建（没有一行可补；不读页、不扫第二遍日志）`,
+    );
+  }
   if (skippedUnreadable > 0) {
     reportPersistFailure(
       "sessionLog.backfill",
@@ -545,7 +591,7 @@ export async function backfillAllSessions(
         `权威日志缺行意味着索引损坏后这些会话无法完整重建；下次维护会重试`,
     );
   }
-  return { backfilled: total, skippedUnreadable, deferredSessions };
+  return { backfilled: total, skippedUnreadable, deferredSessions, skippedCovered };
 }
 
 /** 已存在日志文件的会话数（诊断用） */

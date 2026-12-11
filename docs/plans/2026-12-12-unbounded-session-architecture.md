@@ -102,22 +102,32 @@
 | P0 维护去整会话化 | 完成 | Rust `messages.trim_candidates` + `messages.trim`；50k 行 100×500 批；20k TS 零 `ensureLoaded/list`；trim 不再按大小跳过 |
 | P1 回填流式化 | 完成 | `backfillSessionLogFromIndex` 一页一 IPC；20k 行测试；删除 `MAX_BACKFILL_SESSION_MESSAGES`/`skippedOversized`；持久化 rotation cursor 覆盖全部会话 |
 | P2 Agent 上下文分页 | 完成 | `context-window.ts` 4M 字符预算；20k/50万条惰性分页；`buildMessages` 零整会话读 |
-| P3 内部读者分页 | 基本完成 | fork/thread-history/context-switch/memory-extraction/runtime-invariants/time-context/gateway snapshot 全部改页；20k 夹具断言零全量读 |
+| P3 内部读者分页 | 完成 | fork/thread-history/context-switch/memory-extraction/runtime-invariants/time-context/gateway snapshot/subagent parent window 全部改页；20k 夹具断言零全量读 |
 | P4 删除有损兜底 | 完成（消息路径） | 维护/回填/上下文不再有“超大就跳过/不可用”；镜像 64MiB/5000 行只作为显式缓存上限，不再是正常读的正确性前提 |
+| P5 事件日志 | 完成（消费路径） | `events.page`（keyset，1..500）+ `events.latest`（SQL MAX）；time-context 只读最大时间戳，runtime-invariants 流式分页；20k 事件测试 |
+| P6 日志镜像大文件 | 完成 | `readSessionLogTail` 从 EOF 反向读（1MB 起、16MB 硬预算，201MB 日志实测 1,048,576B / 7.4ms）；>64MiB 不再 failed，hydrate 返回尾部窗口 + 后台流式重建 |
+| P7 耐久事实 | 完成 | `message_log_durable` + `messages.mark_log_durable`；D2 摘要核验后单条 SQL 落 500k 标记（1.2s）；trim 不再建 id Set |
+| P8 单语句裁剪 | 完成 | `messages.trim_session`：一个写事务、一条 UPDATE、只回计数；100k 行 399ms（debug），500k 实测 90s 内裁 499,500 条 |
 | UI 默认亮色 | 完成 | 暖纸四层、828 阅读列、右栏卡片、16px composer；`light-v2-visual-contract` 25 条、`scan-ui` 0/0 |
 
 ### 最终验证
 
-- 全量：**1045 文件 / 10697 passed / 18 skipped**
-- Rust：**251 passed / 0 failed / 1 ignored**
-- `tsc --noEmit`：0
-- 全量 500k 安装版：renderer 402.9MB → 100 次 PageUp 后 434.3MB，宿主 85.7MB，无 OOM
-- 5M 安装版（上一版同路径）：renderer 317.3MB → 301.8MB，无 OOM
-- 亮色截图：`.preview-shot/light-final-real.png`（实机安装版）
+- 全量：**1053 文件 / 10732 passed / 18 skipped**
+- Rust：**270 passed / 0 failed / 1 ignored**
+- `tsc --noEmit`：0；上报点 324/324
+- 500k 单会话（安装版，201MB JSONL）：
+  - 打开/选择会话：无 34.8s 阻塞；100 次 PageUp 后 renderer **506.2MB**，宿主 91.8MB，无 OOM
+  - 耐久自举：500,000 条在 60s 内完成（摘要核验 + 单条 SQL）
+  - 裁剪：**499,500 条在 90s 内完成**（`messages.trim_session` 单语句）
+  - 主对话仍按 200 条窗口虚拟化；完整历史走 FullHistory 分页（100 次 PageUp 在窗口尽头是 no-op，不是数据丢失）
+- 500k 库（非单会话）：renderer 416MB → 100 次 PageUp 后 464MB，宿主 87MB
+- 亮色截图：`.preview-shot/light-final-root.png`（实机安装版）
 
 ### 仍存的非消息路径
 
-- `time-context` / `runtime-invariants` 仍读 `getEventLog().readAll(sessionId)`（**事件日志**，不是消息正文）。事件日志的引擎侧分页/最大时间戳是下一阶段；它不影响消息分页与维护。
-- `durableMessageIds` 仍构造 id-only Set（无正文，O(N) ids）；可后续下沉引擎。
+- `getEventLog().readAll(sessionId)` 仍存在于少数**显式整事件聚合**（postmortem / session-search / event-projection / feedback 等）；不在会话打开、发送、维护热路径。消费热路径（time-context/runtime-invariants）已改分页。
+- 事件日志全量聚合的下一步是逐一把这些工具改 `events.page`；它们不读消息正文，也不影响本次“任意大消息会话可读/可维护”的结论。
 - fork/导出这类显式全量语义已改页，但调用方仍可能聚合结果；这是“用户明确要全量”的场景，不是 UI/发送热路径。
+- 批量 trim 路径不回传 500k ids，因此进程内日志镜像不会即时同步 `trimmed`；下一次整会话加载会与引擎对齐（引擎是权威）。
+
 

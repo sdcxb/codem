@@ -54,6 +54,39 @@ pub fn req_i64(v: &Value, key: &str) -> DbResult<i64> {
     opt_i64(v, key)?.ok_or_else(|| DbError::missing(key))
 }
 
+/// 取可选的字符串数组（严格：出现即必须是非空字符串数组；`null` 视为未提供）。
+///
+/// 用途：`events.latest` 的 `event_types` 过滤。类型不对就报错 ——
+/// 静默忽略过滤条件会让调用方拿到"全类型最大值"却以为拿到了子集最大值
+/// （时间上下文就会因此把工具/维护事件的时间当成"上一条消息"的时间）。
+pub fn opt_text_list(v: &Value, key: &str) -> DbResult<Option<Vec<String>>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    other => {
+                        return Err(DbError::invalid(
+                            key,
+                            format!("第 {i} 项期望字符串，收到 {other}"),
+                        ))
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(DbError::invalid(key, "不能为空数组（省略即不过滤）"));
+            }
+            Ok(Some(out))
+        }
+        Some(other) => Err(DbError::invalid(
+            key,
+            format!("期望字符串数组，收到 {other}"),
+        )),
+    }
+}
+
 pub fn limit_of(v: &Value) -> DbResult<usize> {
     let raw = opt_i64(v, "limit")?.unwrap_or(100);
     if raw < 1 {
@@ -294,6 +327,20 @@ pub fn events_append_batch(engine: &Engine, p: &Value) -> DbResult<Value> {
     })
 }
 
+/// 事件行的列 → 值映射（`events.list` / `events.page` 共用**一份**）。
+///
+/// 抽成函数的理由与 `MESSAGE_SELECT` 相同：两条读路径各写一份 JSON 形状，
+/// 迟早会出现"一条命令多返回/少返回一列"而调用方只对其中一条写了断言。
+fn event_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "seq": r.get::<_, i64>(0)?,
+        "session_id": r.get::<_, String>(1)?,
+        "type": r.get::<_, String>(2)?,
+        "payload": r.get::<_, String>(3)?,
+        "timestamp": r.get::<_, i64>(4)?,
+    }))
+}
+
 /// 读事件（分页；`from_seq` 用于"从某个水位之后读"，回放与增量同步都靠它）
 pub fn events_list(engine: &Engine, p: &Value) -> DbResult<Value> {
     let session_id = req_text(p, "session_id")?;
@@ -334,15 +381,7 @@ pub fn events_list(engine: &Engine, p: &Value) -> DbResult<Value> {
 
         let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                Ok(json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "session_id": r.get::<_, String>(1)?,
-                    "type": r.get::<_, String>(2)?,
-                    "payload": r.get::<_, String>(3)?,
-                    "timestamp": r.get::<_, i64>(4)?,
-                }))
-            })
+            .query_map(rusqlite::params_from_iter(vals.iter()), event_row)
             .map_err(DbError::from)?;
         let mut items = Vec::new();
         for r in rows {
@@ -353,6 +392,159 @@ pub fn events_list(engine: &Engine, p: &Value) -> DbResult<Value> {
             items.truncate(limit);
         }
         Ok(json!({ "items": items, "has_more": has_more, "next_cursor": Value::Null }))
+    })
+}
+
+/// `events.page` 的 `limit` 硬上限（与 `messages.page` 同一契约：1..=500）。
+///
+/// 与 `MAX_ROWS_PER_QUERY`（5000）分开：分页 API 的上限是**契约**，
+/// 调用方按它决定"翻多少轮"，不该被松紧不同的夹取悄悄改变。
+const EVENTS_PAGE_MAX_LIMIT: i64 = 500;
+
+/// 事件的最新时间戳/水位（**只回聚合，不回事件行**）。
+///
+/// ## 为什么需要它
+///
+/// `time-context` 每轮都要回答"距上一条模型可见消息过了多久"。它原来用
+/// `readAll(sessionId)` 把**整会话事件**读进内存再从尾部扫 —— 大会话上这是每轮一次
+/// 无界读（事件 payload 里还有工具输出，单条可达数百 KB）。
+/// 这里用一次 `MAX(timestamp)` 聚合回答同一个问题：引擎侧内存 O(1)、返回 O(1)。
+///
+/// ## 参数
+///
+/// - `session_id`：必填；
+/// - `event_types`：可选（非空字符串数组）。给了就只在这些类型上取最大值 ——
+///   `time-context` 必须显式给 `["user_message","assistant_text","tool_result"]`，
+///   否则 `tool_call` / `session_meta` / 维护事件的更晚时间戳会把"上次活动"算错。
+///
+/// ## 返回
+///
+/// `{ max_timestamp, max_seq, count }`：
+/// - `max_timestamp`：过滤范围内的最大时间戳；没有事件 → `null`（**不是 0**：
+///   0 是一个合法时间戳，用它表示"没有"会把 1970 年的事件和空会话混为一谈）；
+/// - `max_seq`：过滤范围内的最大 seq（会话内水位；没有事件 → 0）；
+/// - `count`：过滤范围内的行数（调用方据此区分"空"与"读不到"）。
+///
+/// ⚠️ `max_timestamp` 与 `max_seq` 是**两条独立聚合**，可能来自不同的行：
+/// 时间戳允许由调用方写入（`events.append` 的 `timestamp` 参数），seq 才是插入顺序。
+/// 需要"最新那条的 seq 与时间戳"时不能用它。
+pub fn events_latest(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let event_types = opt_text_list(p, "event_types")?;
+    engine.with_conn(|conn| {
+        let mut sql = String::from(
+            "SELECT MAX(timestamp), MAX(seq), COUNT(*) FROM session_events WHERE session_id = ?1",
+        );
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id)];
+        if let Some(types) = &event_types {
+            let mut marks = Vec::with_capacity(types.len());
+            for t in types {
+                vals.push(SqlValue::Text(t.clone()));
+                marks.push(format!("?{}", vals.len()));
+            }
+            sql.push_str(&format!(" AND event_type IN ({})", marks.join(",")));
+        }
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let (max_timestamp, max_seq, count): (Option<i64>, Option<i64>, i64) = stmt
+            .query_row(params_from_iter(vals.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(DbError::from)?;
+        Ok(json!({
+            "max_timestamp": max_timestamp,
+            "max_seq": max_seq.unwrap_or(0),
+            "count": count,
+        }))
+    })
+}
+
+/// 会话事件的 **keyset 分页**（`after_seq` 游标，页内按 seq 升序）。
+///
+/// ## 与 `events.list` 的关系
+///
+/// 两者读同一张表、共用 `event_row`；区别只在游标语义：
+/// - `events.list` 的 `from_seq` 是**闭区间**（`seq >= from`），调用方自己算下一页起点；
+/// - 本命令的 `after_seq` 是**开区间**（`seq > after_seq`），下一页直接传回
+///   `next_after_seq`（本页最后一行的 seq）即可 —— 并发插入/删除不会造成跳行或重读。
+///
+/// ## 参数
+///
+/// - `session_id`：必填；
+/// - `limit`：必填，**严格** 1..=500（不沿用 `limit_of` 的"超限夹住"：游标推进依赖
+///   调用方与引擎对"一页最多多少行"有同一个数）；
+/// - `after_seq`：可选，必须 ≥ 0（给 0 等价于从头读）。
+///
+/// ## 返回
+///
+/// `{ items, has_more, next_after_seq, total }`：
+/// - `items`：升序的一页（不是整会话）；
+/// - `has_more`：`n+1` 行或**字节预算**截断时为 true（至少保留一行，
+///   用 `next_after_seq` 继续，不会出现空页死循环）；
+/// - `next_after_seq`：本页最后一行的 seq（空页 → `null`）；
+/// - `total`：整个会话的行数（COUNT，**不随游标变化**，与 `messages.page` 同口径）。
+pub fn events_page(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let limit = req_i64(p, "limit")?;
+    if !(1..=EVENTS_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(DbError::invalid(
+            "limit",
+            format!("必须是 1..={EVENTS_PAGE_MAX_LIMIT}，收到 {limit}"),
+        ));
+    }
+    let after_seq = opt_i64(p, "after_seq")?;
+    if let Some(after) = after_seq {
+        if after < 0 {
+            return Err(DbError::invalid("after_seq", "必须 ≥ 0"));
+        }
+    }
+    engine.with_conn(|conn| {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)?;
+        let mut sql = String::from(
+            "SELECT seq, session_id, event_type, payload, timestamp FROM session_events WHERE session_id = ?1",
+        );
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id)];
+        if let Some(after) = after_seq {
+            vals.push(SqlValue::Integer(after));
+            sql.push_str(&format!(" AND seq > ?{}", vals.len()));
+        }
+        let limit_ph = vals.len() + 1;
+        // 多取一行判断 has_more（比再跑一次 COUNT 便宜，且与字节截断共用同一套语义）
+        sql.push_str(&format!(" ORDER BY seq ASC LIMIT ?{limit_ph}"));
+        vals.push(SqlValue::Integer(limit + 1));
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(vals.iter()), event_row)
+            .map_err(DbError::from)?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r.map_err(DbError::from)?);
+        }
+        let mut has_more = items.len() > limit as usize;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+        // 字节预算：与 all 分页读共用 `cap_by_bytes`（至少保留一行）
+        if cap_by_bytes(&mut items) {
+            has_more = true;
+        }
+        let next_after_seq = items
+            .last()
+            .and_then(|v| v.get("seq"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok(json!({
+            "items": items,
+            "has_more": has_more,
+            "next_after_seq": next_after_seq,
+            "total": total,
+        }))
     })
 }
 
@@ -2548,8 +2740,14 @@ pub fn messages_trim_candidates(engine: &Engine, p: &Value) -> DbResult<Value> {
             String::new()
         };
         // 候选条件只有一份：COUNT 与页查询共用，避免"总数和页对不上"（那会表现为永远删不完）
+        //
+        // **耐久性过滤**（2026-12）：只有 `message_log_durable` 里有标记的行才是候选。
+        // 标记由渲染侧在 JSONL 追加成功之后写（`messages.mark_log_durable`）——
+        // 于是"日志里到底有哪些 id"不再需要渲染进程扫整份日志建 Set：
+        // 没标记 = 耐久未知 ⇒ 不进候选 ⇒ 永远不裁（`has_unmarked` 如实回报推迟原因）。
         let base = format!(
-            " FROM messages WHERE session_id = ?1 AND hidden = 0 AND COALESCE(trimmed, 0) <> 1{cutoff_sql}"
+            " FROM messages WHERE session_id = ?1 AND hidden = 0 AND COALESCE(trimmed, 0) <> 1 \
+               AND EXISTS (SELECT 1 FROM message_log_durable d WHERE d.message_id = messages.id){cutoff_sql}"
         );
 
         let total = if with_total {
@@ -2563,7 +2761,7 @@ pub fn messages_trim_candidates(engine: &Engine, p: &Value) -> DbResult<Value> {
         };
 
         let mut sql = format!("SELECT id, timestamp{base}");
-        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id)];
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id.clone())];
         if let Some((timestamp, id)) = &cursor {
             sql.push_str(" AND (timestamp, id) > (?2, ?3)");
             vals.push(SqlValue::Integer(*timestamp));
@@ -2587,7 +2785,33 @@ pub fn messages_trim_candidates(engine: &Engine, p: &Value) -> DbResult<Value> {
         if has_more {
             items.truncate(limit as usize);
         }
-        Ok(json!({ "items": items, "has_more": has_more, "total": total }))
+        /*
+         * 这一页为空时，如实回答"是不是有**未标记（耐久未知）**的候选被挡住"。
+         *
+         * 为什么只在本页为空时算：有候选时调用方直接裁，不必付这笔探测；
+         * 空页时一次 `LIMIT 1`（命中索引，通常立即结束）就能把
+         * 「确实没什么可裁」与「老库还没标记，本轮推迟」区分开 ——
+         * 少了这个字段，后者会被维护日志说成"0 条"（正是本仓反复消灭的假成功）。
+         */
+        let has_unmarked = if items.is_empty() {
+            let sql = format!(
+                "SELECT 1 FROM messages WHERE session_id = ?1 AND hidden = 0 \
+                   AND COALESCE(trimmed, 0) <> 1{cutoff_sql} \
+                   AND NOT EXISTS (SELECT 1 FROM message_log_durable d WHERE d.message_id = messages.id) \
+                 LIMIT 1"
+            );            conn.query_row(&sql, params![session_id.as_str()], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(DbError::from)?
+                .is_some()
+        } else {
+            false
+        };
+        Ok(json!({
+            "items": items,
+            "has_more": has_more,
+            "total": total,
+            "has_unmarked": has_unmarked,
+        }))
     })
 }
 
@@ -2651,14 +2875,36 @@ pub fn messages_trim(engine: &Engine, p: &Value) -> DbResult<Value> {
     let target = engine.content_target();
     target.write_tx(|tx| {
         let mut hidden = 0usize;
+        let mut unmarked = 0usize;
         for chunk in ids.chunks(TRIM_UPDATE_CHUNK) {
             let placeholders = (2..=chunk.len() + 1)
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            /*
+             * **耐久闸门**：只裁 `message_log_durable` 里已标记的行。
+             *
+             * 调用方（渲染侧）已经只从 `trim_candidates` 拿候选，这里再拦一次是
+             * 刻意的纵深防御：命令是公开的，任何调用方都不该能删掉"日志里还没有"的消息
+             * （那会让权威副本与索引同时失去它 —— 不可恢复）。
+             */
+            let durable_exists =
+                " AND EXISTS (SELECT 1 FROM message_log_durable d WHERE d.message_id = messages.id)";
+            let refuse_sql = format!(
+                "SELECT COUNT(*) FROM messages \
+                  WHERE session_id = ?1 AND hidden = 0 AND id IN ({placeholders}) \
+                    AND NOT EXISTS (SELECT 1 FROM message_log_durable d WHERE d.message_id = messages.id)"
+            );
+            unmarked += tx
+                .query_row(
+                    &refuse_sql,
+                    params_from_iter(std::iter::once(session_id.as_str()).chain(chunk.iter().map(String::as_str))),
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(DbError::from)? as usize;
             let sql = format!(
                 "UPDATE messages SET hidden = 1, trimmed = 1 \
-                 WHERE session_id = ?1 AND hidden = 0 AND id IN ({placeholders})"
+                 WHERE session_id = ?1 AND hidden = 0 AND id IN ({placeholders}){durable_exists}"
             );
             let vals = std::iter::once(session_id.as_str())
                 .chain(chunk.iter().map(String::as_str));
@@ -2671,9 +2917,317 @@ pub fn messages_trim(engine: &Engine, p: &Value) -> DbResult<Value> {
             "written": hidden,
             "requested": ids.len(),
             "unchanged": ids.len() - hidden,
+            "unmarked": unmarked,
             "session_id": session_id,
         }))
     })
+}
+
+/// 把**一个会话**里"该裁的可见行"一次性标成 `hidden = 1, trimmed = 1`
+/// （`messages.trim_session`，500k soak 的单语句批量裁剪）。
+///
+/// ## 为什么需要它（而不是循环调用 `messages.trim`）
+///
+/// `trim_candidates` + `trim` 的组合是"每批 500 行一次 IPC"：10 万行 = 200 批，
+/// 真机每批约 2.5 s（渲染侧循环 + 两次 IPC + 镜像同步），单会话一轮就要 ~5 分钟。
+/// 500k 的单会话 soak 里这条维护链根本无法在启动窗口内跑完。
+///
+/// 裁剪的**判定条件**完全在 SQL 里（与 `trim_candidates` 逐字同一形态），所以
+/// 候选页只是把同一个 WHERE 搬到客户端再搬回来 —— 中间那 200 次往返没有信息量。
+/// 本命令把同一条 WHERE 直接放进**一条 UPDATE**：一个 `write_tx`、一次语句、
+/// 行数由引擎回报。**没有批次、没有单次 id 上限、没有"超大会话跳过"** ——
+/// 会话多大都只付一条语句的代价。
+///
+/// ## 裁剪条件（与 `trim_candidates` 必须逐字一致）
+///
+/// - `session_id = ?1`：作用域（绝不跨会话）；
+/// - `hidden = 0`：只从"可见"转成"裁剪"（已压缩的行 `hidden=1, trimmed=0` 绝不能被升级）；
+/// - `COALESCE(trimmed, 0) <> 1`：矛盾态（历史数据 `hidden=0, trimmed=1`）不重复选中；
+/// - `(timestamp, id) < cutoff`：保留窗口 = 第 `keep` 新的**可见**行（`keep = 0` ⇒ 无窗口）；
+/// - `EXISTS(message_log_durable)`：**耐久闸门** —— 没标记（耐久未知）的行绝不裁；
+/// - `NOT IN (attachments.message_id)`：带附件的消息不裁（附件行不在 JSONL 里，
+///   裁掉会断归属）。用 `NOT IN` 而不是相关 `NOT EXISTS` 的理由见 SQL 上方注释
+///   （同一语义，10 万行 + 5000 附件：17.5 s → 95 ms）。
+///
+/// ## 返回
+///
+/// 只有 `{ session_id, hidden, written }`（`written` 与 `hidden` 同值，保留给
+/// 写命令的通用口径）。**不返回 id**：调用方要的是计数，ids 数组正是 500k 场景里
+/// 不该跨 IPC 的那份数据（500k 个字符串 ≈ 20 MB）。
+///
+/// 幂等：第二次调用时所有该裁的行已经 `hidden = 1` ⇒ `hidden = 0`。
+pub fn messages_trim_session(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let keep = req_i64(p, "keep")?;
+    if keep < 0 {
+        return Err(DbError::invalid("keep", format!("必须 ≥ 0，收到 {keep}")));
+    }
+    /*
+     * 保留窗口的边界与 `messages_trim_candidates` **逐字相同**：
+     * 第 keep 新的可见行的 `(timestamp, id)`，`LIMIT 1 OFFSET keep-1`。
+     *
+     * `keep = 0` 不取边界（没有保留窗口，全部可见行都是候选）。
+     * 子查询返回空行时 `(timestamp, id) < (NULL, NULL)` 为 NULL ⇒ 一行都不裁 ——
+     * 这正是"可见行不足 keep 条"的正确答案，不需要额外 COUNT。
+     */
+    let cutoff_sql = if keep > 0 {
+        format!(
+            " AND (timestamp, id) < (SELECT timestamp, id FROM messages \
+               WHERE session_id = ?1 AND hidden = 0 \
+               ORDER BY timestamp DESC, id DESC LIMIT 1 OFFSET {})",
+            keep - 1
+        )
+    } else {
+        String::new()
+    };
+    /*
+     * 收窄成 `&'static str`：`write_tx` 的闭包只借用，SQL 在事务外拼好（一条语句，
+     * 不含任何用户字符串 —— 参数全部走绑定变量）。
+     *
+     * ### 附件排除为什么用 `NOT IN (SELECT …)` 而不是相关 `NOT EXISTS`
+     *
+     * 语义完全相同（附件消息不裁），但**代价不同一个数量级**：`attachments.message_id`
+     * 上**没有索引**（只有 `session_id`），相关 `NOT EXISTS` 会对每个候选行全表扫一遍
+     * `attachments`。实测 10 万行候选 + 5000 条附件：**17.5 s**（`SCAN a` per row）。
+     * `NOT IN (SELECT … WHERE message_id IS NOT NULL)` 让 SQLite 把子查询**物化一次**
+     * （bloom filter），同一数据集 **95 ms**，且不需要给内容库加索引/迁移。
+     * `IS NOT NULL` 是必需的：子查询里出现 NULL 会让 `NOT IN` 恒为 unknown（一行都不裁）。
+     */
+    let sql = format!(
+        "UPDATE messages SET hidden = 1, trimmed = 1 \
+         WHERE session_id = ?1 AND hidden = 0 AND COALESCE(trimmed, 0) <> 1{cutoff_sql} \
+           AND EXISTS (SELECT 1 FROM message_log_durable d WHERE d.message_id = messages.id) \
+           AND id NOT IN (SELECT a.message_id FROM attachments a WHERE a.message_id IS NOT NULL)"
+    );
+
+    let target = engine.content_target();
+    target.write_tx(|tx| {
+        let hidden = tx
+            .execute(&sql, params![session_id.as_str()])
+            .map_err(DbError::from)?;
+        Ok(json!({
+            "session_id": session_id,
+            "hidden": hidden,
+            "written": hidden,
+        }))
+    })
+}
+
+/// 记录"这批消息**已经成功写进权威会话日志（JSONL）**"（`messages.mark_log_durable`）。
+///
+/// ## 为什么耐久事实要在库里（而不是渲染进程扫日志）
+///
+/// 旧实现（`durableMessageIds`）为了回答"哪些消息已经耐久"，必须在渲染进程里把
+/// 整份会话日志扫一遍、建一个全量 id Set —— 会话日志可到几百 MB / 十几万条，
+/// 而索引裁剪只需要"这一页候选能不能删"。现在追加成功之后逐批写标记，
+/// 裁剪的候选 SQL 直接 `EXISTS` 标记表 ⇒ 渲染侧不再持有任何全量 id 集合。
+///
+/// ## 三条纪律
+///
+/// 1. **只标记真实属于该会话的、索引里存在的行**（`INSERT … SELECT … WHERE session_id`）：
+///    调用方给错 id 时不会凭空造出一条"耐久"记录（标记表的语义必须能对上 `messages`）；
+/// 2. **幂等**：`INSERT OR IGNORE`，重复标记不改 `marked_at`（第一次成功的时间才是事实）；
+/// 3. **失败不抛给调用方**：标记失败只意味着"这批消息本轮裁剪会推迟"，
+///    绝不能让追加/回填因为标记写不进去而回滚（日志已经写成功了，那是更高的权威）。
+///
+/// 返回：`{ marked, requested, session_id }`。`marked` = 本次**新增**的标记数。
+pub fn messages_mark_log_durable(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let raw = p
+        .get("ids")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| DbError::missing("ids（字符串数组）"))?;
+    if raw.is_empty() {
+        return Err(DbError::invalid("ids", "不能为空数组（标记必须显式给出目标）"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ids: Vec<String> = Vec::with_capacity(raw.len());
+    for value in raw {
+        let id = value
+            .as_str()
+            .ok_or_else(|| DbError::invalid("ids", "元素必须是字符串"))?;
+        if seen.insert(id.to_string()) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.len() > TRIM_MAX_IDS {
+        return Err(DbError::invalid(
+            "ids",
+            format!("单次最多 {TRIM_MAX_IDS} 个（收到 {} 个）", ids.len()),
+        ));
+    }
+
+    let now = now_ms();
+    let marked = engine.content_target().write_tx(|tx| {
+        let mut marked = 0usize;
+        for chunk in ids.chunks(TRIM_UPDATE_CHUNK) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "INSERT OR IGNORE INTO message_log_durable (message_id, session_id, marked_at) \
+                 SELECT id, ?1, ?{} FROM messages \
+                  WHERE session_id = ?1 AND id IN ({placeholders})",
+                chunk.len() + 2
+            );
+            let mut vals: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 2);
+            vals.push(SqlValue::Text(session_id.clone()));
+            vals.extend(chunk.iter().map(|id| SqlValue::Text(id.clone())));
+            vals.push(SqlValue::Integer(now));
+            marked += tx
+                .execute(&sql, params_from_iter(vals.iter()))
+                .map_err(DbError::from)?;
+        }
+        Ok(marked)
+    })?;
+    Ok(json!({
+        "marked": marked,
+        "requested": ids.len(),
+        "session_id": session_id,
+    }))
+}
+
+/// FNV-1a 64 位（id 集合摘要的基元）。
+///
+/// 与渲染侧 `message.ts::logIdSetDigest` **逐字节一致**：同样的 UTF-8 字节序列、
+/// offset basis 与 prime。两边不一致的后果是"永远 mismatch" —— 不会错标，
+/// 只会退化成逐批标记（慢但正确），所以这条一致性是**性能契约**，不是正确性前提。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 一个会话在 `messages` 里的 id 集合摘要：`(count, xor, sum)`。
+///
+/// 两种摘要都满足**交换律**（XOR / wrapping add）⇒ 与 SQL 返回顺序无关，
+/// 不需要 `ORDER BY`（索引 `idx_messages_session` 直接给集合）。
+///
+/// ## 碰撞风险（如实记录，不是密码学证明）
+///
+/// 128 位联合空间对**随机** id 集合的碰撞概率可忽略；它能挡住"集合不同"
+/// （丢行/多行/写错会话）这类真实缺陷，但**挡不住**蓄意构造的碰撞。
+/// 威胁模型是本地单用户 SQLite 文件，碰撞不是可信威胁；命令名与文档都
+/// 不声称这是加密证明。
+fn id_set_digest(conn: &rusqlite::Connection, session_id: &str) -> DbResult<(i64, u64, u64)> {
+    let mut stmt = conn
+        .prepare_cached("SELECT id FROM messages WHERE session_id = ?1")
+        .map_err(DbError::from)?;
+    let mut rows = stmt.query(params![session_id]).map_err(DbError::from)?;
+    let mut count: i64 = 0;
+    let mut xor: u64 = 0;
+    let mut sum: u64 = 0;
+    while let Some(row) = rows.next().map_err(DbError::from)? {
+        let id: String = row.get(0).map_err(DbError::from)?;
+        let h = fnv1a64(id.as_bytes());
+        count += 1;
+        xor ^= h;
+        sum = sum.wrapping_add(h);
+    }
+    Ok((count, xor, sum))
+}
+
+/// 解析十六进制 u64（渲染侧 `toString(16)` 的产物；接受可选的 `0x` 前缀与大小写）。
+///
+/// 严格：非字符串/非十六进制/超过 16 位一律报参数错误 —— 摘要参数**不能**靠
+/// "解析失败就当成 0" 兜底，那会让一次格式错误变成"和空集合匹配"的灾难。
+fn req_u64_hex(p: &Value, key: &str) -> DbResult<u64> {
+    let raw = req_text(p, key)?;
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || digits.len() > 16 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(DbError::invalid(
+            key,
+            format!("期望 16 进制 u64 字符串（最多 16 位），收到 {raw}"),
+        ));
+    }
+    u64::from_str_radix(digits, 16)
+        .map_err(|_| DbError::invalid(key, format!("不是合法的 u64 十六进制：{raw}")))
+}
+
+/// 读取一个会话的 id 集合摘要（`messages.log_id_set_digest`）。
+///
+/// 只回 `{session_id, count, xor, sum}`，不回任何正文 —— 渲染侧用它为
+/// **整会话批量标记**算出与引擎一致的指纹（见 `messages.mark_log_durable_verified`）。
+/// 纯读命令：不加写锁、不改任何行。
+pub fn messages_log_id_set_digest(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let (count, xor, sum) = engine
+        .content_target()
+        .with_conn(|conn| id_set_digest(conn, &session_id))?;
+    Ok(json!({
+        "session_id": session_id,
+        "count": count,
+        "xor": format!("{xor:016x}"),
+        "sum": format!("{sum:016x}"),
+    }))
+}
+
+/// **整会话**耐久标记的引擎侧核验写入（`messages.mark_log_durable_verified`）。
+///
+/// ## 为什么需要它（500k soak 的现场）
+///
+/// `messages.mark_log_durable` 单次最多 500 个 id ⇒ 38 万条要 766 次 IPC，
+/// 累计 360 s。而"这批 id = 该会话的**全部** id"这件事可以用集合摘要证明：
+/// 调用方给出 `(count, xor, sum)`，引擎在同一写事务里重算并比对，
+/// **完全一致**才用**一条** `INSERT … SELECT` 落全部标记。
+///
+/// ## 三条纪律（与逐批标记一致，不放宽任何闸门）
+///
+/// 1. **不匹配绝不标记**：返回 `{verified:false, marked:0}`，库里一行都不改
+///    （调用方退回逐批标记，慢但同样正确）；
+/// 2. 标记仍然只落在 `messages` 里**真实属于该会话的行**上
+///    （`SELECT id, session_id FROM messages WHERE session_id = ?`）；
+/// 3. 幂等：`INSERT OR IGNORE`，`marked` 只计**新增**，重复调用不改 `marked_at`。
+///
+/// 摘要与 INSERT 在**同一个写事务**里完成 —— 否则"算完摘要、别人删了几行、
+/// 再标记"会标到与摘要不符的集合上（TOCTOU）。
+pub fn messages_mark_log_durable_verified(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let expected_count = req_i64(p, "count")?;
+    if expected_count < 0 {
+        return Err(DbError::invalid(
+            "count",
+            format!("不能为负（收到 {expected_count}）"),
+        ));
+    }
+    let expected_xor = req_u64_hex(p, "xor")?;
+    let expected_sum = req_u64_hex(p, "sum")?;
+    let now = now_ms();
+    let (verified, marked, count, xor, sum) = engine.content_target().write_tx(|tx| {
+        let (count, xor, sum) = id_set_digest(tx, &session_id)?;
+        if count != expected_count || xor != expected_xor || sum != expected_sum {
+            return Ok((false, 0usize, count, xor, sum));
+        }
+        /*
+         * 一条 SQL 落全部标记（不再按 500 分块）。`?2` 是时间戳，
+         * `?1` 同时用于 SELECT 的过滤与插入的 session_id —— 标记表里的
+         * session_id 与 messages 行逐字相同，不会出现"跨会话标记"。
+         */
+        let marked = tx
+            .execute(
+                "INSERT OR IGNORE INTO message_log_durable (message_id, session_id, marked_at) \
+                 SELECT id, session_id, ?2 FROM messages WHERE session_id = ?1",
+                params![session_id, now],
+            )
+            .map_err(DbError::from)?;
+        Ok((true, marked, count, xor, sum))
+    })?;
+    Ok(json!({
+        "verified": verified,
+        "marked": marked,
+        "count": count,
+        "xor": format!("{xor:016x}"),
+        "sum": format!("{sum:016x}"),
+        "session_id": session_id,
+    }))
 }
 
 pub fn messages_delete(engine: &Engine, p: &Value) -> DbResult<Value> {

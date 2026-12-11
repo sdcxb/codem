@@ -129,6 +129,25 @@ async function seedSessions(sessions: SeededSession[]): Promise<FakeStoragePort>
     seed: { sessions: SESSION_META, messages: SESSION_ROWS },
   });
   setStoragePort(port);
+  /*
+   * 2026-12：耐久性现在是库内事实（`message_log_durable`），裁剪只认已标记的行。
+   * 本用例为了"不造正文"直接写 JSONL 文件（不经过 append 路径），所以这里补一次标记，
+   * 等价于"日志里已经有这些 id"这一事实（真实路径由追加成功后写标记）。
+   */
+  const command = (port.data as unknown as {
+    command?: (cmd: string, params?: Record<string, unknown>) => Promise<unknown>;
+  }).command;
+  if (typeof command === "function") {
+    for (const spec of sessions) {
+      const ids = Array.from({ length: spec.count }, (_, i) => `${spec.id}-m${i}`);
+      for (let i = 0; i < ids.length; i += 500) {
+        await command.call(port.data, "messages.mark_log_durable", {
+          session_id: spec.id,
+          ids: ids.slice(i, i + 500),
+        });
+      }
+    }
+  }
   return port;
 }
 

@@ -310,6 +310,14 @@ impl ContentEngine {
     fn apply(conn: &Connection) -> DbResult<()> {
         conn.execute_batch(CONTENT_SCHEMA_SQL).map_err(DbError::from)?;
         /*
+         * 权威日志耐久标记表：**内容库也要有**。
+         *
+         * `messages.trim_candidates` / `messages.trim` 在拆分形态下跑在内容库连接上
+         * （`engine.content_target()`），耐久性判定必须与 `messages` 同库同事务，
+         * 否则就要跨文件 JOIN（做不到）。建表幂等，老内容库打开时自动补建。
+         */
+        crate::schema::ensure_message_log_durable(conn)?;
+        /*
          * 删除审计：**内容库也要装**（否则拆分后删消息/隐藏消息完全不留痕）。
          *
          * `audit::install` 只会给"库里真实存在的被审计表"装触发器 —— 内容库有

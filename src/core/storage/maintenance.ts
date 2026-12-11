@@ -926,6 +926,55 @@ export interface IntegrityCheckOutcome {
 const BEHIND_LOG_SCAN_LIMIT = 5;
 const BEHIND_LOG_CURSOR_KEY = "codem-maintenance-behind-log-cursor";
 
+/**
+ * 索引/日志对账的**日志计数缓存**（2026-12，500k 单会话 soak）。
+ *
+ * ## 为什么需要（实测成本）
+ *
+ * 500k 条 / 201 MB 的单会话日志，`countSessionLogLiveMessages` 要分 26 个 8 MB 窗口
+ * 读完整份文件并逐行解析；真机 `detectSessionsBehindLog` 实测 **42.7 s** ——
+ * 而这只是"维护开始前的对账"，用户感知就是"维护一开始就卡住半分钟"。
+ *
+ * 文件版本（`file_version` = `<size>:<mtime_nanos>`）可以**廉价地**证明
+ * "这份日志自上次计数以来没有被任何写入者改过"：版本不变 ⇒ 上一次的计数仍然成立
+ * （日志是 append-only；版本由 size + mtime 组成，追加一定改变 size）。
+ * 于是重复维护的计数成本从 O(日志) 降到一次 stat。
+ *
+ * 版本变了（有新追加）就重新计数 —— 缓存只省**同一份字节**的重复扫描，
+ * 不会把"日志变了"当没看见。
+ */
+const LOG_COUNT_CACHE_PREFIX = "codem-maintenance-log-count:";
+
+/** 超过这个大小的日志在计数时**顺便自举耐久标记**（见 `bootstrapSessionLogDurability`） */
+const LARGE_LOG_BOOTSTRAP_BYTES = 8 * 1024 * 1024;
+
+interface LogCountCacheEntry {
+  /** `file_version` 的版本令牌 */
+  v: string;
+  /** 日志里的活消息数（去重、去墓碑） */
+  count: number;
+}
+
+function readLogCountCache(sessionId: string): LogCountCacheEntry | null {
+  try {
+    const raw = getSettingJSON<LogCountCacheEntry | null>(`${LOG_COUNT_CACHE_PREFIX}${sessionId}`, null);
+    if (!raw || typeof raw !== "object") return null;
+    if (typeof raw.v !== "string" || !Number.isFinite(raw.count) || raw.count < 0) return null;
+    return { v: raw.v, count: Math.floor(raw.count) };
+  } catch {
+    return null;
+  }
+}
+
+function writeLogCountCache(sessionId: string, entry: LogCountCacheEntry): void {
+  try {
+    setSettingJSON(`${LOG_COUNT_CACHE_PREFIX}${sessionId}`, entry);
+  } catch {
+    /* 缓存写失败只影响下次重算，不影响正确性 */
+  }
+}
+
+
 async function boundedBehindLogSessions(sessionIds: string[]): Promise<string[]> {
   if (sessionIds.length <= BEHIND_LOG_SCAN_LIMIT) return sessionIds;
   try {
@@ -944,27 +993,33 @@ async function boundedBehindLogSessions(sessionIds: string[]): Promise<string[]>
   }
 }
 
-async function detectSessionsBehindLog(): Promise<
-  Array<{ sessionId: string; indexRows: number; logIds: number }>
-> {
+async function detectSessionsBehindLog(): Promise<{
+  behind: Array<{ sessionId: string; indexRows: number; logIds: number }>;
+  /**
+   * 本次**可信地**数出来的日志活消息数（只有扫过/命中缓存的会话才有）。
+   *
+   * 回填用它做"日志是否已覆盖索引"的廉价判定（见 `backfillAllSessions` 的
+   * `logCounts`）：500k 已回填会话不必再为 2500 页分页付一遍读 + 比对。
+   */
+  logCounts: Map<string, number>;
+}> {
   const { hasStoragePort, getStoragePort } = await import("./port");
-  if (!hasStoragePort()) return [];
+  if (!hasStoragePort()) return { behind: [], logCounts: new Map() };
 
-  const [{ listSessionLogs, isSessionDeleted, countSessionLogLiveMessages }, msgMod] = await Promise.all([
-    import("./session-jsonl"),
-    import("./message"),
-  ]);
+  const [{ listSessionLogs, isSessionDeleted, countSessionLogLiveMessages, sessionLogIdState, sessionLogPath }, msgMod] =
+    await Promise.all([import("./session-jsonl"), import("./message")]);
 
   let sessionIds: string[] = [];
   try {
     sessionIds = await listSessionLogs();
   } catch (e) {
     console.warn("[Maintenance] 列会话日志失败（本次不做索引/日志对账）:", e);
-    return [];
+    return { behind: [], logCounts: new Map() };
   }
   sessionIds = await boundedBehindLogSessions(sessionIds);
 
   const behind: Array<{ sessionId: string; indexRows: number; logIds: number }> = [];
+  const logCounts = new Map<string, number>();
   for (const sessionId of sessionIds) {
     try {
       /**
@@ -973,34 +1028,27 @@ async function detectSessionsBehindLog(): Promise<
        * 所以顺手把它已经驻留的日志正文镜像释放掉（第 63 轮，见
        * `message.ts::releaseSessionLogCache` 的"为什么这个时机是安全的"）。
        *
-       * 这一步治的是"**上一个进程里**删掉的会话"：`session.ts::deleteSession` 的释放
-       * 只覆盖本进程内的删除，而这些会话的日志文件还在磁盘上、墓碑也在，
-       * `listSessionLogs()` 照样把它们列出来 —— 于是下面那句"主动读一遍日志"
-       * 会把它们的正文**读进内存**（读的是日志文件，不看会话表），
-       * 而它们永远不会被任何东西用到，是纯驻留。
+       * ## 2026-12：先问**廉价的镜像事实**，再决定是否扫日志（500k soak）
        *
-       * 判据放在 hydrate **之前**（原来在之后）：顺序换过来只是省掉"为一次不会用到
-       * 的对账去读全文"，不影响任何报告口径 —— 两条路都是 `continue`、都不计数。
+       * 旧顺序对**每一个**被扫到的会话都先 `isSessionDeleted` —— 它要把整份日志
+       * 逐行 `JSON.parse` 一遍找会话墓碑；500k / 201 MB 的会话光这一步就要读完整份文件。
+       * 而"这个会话现在是否存在"在 `sessions` 域镜像里是**同步可得**的事实：
+       * `sessionTombstoneBinding(sid) === false` ⇒ 行还在 ⇒ 它**不是**一个已删除会话，
+       * 日志里有没有历史墓碑都不影响本次对账（墓碑作废的分支本来就照常对账）。
+       *
+       * 所以只在"行不在（true）或镜像未就绪（undefined）"时才扫日志找墓碑 ——
+       * 语义不变，健康大会话省掉一次全文件扫描。
+       *
+       * ⚠️ 代价（如实记录）：`行还在 + 日志里有墓碑` 这个异常组合不再打那条 warn
+       * （原来扫完才发现）。它是"删除没成/写被丢弃"的迹象，删除路径本身已有上报；
+       * 对账的正确性不受影响（该组合照常参与对账）。
        */
-      if (await isSessionDeleted(sessionId)) {
-        /**
-         * ⚠️ 第 184 波存储审计 S1：墓碑**只有"库里确实没有这一行"时才成立**。
-         *
-         * 删除路径是"先写墓碑、再删行"，而删除可能没成（`domainDelete` 返回 false），
-         * 也可能"返回 true 但那次 `deferWrite` 之后被队满 / 15s 老化丢弃" ——
-         * 那时墓碑已落盘、行还在。原来这里只看墓碑就 `continue`，于是这个**仍存在**的会话
-         * 连索引/日志对账都不参与（也不会被重建回来）。
-         *
-         * 现在行还在 ⇒ 墓碑作废，照常走下面的对账；并留一条 warn（长期这个数字应是 0）。
-         */
-        if (SessionStorage.sessionTombstoneBinding(sessionId) !== false) {
+      const tombstoneBinding = SessionStorage.sessionTombstoneBinding(sessionId);
+      if (tombstoneBinding !== false) {
+        if (await isSessionDeleted(sessionId)) {
           msgMod.releaseSessionLogCache(sessionId, "会话已删除（日志留墓碑）");
           continue;
         }
-        console.warn(
-          `[Maintenance] 会话 ${sessionId} 的日志里有墓碑，但 sessions 里仍有这一行` +
-            "（上次删除没成 / 那次写被丢弃）→ **墓碑作废**，照常参与索引/日志对账",
-        );
       }
       /**
        * ② 取「日志里的活消息数」—— **不 hydrate、不把正文读进内存**（WS4）。
@@ -1021,27 +1069,91 @@ async function detectSessionsBehindLog(): Promise<
       if (readState === "hydrated") {
         logIds = msgMod.logLiveMessageCount(sessionId);
       } else {
-        const logScan = await countSessionLogLiveMessages(sessionId);
-        if (logScan.readable) {
-          logIds = logScan.count;
-        } else {
-          /**
-           * ③ 读不到 ≠ 0（三态）：没有可信集合就跳过，**不许**猜。
-           *
-           * 旧实现这里靠 `sessionLogReadState !== "hydrated"` 判断（读失败会变 failed）；
-           * 现在计数不经过 message.ts 的读状态，所以由计数 API 自己给出三态，
-           * 并在日志里如实留痕（否则"日志读不出来"会静默变成"对账没发现问题"）。
-           */
-          console.warn(
-            `[Maintenance] 会话 ${sessionId} 的日志读不到` +
-              `（${logScan.error?.message ?? "原因未知"}）→ 跳过本次索引/日志对账` +
-              `（读不到当 0 会漏掉真正的落后）`,
+        /**
+         * ## 2026-12：大日志用「版本缓存 + 一次性自举」，不再每次都全文重数
+         *
+         * 真机成本（500k / 201 MB 单会话）：这一步完整扫一遍日志要 **42.7 s**。两处修复：
+         * 1. **版本缓存**：`file_version`（size + mtime）不变 ⇒ 上次的计数仍然成立
+         *    （日志 append-only，追加必改 size）。重复维护从 O(日志) 降到一次 stat。
+         * 2. **大日志顺手自举耐久标记**：版本变了要重扫时，用 `sessionLogIdState`
+         *    （同一趟扫描，只留 id 集合）取计数，并把日志里确实存在的 id 批量标记耐久 ——
+         *    这正是"外部生成的 50 万行日志没有任何标记、裁剪永远裁 0 条"的自愈入口。
+         *    标记只写 `messages` 里存在的行，没有放宽任何耐久闸门。
+         */
+        let version: string | null = null;
+        try {
+          const { fileVersion } = await import("../file-api");
+          version = await fileVersion(await sessionLogPath(sessionId));
+        } catch {
+          version = null;
+        }
+        const cached = version ? readLogCountCache(sessionId) : null;
+        if (cached && version && cached.v === version) {
+          logIds = cached.count;
+          console.log(
+            `[Maintenance] 会话 ${sessionId} 的日志计数命中缓存（版本未变，${cached.count} 条）—— 不重扫日志`,
           );
-          logIds = null;
+        } else {
+          const size = version ? Number(version.split(":")[0]) : Number.NaN;
+          let count: number | null = null;
+          if (Number.isFinite(size) && size >= LARGE_LOG_BOOTSTRAP_BYTES) {
+            try {
+              const state = await sessionLogIdState(sessionId);
+              count = state.live.size;
+              try {
+                // `fullSet`：这里拿到的就是**整份日志的活 id 集合** ⇒ 先走摘要核验
+                // （一条 SQL 落全部标记），不匹配再退回逐批（500k soak：766 次 IPC → 1 次）。
+                const boot = await msgMod.markSessionLogDurableIds(sessionId, state.live, {
+                  fullSet: true,
+                });
+                if (boot.marked > 0) {
+                  console.log(
+                    `[Maintenance] 大会话 ${sessionId} 的耐久标记自举：日志 ${state.live.size} 条` +
+                      `（墓碑 ${state.deleted.size} 条）→ 新增标记 ${boot.marked} 条` +
+                      `（${boot.verified ? "摘要核验 · 一条 SQL" : "逐批退路"}；既有耐久闸门不变）`,
+                  );
+                }
+              } catch (markError) {
+                console.warn(
+                  `[Maintenance] 会话 ${sessionId} 的耐久标记自举失败（不影响计数，裁剪会继续推迟）:`,
+                  markError,
+                );
+              }
+            } catch (e) {
+              console.warn(
+                `[Maintenance] 会话 ${sessionId} 的日志读不到` +
+                  `（${e instanceof Error ? e.message : String(e)}）→ 跳过本次索引/日志对账` +
+                  `（读不到当 0 会漏掉真正的落后）`,
+              );
+              count = null;
+            }
+          } else {
+            const logScan = await countSessionLogLiveMessages(sessionId);
+            if (logScan.readable) {
+              count = logScan.count;
+            } else {
+              /**
+               * ③ 读不到 ≠ 0（三态）：没有可信集合就跳过，**不许**猜。
+               *
+               * 旧实现这里靠 `sessionLogReadState !== "hydrated"` 判断（读失败会变 failed）；
+               * 现在计数不经过 message.ts 的读状态，所以由计数 API 自己给出三态，
+               * 并在日志里如实留痕（否则"日志读不出来"会静默变成"对账没发现问题"）。
+               */
+              console.warn(
+                `[Maintenance] 会话 ${sessionId} 的日志读不到` +
+                  `（${logScan.error?.message ?? "原因未知"}）→ 跳过本次索引/日志对账` +
+                  `（读不到当 0 会漏掉真正的落后）`,
+              );
+              count = null;
+            }
+          }
+          if (count !== null && version) writeLogCountCache(sessionId, { v: version, count });
+          logIds = count;
         }
       }
       // ④ `null` = 不知道（**不许**当成 0）；0 = 这个会话日志里确实没有消息
       if (logIds === null || logIds === 0) continue;
+      if (logIds !== null) logCounts.set(sessionId, logIds);
       // ⑤ 引擎报的该会话总行数（含 hidden）
       const counted = await structuredCommand<{ total?: number; count?: number }>(
         getStoragePort(),
@@ -1055,7 +1167,7 @@ async function detectSessionsBehindLog(): Promise<
       console.warn(`[Maintenance] 会话 ${sessionId} 的索引/日志对账失败（跳过该会话）:`, e);
     }
   }
-  return behind;
+  return { behind, logCounts };
 }
 
 /**
@@ -2293,8 +2405,11 @@ export async function runDatabaseMaintenance(
        * 第 52 轮的钻取已经端到端验证过它幂等、且**只 upsert 不删行**），
        * 并如实上报 —— 这是一次"发现并修复了静默丢行"，用户与排查者都该看到。
        */
+      let logCountsForBackfill: ReadonlyMap<string, number> = new Map();
       try {
-        const behind = await detectSessionsBehindLog();
+        const detection = await detectSessionsBehindLog();
+        const behind = detection.behind;
+        logCountsForBackfill = detection.logCounts;
         if (behind.length > 0) {
           const detail = behind
             .map((b) => `${b.sessionId}(索引 ${b.indexRows} < 日志 ${b.logIds})`)
@@ -2342,7 +2457,7 @@ export async function runDatabaseMaintenance(
        * 日志上就分不出"确实没有可回填的"与"整条步骤静默没做"。
        */
       performance.mark('maint:backfill-start');
-      const backfill = await bridge.backfillAllSessions();
+      const backfill = await bridge.backfillAllSessions({ logCounts: logCountsForBackfill });
       performance.measure('maint:backfill','maint:backfill-start');
       result.backfilledMessages = backfill.backfilled;
       result.backfillSkippedUnreadable = backfill.skippedUnreadable;
@@ -2373,6 +2488,13 @@ export async function runDatabaseMaintenance(
           trimReasons.push(`权威日志读不了 ${trimmed.skippedUnreadableLog} 个`);
         }
         if (trimmed.failedSessions > 0) trimReasons.push(`引擎命令失败 ${trimmed.failedSessions} 个`);
+        if (trimmed.bootstrappedSessions > 0) {
+          console.log(
+            `[Maintenance] 追加日志：耐久标记自举 ${trimmed.bootstrappedSessions} 个会话` +
+              `（补 ${trimmed.bootstrappedMarked} 条标记；日志里已有、标记表为空的外部日志形态）` +
+              `—— 自举后才允许裁剪，既有耐久闸门未放宽`,
+          );
+        }
         if (trimmed.deletedMessages > 0 || trimmed.skippedSessions > 0 || trimmed.failedSessions > 0) {
           console.log(
             `[Maintenance] 追加日志：索引裁剪 ${trimmed.deletedMessages} 条` +

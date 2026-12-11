@@ -395,15 +395,34 @@ describe("追加日志（JSONL）", () => {
     expect(messages.map((m) => m.id)).toEqual(["ok1", "ok2"]);
   });
 
-  it("SLOG-4: **耐久性不变量** —— 日志为空的会话，索引一条都不许删", async () => {
-    for (let i = 0; i < 20; i++) await appendSessionMessage; // noop，保持语义清晰
+  it("SLOG-4: **耐久性不变量** —— 没有耐久事实的老库会话，索引一条都不许删", async () => {
     for (let i = 0; i < 20; i++) {
-      createMessage(makeMessage(`db${i}`, 1000 + i), SESSION); // 只进索引（createMessage 会顺带追加日志）
+      createMessage(makeMessage(`db${i}`, 1000 + i), SESSION); // 同时写索引与日志
     }
-    // 先把在途追加写等齐，再清掉日志文件（模拟"日志尚未回填/丢失"）
     await flushSessionLogWrites();
-    files.clear();
     clearSessionLogCache();
+    /*
+     * 2026-12：耐久性变成**库内事实**（`message_log_durable`），裁剪不再扫日志。
+     * "日志尚未回填"的等价形态 = 库里没有任何标记（老库升级后的样子）。
+     * 这里换一个**没有标记**的端口（同一批行）来模拟它 —— 不能靠"删日志文件"，
+     * 因为标记是追加成功后的收据，删文件不会撤销它（那属于带外破坏，见报告残余）。
+     */
+    const legacy = createFakeStoragePort({
+      seed: {
+        projects: port.__table("projects") as never,
+        sessions: port.__table("sessions") as never,
+        messages: port.__table("messages") as never,
+      },
+    });
+    setStoragePort(legacy);
+
+    /**
+     * 2026-12：trim 现在会在“有日志、无标记”时做一次**日志验证后自举**（M2）。
+     * 本用例守的是**日志也不存在**的老库形态：没有可验证的权威副本时，索引一条都不许删。
+     * 只换端口、不删日志会变成“日志确实覆盖 ⇒ 自举并安全裁剪”，那是另一条判据
+     * （`maintenance-durable-bootstrap`），不能拿它来否定本不变量。
+     */
+    files.delete("C:\\appdata\\sessions\\sess-jsonl.jsonl");
 
     const result = await trimIndexedMessages({ keepPerSession: 5 });
 

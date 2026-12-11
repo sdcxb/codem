@@ -16,8 +16,13 @@
  * 几十万条的会话上调试路径本身就会 OOM。现在逐页（`messages.page`，≤500/页）扫描，
  * 只保留**id 集合**（比对必需的最小状态），正文逐页即弃。函数因此是 async 的。
  *
- * 事件侧仍读 `getEventLog().readAll(sid)`（维护自检路径用注入数据，零 IO）；
- * 事件日志的整份读取是**另一个读者**（`event-log.ts`），不在本次消息读改造范围内。
+ * ## 2026-12 终局：**事件侧也逐页**
+ *
+ * 事件侧原来 `getEventLog().readAll(sid)` 把整份事件语料读进内存（payload 里可能装着
+ * 数百 KB 的工具输出）。现在改走 `events.page`（`after_seq` keyset，≤500/页），
+ * 只需要 `seq` / `type` / `payload.messageId` / `payload.toolCallId`，逐页即弃；
+ * 两条不变量（可见即已记录、工具调用配对）共用同一个分页遍历。
+ * 注入数据（维护自检的 `port.queryEvents`）仍然优先 —— 那条路径零分页 IPC。
  */
 
 import { getEventLog } from "../storage/event-log";
@@ -41,6 +46,65 @@ export interface InvariantCheckResult {
 
 /** 分页读的页大小（与 `messages.page` 硬上限一致） */
 const INVARIANT_PAGE_LIMIT = 500;
+
+/**
+ * 事件分页的页大小（与 `events.page` 硬上限一致）。
+ *
+ * 事件 payload 可能很大，但引擎侧还有 16 MiB 字节预算兜底（`cap_by_bytes`）——
+ * 500 只是行数上限，实际每页字节量由引擎截断并置 `has_more=true`。
+ */
+const INVARIANT_EVENT_PAGE_LIMIT = 500;
+
+/** 不变量只需要事件的最小投影（不驻留整份 payload 之外的任何东西） */
+type ProjectedEvent = { seq: number; type: string; payload: unknown };
+
+/**
+ * **逐页**遍历一个会话的事件 —— 不变量读的唯一边界（**绝不整会话读**）。
+ *
+ * - `injected.events` 给了就直接遍历（维护自检从 `port.queryEvents` 取数后注入）；
+ * - 否则走 `EventLog.readPage`（`events.page`，引擎侧 keyset 分页，不碰镜像）；
+ * - 测试替身 / 旧实现没有 `readPage` 能力时按"没有事件"处理（与 `readAll` 的空结果同义，
+ *   既有 mock 的 `readAll: () => []` 行为不变）。
+ *
+ * 游标不推进必须**抛**：静默 break 会把"引擎坏了"渲染成"没有缺口"。
+ */
+async function forEachEventPage(
+  sessionId: string,
+  injected: { events?: readonly MirrorEvent[] } | undefined,
+  visit: (evt: ProjectedEvent) => void,
+): Promise<void> {
+  if (injected?.events) {
+    for (const evt of injected.events) visit(evt as unknown as ProjectedEvent);
+    return;
+  }
+  const log = getEventLog() as unknown as {
+    readPage?: (
+      sid: string,
+      opts: { limit: number; afterSeq?: number },
+    ) => Promise<{ items: ProjectedEvent[]; hasMore: boolean; nextAfterSeq: number | null }>;
+  };
+  if (typeof log.readPage !== "function") return;
+  let afterSeq: number | undefined;
+  for (;;) {
+    const page = await log.readPage(sessionId, {
+      limit: INVARIANT_EVENT_PAGE_LIMIT,
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+    });
+    for (const evt of page.items) visit(evt);
+    if (!page.hasMore || page.items.length === 0) break;
+    const next = page.nextAfterSeq ?? page.items[page.items.length - 1].seq;
+    if (
+      typeof next !== "number" ||
+      !Number.isFinite(next) ||
+      (afterSeq !== undefined && next <= afterSeq)
+    ) {
+      throw new Error(
+        `不变量审计：events.page 游标没有推进（afterSeq=${String(afterSeq)}，next=${String(next)}）`,
+      );
+    }
+    afterSeq = next;
+  }
+}
 
 /**
  * R3-3.6: 检查"模型可见即已记录"不变量。
@@ -85,7 +149,6 @@ export async function checkVisibleRecordedInvariant(
   injected?: { events?: readonly MirrorEvent[]; messages?: readonly unknown[] },
 ): Promise<InvariantCheckResult> {
   const violations: InvariantViolation[] = [];
-  const eventLog = getEventLog();
 
   // 获取要检查的会话列表
   let sessions: string[];
@@ -99,12 +162,15 @@ export async function checkVisibleRecordedInvariant(
   }
 
   for (const sid of sessions) {
-    // 从事件日志投影（第 143 波：允许注入 ⇒ 不依赖镜像驻留）
-    const projectedEvents = injected?.events ?? eventLog.readAll(sid);
+    /**
+     * 从事件日志投影（第 143 波：允许注入 ⇒ 不依赖镜像驻留；2026-12：逐页 ⇒ 不整会话读）。
+     *
+     * 只需要 `messageId` / `toolCallId` 两个最小组装键，正文与其它字段逐页即弃。
+     */
     const projectedMessageIds = new Set<string>();
     /** 有 `tool_call` / `tool_result` 事件的消息 id（**纯工具轮助手消息的合法记录形式**） */
     const toolEventMessageIds = new Set<string>();
-    for (const evt of projectedEvents) {
+    await forEachEventPage(sid, injected, (evt) => {
       if (evt.type === "tool_call" || evt.type === "tool_result") {
         const mid = (evt.payload as any)?.messageId;
         if (mid) toolEventMessageIds.add(String(mid));
@@ -113,7 +179,7 @@ export async function checkVisibleRecordedInvariant(
         const messageId = (evt.payload as any)?.messageId;
         if (messageId) projectedMessageIds.add(messageId);
       }
-    }
+    });
 
     /**
      * 消息存储逐条检查（第 143 波注入 / 2026-12 分页）。
@@ -207,18 +273,20 @@ export async function checkVisibleRecordedInvariant(
  *
  * 每个 tool_call 事件都应该有对应的 tool_result 事件。
  * 没有结果的 tool_call 是未完成的会话状态。
+ *
+ * 2026-12：改走**逐页**事件遍历（与 `checkVisibleRecordedInvariant` 同一个
+ * `forEachEventPage`）：只需要 `toolCallId` 与 `seq`，逐页即弃，不再整会话读。
  */
-function checkToolCallPairingInvariant(
+async function checkToolCallPairingInvariant(
   sessionId: string,
   /** **注入数据**（第 143 波，B2）：理由同 `checkVisibleRecordedInvariant`。 */
   injected?: { events?: readonly MirrorEvent[] },
-): InvariantCheckResult {
+): Promise<InvariantCheckResult> {
   const violations: InvariantViolation[] = [];
-  const events = injected?.events ?? getEventLog().readAll(sessionId);
 
   const pendingToolCalls = new Map<string, number>();
 
-  for (const evt of events) {
+  await forEachEventPage(sessionId, injected, (evt) => {
     if (evt.type === "tool_call") {
       const toolCallId = (evt.payload as any)?.toolCallId;
       if (toolCallId) {
@@ -231,7 +299,7 @@ function checkToolCallPairingInvariant(
         pendingToolCalls.delete(toolCallId);
       }
     }
-  }
+  });
 
   for (const [toolCallId, seq] of pendingToolCalls) {
     violations.push({
@@ -262,7 +330,7 @@ export async function runAllInvariants(
   violations.push(...visibleResult.violations);
 
   if (sessionId) {
-    const pairingResult = checkToolCallPairingInvariant(sessionId, injected);
+    const pairingResult = await checkToolCallPairingInvariant(sessionId, injected);
     violations.push(...pairingResult.violations);
   }
 

@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, sessionLogSize } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, readSessionLogTail, forEachSessionMessageBatch, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, type JsonlMessageRecord } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -226,6 +226,287 @@ const TRIM_SESSION_BUDGET = 64;
 const TRIM_BATCH_BUDGET = 400;
 
 /**
+ * `messages.trim_session` 的**能力探测结果**（null = 还没试过）。
+ *
+ * ## 为什么需要单语句批量裁剪（500k soak，D2 之后的下一个瓶颈）
+ *
+ * 候选页 + `messages.trim` 的组合是"每批 500 行一次 IPC"：10 万行 = 200 批，
+ * 真机每批约 2.5 s（两次 IPC + 渲染侧循环），单会话一轮 ~5 分钟 —— 500k 的
+ * 单会话 soak 里这条维护链**永远跑不完**。
+ *
+ * 裁剪的判定条件本来就在 SQL 里（候选页只是把同一个 WHERE 搬到客户端再搬回来），
+ * 所以引擎新增 `messages.trim_session { session_id, keep }`：一条 `UPDATE`、
+ * 一个写事务、只回计数。对支持的引擎每个会话**只发一次**，不再有候选循环、
+ * 也没有"超大会话"的批数上限。
+ *
+ * 老引擎不认识这条命令 ⇒ `UNSUPPORTED` ⇒ 本进程内记住并**退回**原来的候选页
+ * 循环（行为与提速前逐字一致）。探测只做一次：每个会话都去撞一次
+ * "未实现的命令"只会制造噪声。
+ */
+let trimSessionSupport: boolean | null = null;
+
+/**
+ * 这个错误是不是"引擎没有这条命令"（而不是真的写失败）。
+ *
+ * 真引擎走 `StorageError`（`code = "UNSUPPORTED"`）；测试双/更老的转接层只会抛
+ * 一个普通 `Error`，文本里带"未实现"。两者都必须识别 —— 否则假端口的用例会因为
+ * 一条尚未实现的命令整条维护链变红，而真实的老引擎会永远不退回。
+ */
+function isUnsupportedTrimSessionError(e: unknown): boolean {
+  const err = e as { code?: unknown; message?: unknown } | null;
+  if (typeof err?.code === "string" && err.code.toUpperCase() === "UNSUPPORTED") return true;
+  const message = typeof err?.message === "string" ? err.message : String(e ?? "");
+  return /UNSUPPORTED/i.test(message) || message.includes("未实现");
+}
+
+/**
+ * 耐久标记自举的批次大小（与引擎 `messages.mark_log_durable` 的单次上限一致）。
+ *
+ * 为什么需要自举（500k 单会话 soak 的现场）：耐久标记是**写路径的副产品** ——
+ * 只有"本进程写进 JSONL 的那一批"会被标记。而"库里已有 50 万行、JSONL 是外部
+ * 生成/导入"的形态（迁移、隔离夹具、崩溃后的重建）没有任何标记 ⇒
+ * `messages.trim_candidates` 的 `EXISTS(message_log_durable)` 把所有候选挡在门外 ⇒
+ * 维护**每一轮都裁 0 条**，且永远不会自愈（那个会话从来没有新的追加写来补标记）。
+ *
+ * 自举就是补上这一步：把日志里**已经存在**的 id 批量标记为耐久（只标记
+ * `messages` 里确实属于该会话的行，`INSERT…SELECT` 保证了这一点），
+ * 于是裁剪的既有闸门一条都不用放宽。
+ */
+const DURABLE_MARK_BATCH = 500;
+
+/** 索引里某个会话的权威计数快照（`messages.count`，不读正文） */
+export interface IndexedMessageCount {
+  /** 含 hidden（压缩 / 裁剪是软删除，行仍在库里） */
+  total: number;
+  /** 可见行（`hidden = 0`） */
+  visible: number;
+}
+
+/**
+ * 读一次 `messages.count`（O(1)，不载入任何消息）。
+ *
+ * 维护用它做两件事：① 索引/日志对账的"索引侧行数"；② 回填的"日志是否已覆盖索引"判定。
+ * 读失败返回 `null`（**读不到 ≠ 0**：调用方必须跳过判断，不许把失败当成"索引是空的"）。
+ */
+export async function countIndexedMessages(sessionId: string): Promise<IndexedMessageCount | null> {
+  const port = rustMessagePort();
+  const command = (port?.data as unknown as { command?: TrimCommand } | null)?.command;
+  if (!port?.data || typeof command !== "function") return null;
+  try {
+    const raw = (await command.call(port.data, "messages.count", { session_id: sessionId })) as {
+      total?: unknown;
+      visible?: unknown;
+      count?: unknown;
+    } | null;
+    const total = Number(raw?.total ?? raw?.count);
+    const visible = Number(raw?.visible ?? raw?.total ?? raw?.count);
+    if (!Number.isFinite(total) || total < 0) return null;
+    if (!Number.isFinite(visible) || visible < 0) return { total, visible: total };
+    return { total, visible };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把一批 id 标成"已耐久"（`messages.mark_log_durable`，每批 ≤500、幂等）。
+ *
+ * 只标记 `messages` 里**属于该会话且存在**的行 —— 日志里可能有索引没有的 id
+ * （被删的旧行/孤儿），它们不该在标记表里凭空出现。
+ *
+ * ## 2026-12：整会话（`options.fullSet`）先走"摘要核验 + 一条 SQL"
+ *
+ * 逐 id 标记对 500k soak 是 **766 次 IPC / 360 s**。调用方手里如果已经是
+ * **整份日志的活 id 集合**（`sessionLogIdState` 的 `live`），就可以把
+ * "这批 id 恰好等于该会话在 `messages` 里的全部 id"用集合摘要证明：
+ * 引擎在同一写事务里重算 `(count, xor, sum)`，完全一致才用**一条**
+ * `INSERT … SELECT` 落全部标记（`messages.mark_log_durable_verified`）。
+ *
+ * **不匹配绝不标记**：退回下面的逐批路径（慢但同样正确，且只标记交集）。
+ * 老引擎不认识新命令时也是同一条退路 —— 这里绝不放宽任何耐久闸门。
+ *
+ * @returns `marked` = 本次**新增**的标记数（已标记过的不重复计数）；
+ *          `verified` = 本次是否走成了摘要核验的整会话路径
+ */
+export async function markSessionLogDurableIds(
+  sessionId: string,
+  ids: Iterable<string>,
+  options?: { fullSet?: boolean },
+): Promise<{ marked: number; requested: number; verified: boolean }> {
+  const port = rustMessagePort();
+  const command = (port?.data as unknown as { command?: TrimCommand } | null)?.command;
+  if (!port?.data || typeof command !== "function") {
+    return { marked: 0, requested: 0, verified: false };
+  }
+
+  /** 逐批（≤500）标记；`ids` 可以是任意可迭代对象（流式，不整体驻留） */
+  const markInBatches = async (source: Iterable<string>): Promise<{ marked: number; requested: number }> => {
+    let marked = 0;
+    let requested = 0;
+    let chunk: string[] = [];
+    const flush = async (): Promise<void> => {
+      if (chunk.length === 0) return;
+      const batch = chunk;
+      chunk = [];
+      requested += batch.length;
+      const raw = (await command.call(port.data, "messages.mark_log_durable", {
+        session_id: sessionId,
+        ids: batch,
+      })) as { marked?: unknown } | null;
+      const n = Number(raw?.marked ?? 0);
+      if (Number.isFinite(n) && n > 0) marked += n;
+    };
+    for (const id of source) {
+      if (typeof id !== "string" || id.length === 0) continue;
+      chunk.push(id);
+      if (chunk.length >= DURABLE_MARK_BATCH) await flush();
+    }
+    await flush();
+    return { marked, requested };
+  };
+
+  /**
+   * 整会话快路径。先把 id 物化成一个数组：摘要要算一遍、失败退路还要再走一遍，
+   * 而任意 `Iterable`（生成器）只能消费一次。数组元素是**共享的字符串引用**
+   * （38 万个 id ≈ 3 MB 指针），与日志扫描本身的内存相比可忽略。
+   */
+  if (options?.fullSet) {
+    const list: string[] = [];
+    for (const id of ids) {
+      if (typeof id !== "string" || id.length === 0) continue;
+      list.push(id);
+    }
+    if (list.length > 0) {
+      const digest = logIdSetDigest(list);
+      try {
+        const raw = (await command.call(port.data, "messages.mark_log_durable_verified", {
+          session_id: sessionId,
+          count: digest.count,
+          xor: digest.xor,
+          sum: digest.sum,
+        })) as { verified?: unknown; marked?: unknown } | null;
+        if (raw?.verified === true) {
+          const n = Number(raw.marked ?? 0);
+          return { marked: Number.isFinite(n) && n > 0 ? n : 0, requested: list.length, verified: true };
+        }
+        /*
+         * 摘要不匹配：如实记录"引擎看到的集合与日志不同"（例如索引里有日志没有的
+         * 孤儿行），然后退回逐批标记。这一步是**诊断**，读失败不影响退路。
+         */
+        try {
+          const engineDigest = (await command.call(port.data, "messages.log_id_set_digest", {
+            session_id: sessionId,
+          })) as { count?: unknown } | null;
+          console.warn(
+            `[Message] 会话 ${sessionId} 的耐久标记摘要不匹配（日志 ${digest.count} 条 / 索引 ` +
+              `${Number(engineDigest?.count ?? NaN)} 条）→ 退回逐批标记（既有闸门不变）`,
+          );
+        } catch {
+          console.warn(
+            `[Message] 会话 ${sessionId} 的耐久标记摘要不匹配（日志 ${digest.count} 条）→ 退回逐批标记`,
+          );
+        }
+      } catch {
+        /* 老引擎没有这条命令：同样的退路（逐批标记） */
+      }
+    }
+    const fallback = await markInBatches(list);
+    return { ...fallback, verified: false };
+  }
+
+  const { marked, requested } = await markInBatches(ids);
+  return { marked, requested, verified: false };
+}
+
+/**
+ * 一个 id 集合的**顺序无关**摘要：`(count, xor, sum)`。
+ *
+ * 与引擎 `repo.rs::id_set_digest` 逐字节一致：FNV-1a 64（UTF-8 字节）逐 id，
+ * 再把每个 id 的哈希用 XOR 与 wrapping add 聚起来 —— 两种聚合都满足交换律，
+ * 所以日志扫描顺序/SQL 返回顺序不影响结果。
+ *
+ * ## 碰撞风险（如实记录，不是密码学证明）
+ *
+ * 128 位联合空间对随机 id 集合的碰撞概率可忽略；它挡的是"集合不同"
+ * （丢行/多行/写错会话），**挡不住**蓄意构造的碰撞。本地单用户数据库
+ * 不在那个威胁模型里。
+ */
+export function logIdSetDigest(ids: Iterable<string>): {
+  count: number;
+  /** 16 位小写十六进制（u64） */
+  xor: string;
+  /** 16 位小写十六进制（u64） */
+  sum: string;
+} {
+  const encoder = new TextEncoder();
+  let count = 0;
+  let xor = 0n;
+  let sum = 0n;
+  for (const id of ids) {
+    if (typeof id !== "string" || id.length === 0) continue;
+    let h = FNV1A64_OFFSET;
+    for (const byte of encoder.encode(id)) {
+      h ^= BigInt(byte);
+      h = (h * FNV1A64_PRIME) & U64_MASK;
+    }
+    count += 1;
+    xor ^= h;
+    sum = (sum + h) & U64_MASK;
+  }
+  return { count, xor: hex64(xor), sum: hex64(sum) };
+}
+
+/** FNV-1a 64 的 offset basis / prime（与引擎 `repo.rs::fnv1a64` 同一对常量） */
+const FNV1A64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A64_PRIME = 0x100000001b3n;
+const U64_MASK = 0xffffffffffffffffn;
+
+function hex64(value: bigint): string {
+  return value.toString(16).padStart(16, "0");
+}
+
+/**
+ * **自举**一个会话的耐久标记：流式扫一遍权威日志（只留 id 集合，正文一进即弃），
+ * 然后把"日志里活着、索引里也有"的 id 批量标记为耐久。
+ *
+ * 为什么必须存在：`trim_candidates` 只返回**已标记**的行。当标记表为空
+ * （外部生成的 JSONL / 迁移 / 空库恢复）时，维护会**永远裁 0 条**且没有任何
+ * 自愈路径 —— 日志侧不会再有新的追加写来补标记。自举把这条路径补上，
+ * 同时**不放宽**任何耐久闸门：标记的仍然是"日志里确实有"的 id。
+ *
+ * 2026-12：整会话先走摘要核验（一条 SQL 落全部标记）；不匹配/老引擎退回逐批。
+ *
+ * 读不到日志时返回 `ok:false`（调用方按"本轮推迟"处理，绝不假装没有可裁的）。
+ */
+export async function bootstrapSessionLogDurability(sessionId: string): Promise<{
+  ok: boolean;
+  logIds: number;
+  deletedIds: number;
+  marked: number;
+  /** 是否走成了"摘要核验 + 一条 SQL"的整会话路径（false = 逐批退路） */
+  verified: boolean;
+  reason?: string;
+}> {
+  try {
+    const { sessionLogIdState } = await import("./session-jsonl");
+    const state = await sessionLogIdState(sessionId);
+    const { marked, verified } = await markSessionLogDurableIds(sessionId, state.live, {
+      fullSet: true,
+    });
+    return { ok: true, logIds: state.live.size, deletedIds: state.deleted.size, marked, verified };
+  } catch (e) {
+    return {
+      ok: false,
+      logIds: 0,
+      deletedIds: 0,
+      marked: 0,
+      verified: false,
+      reason: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+/**
  * 会话**轮转游标**（模块级）。
  *
  * 为什么需要它：按"每轮取前 N 个会话"实现时，排在前面的会话会永远占据名额，
@@ -276,6 +557,8 @@ const trimRemainingCandidates = new Map<string, number>();
 export function __resetTrimRotationForTests(): void {
   trimRotationCursor = 0;
   trimRemainingCandidates.clear();
+  // 能力探测结果也必须归零：否则一个用例里"老引擎"的结论会污染下一个用例
+  trimSessionSupport = null;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(TRIM_ROTATION_STORAGE_KEY);
@@ -314,6 +597,15 @@ export interface TrimIndexedMessagesResult {
    * 与"跳过"的区别：轮转游标会越过它们，下一次维护一定还会轮到（见 `trimRotationCursor`）。
    */
   deferredSessions: number;
+  /**
+   * 本次**自举了耐久标记**的会话数（日志里已有、但 `message_log_durable` 没有标记）。
+   *
+   * 这是 500k 单会话 soak 暴露的形态：没有标记 ⇒ 候选永远为空 ⇒ 维护永远裁 0 条。
+   * 自举之后裁剪走的是**同一条**既有闸门（`trim_candidates` 的 EXISTS），没有放宽。
+   */
+  bootstrappedSessions: number;
+  /** 自举时**新增**的耐久标记数 */
+  bootstrappedMarked: number;
 }
 
 /** `messages.trim_candidates` 的一行（引擎只回这两列，不含正文） */
@@ -327,6 +619,13 @@ interface TrimCandidatesPage {
   hasMore: boolean;
   /** `with_total: true` 时是整会话剩余候选数；否则明确为 `null` */
   total: number | null;
+  /**
+   * 本页为空时：是否有**未标记耐久**的候选被挡在门外（老库/标记写入失败）。
+   *
+   * 这是"本轮推迟"与"确实没什么可裁"的唯一区分依据 —— 少了它，维护日志会把
+   * "老会话还没回填"说成"0 条"（本仓反复消灭的假成功形态）。
+   */
+  hasUnmarked: boolean;
 }
 
 /** 引擎结构化命令通道（`StorageDataPort.command` 的最小形状） */
@@ -361,6 +660,7 @@ async function readTrimCandidates(
     items?: unknown;
     has_more?: unknown;
     total?: unknown;
+    has_unmarked?: unknown;
   } | null;
   if (!raw || typeof raw !== "object") {
     throw new Error("messages.trim_candidates 返回了空结果（期望结构化对象）");
@@ -385,6 +685,7 @@ async function readTrimCandidates(
     items,
     hasMore: typeof raw.has_more === "boolean" ? raw.has_more : items.length >= limit,
     total: typeof raw.total === "number" && Number.isFinite(raw.total) ? raw.total : null,
+    hasUnmarked: raw.has_unmarked === true,
   };
 }
 
@@ -548,6 +849,15 @@ export async function waitForMessageMirrors(
  * 本函数**不再** `ensureLoaded`、不再读 `isLoaded` / `isTruncated`、不再看 `message_count`
  * —— 这三者都不再是裁剪的前提。
  *
+ * ## 2026-12：500k 单会话的形态改用**单语句**（`messages.trim_session`）
+ *
+ * 候选页方案的问题不是"会 OOM"，而是**批数 × 每批两次 IPC 的时间**：10 万行 = 200 批，
+ * 真机 ~2.5 s/批 ⇒ 单会话 ~5 分钟；500k 的单会话 soak 里这条维护链永远跑不完。
+ * 现在优先发**一条** `messages.trim_session { session_id, keep }`：判定条件（保留窗口 /
+ * 耐久闸门 / 附件排除）全在 SQL 里，一个写事务内完成，只回计数。
+ * 老引擎不认识这条命令（`UNSUPPORTED`）时**退回**下面的候选页循环 —— 行为与提速前
+ * 逐字一致，不做任何闸门放宽。
+ *
  * ## 为什么是软删除 + `trimmed` 标记（不是硬删除）
  *
  * 硬删除会踢掉一个隐藏依赖：`message_feedback.message_id` 是**外键指向 `messages(id)`**。
@@ -589,6 +899,8 @@ export async function trimIndexedMessages(
     skippedUnreadableLog: 0,
     failedSessions: 0,
     deferredSessions: 0,
+    bootstrappedSessions: 0,
+    bootstrappedMarked: 0,
   };
 
   const port = rustMessagePort();
@@ -611,8 +923,9 @@ export async function trimIndexedMessages(
     return out;
   }
 
-  const { durableMessageIds, flushSessionLogWrites } = await import("./session-jsonl");
-  // 耐久性检查要读日志：先把在途追加写等齐（否则会把"刚写还在队列里"误判成"日志没有"）
+  const { flushSessionLogWrites } = await import("./session-jsonl");
+  // 在途追加写要先落定：耐久标记是在追加成功**之后**写的（顺序即事实），
+  // 否则会把"刚写进日志、标记还在队列里"误判成"耐久未知"。
   await flushSessionLogWrites();
 
   const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) => r);
@@ -690,8 +1003,6 @@ export async function trimIndexedMessages(
     maxBatches: number,
   ): Promise<{ used: number; remaining: number }> => {
     let cursor: { timestamp: number; id: string } | null = null;
-    /** 本会话的耐久 id 集合（第一次需要时读一次；只留 id，不物化正文） */
-    let durable: Set<string> | null = null;
     /** 本会话带附件的消息 id（第一次需要时读一次） */
     let attachmentIds: Set<string> | null = null;
     let used = 0;
@@ -701,6 +1012,84 @@ export async function trimIndexedMessages(
     let lastHasMore = false;
     /** 是否可能还有剩余候选（1 = 下一轮还得来；0 = 已清空） */
     let remaining = 0;
+    /**
+     * 耐久标记自举只做一次（遇到 `has_unmarked` 时）：扫日志是一次 O(日志) 的读，
+     * 同一会话在**同一轮维护里**重复做没有意义。自举成功后游标不动、重读这一页。
+     */
+    let durabilityBootstrapped = false;
+
+    /*
+     * **单语句批量裁剪**（`messages.trim_session`，500k soak 的修法）。
+     *
+     * 候选页 + `messages.trim` 每批 500 行要两次 IPC：10 万行 = 200 批 ≈ 5 分钟/会话，
+     * 而判定条件（保留窗口 / 耐久闸门 / 附件排除）本来全是 SQL。
+     * 支持它的引擎上，本会话**只发这一条命令**：一个写事务、一次 UPDATE、只回计数，
+     * 没有候选循环、没有 100k 批数上限。
+     *
+     * 附件排除与耐久闸门都在 SQL 里（`NOT EXISTS(attachments)` /
+     * `EXISTS(message_log_durable)`），所以这里**不需要**附件镜像，也不需要耐久 id 集合。
+     *
+     * 老引擎回 `UNSUPPORTED` ⇒ 记住并退回下面的候选页循环（行为与提速前一致）。
+     * 其它错误照常抛给调用方（按会话计失败，下一轮重试）。
+     */
+    if (trimSessionSupport !== false) {
+      try {
+        const bulk = (await command.call(port.data, "messages.trim_session", {
+          session_id: sessionId,
+          keep: keepPerSession,
+        })) as { hidden?: unknown; written?: unknown } | null;
+        let hidden = Number(bulk?.hidden ?? bulk?.written ?? 0);
+        if (!Number.isFinite(hidden) || hidden < 0) {
+          throw new Error("messages.trim_session 回报的 hidden 不是合法数字");
+        }
+        /**
+         * 小日志（<8MB）不会被维护的“大会话自举”覆盖；如果耐久标记为空，
+         * 单语句裁剪会静默返回 0。这里做一次有界探测：只有确有未标记候选时才自举，
+         * 自举成功后重试同一条语句。不是放宽闸门，而是补上“老库/外部日志”的事实。
+         */
+        if (hidden === 0 && !durabilityBootstrapped) {
+          const probe = await readTrimCandidates(
+            command,
+            port.data,
+            sessionId,
+            keepPerSession,
+            1,
+            null,
+          );
+          if (probe.hasUnmarked) {
+            durabilityBootstrapped = true;
+            const boot = await bootstrapSessionLogDurability(sessionId);
+            if (boot.ok) {
+              out.bootstrappedSessions++;
+              out.bootstrappedMarked += boot.marked;
+              const retry = (await command.call(port.data, "messages.trim_session", {
+                session_id: sessionId,
+                keep: keepPerSession,
+              })) as { hidden?: unknown; written?: unknown } | null;
+              const again = Number(retry?.hidden ?? retry?.written ?? 0);
+              if (!Number.isFinite(again) || again < 0) {
+                throw new Error("messages.trim_session 重试回报的 hidden 不是合法数字");
+              }
+              hidden = again;
+            }
+          }
+        }
+        trimSessionSupport = true;
+        out.deletedMessages += hidden;
+        /*
+         * 镜像同步：批量路径**没有 id 数组**（那正是它快的原因 —— 500k 个 id 跨 IPC
+         * 约 20 MB）。引擎是权威：下一次整会话加载会让镜像与引擎对齐。
+         * 这里刻意不为了同步再反向查一遍 id 列表（那会把批量路径的收益全部抵消）。
+         */
+        return { used: 1, remaining: 0 };
+      } catch (e) {
+        if (!isUnsupportedTrimSessionError(e)) throw e;
+        trimSessionSupport = false;
+        console.log(
+          "[Index] 引擎不支持 messages.trim_session（老引擎）→ 退回候选页批量裁剪（行为不变）",
+        );
+      }
+    }
 
     while (used < maxBatches) {
       const page = await readTrimCandidates(
@@ -713,7 +1102,47 @@ export async function trimIndexedMessages(
       );
       if (cursor === null) candidateTotal = page.total;
       lastHasMore = page.hasMore;
-      if (page.items.length === 0) break;
+      if (page.items.length === 0) {
+        /**
+         * **空页 ≠ 没有可裁**：引擎只返回"已标记耐久"的候选，未标记的（老库还没回填 /
+         * 标记写入失败）会被挡在门外，并通过 `has_unmarked` 如实告诉我们是"推迟"。
+         *
+         * 这里不再读日志、不建 id Set —— 耐久性已经是库内事实（`message_log_durable`），
+         * 由追加/回填成功路径逐批写入（见 `session-jsonl` 的 `markSessionLogDurable`）。
+         *
+         * ## 2026-12：但"库内事实"允许为空（500k soak 的形态）
+         *
+         * 标记是**写路径的副产品**；外部生成的日志或迁移过来的库没有任何标记，
+         * 于是这里会**每一轮**都推迟，永远裁 0 条 —— 用户看到的是"维护从不裁剪"。
+         * 现在先做一次**有界自举**：流式扫一遍日志、把日志里确实存在的 id 批量标记，
+         * 然后重读候选页。这是补事实，不是放宽闸门。
+         */
+        if (page.hasUnmarked && !durabilityBootstrapped) {
+          durabilityBootstrapped = true;
+          const boot = await bootstrapSessionLogDurability(sessionId);
+          if (boot.ok) {
+            out.bootstrappedSessions++;
+            out.bootstrappedMarked += boot.marked;
+            console.log(
+              `[Index] 会话 ${sessionId} 的耐久标记为空（日志 ${boot.logIds} 条、墓碑 ${boot.deletedIds} 条）→` +
+                ` 已自举标记 ${boot.marked} 条，重新读取候选（既有耐久闸门不变）`,
+            );
+            continue;
+          }
+          console.warn(
+            `[Index] 会话 ${sessionId} 的耐久标记自举失败（${boot.reason ?? "原因未知"}）→ 本次仍按"耐久未知"推迟`,
+          );
+        }
+        if (page.hasUnmarked) {
+          out.skippedSessions++;
+          out.skippedNoLog++;
+          console.warn(
+            `[Index] 会话 ${sessionId} 有候选但**耐久未知**（日志标记还没补上）→ 本次不裁（下一轮/回填后会继续）`,
+          );
+          return { used, remaining: 1 };
+        }
+        break;
+      }
 
       const lastItem = page.items[page.items.length - 1];
       const nextCursor = { timestamp: lastItem.timestamp, id: lastItem.id };
@@ -725,26 +1154,6 @@ export async function trimIndexedMessages(
         throw new Error("messages.trim_candidates 的游标没有前进（下一页最后一行与游标相同）");
       }
 
-      // ---- 耐久性：只有已经写进权威 JSONL 的消息才允许裁 ----
-      if (durable === null) {
-        try {
-          durable = await durableMessageIds(sessionId);
-        } catch (e) {
-          out.skippedSessions++;
-          out.skippedUnreadableLog++;
-          console.warn(
-            `[Index] 会话 ${sessionId} 的权威日志读不出来（耐久性未知）→ 本次不裁:`,
-            e,
-          );
-          return { used, remaining: 1 };
-        }
-        if (durable.size === 0) {
-          // 老会话尚未回填 → 一律不动（日志是这套架构的权威副本，它没覆盖就没有可恢复的来源）
-          out.skippedSessions++;
-          out.skippedNoLog++;
-          return { used, remaining: 1 };
-        }
-      }
       // ---- 附件排除：附件行不在 JSONL 里，裁掉消息会让附件归属断掉 ----
       if (attachmentIds === null) {
         const attachmentRows = domainReadMany<Record<string, unknown>>(
@@ -772,11 +1181,14 @@ export async function trimIndexedMessages(
       }
 
       // 收窄成局部常量：闭包里 `let` 的可空性不会被 TS 保留（上面已提前 return）
-      const durableIds = durable;
       const attachments = attachmentIds;
+      /**
+       * 候选已经由引擎按"耐久已标记"过滤过（SQL EXISTS），这里只再排除附件消息。
+       * 渲染进程**不持有**任何全量 id 集合 —— 与会话多大无关。
+       */
       const deletable = page.items
         .map((item) => item.id)
-        .filter((id) => durableIds.has(id) && !attachments.has(id));
+        .filter((id) => !attachments.has(id));
       if (deletable.length > 0) {
         const outcome = (await command.call(port.data, "messages.trim", {
           session_id: sessionId,
@@ -1792,6 +2204,13 @@ function buildLogCacheEntry(
   source: SessionLogMessages,
   totalCount: number,
   allIdsHint: string[] | null = null,
+  /**
+   * 强制标 partial（调用方明确知道"窗口没有覆盖整份日志"）。
+   *
+   * 2026-12（L2）新增：尾部读取不再整扫，`totalCount` 可能来自索引计数，正好等于窗口条数 ——
+   * 只按 `messages.length < totalCount` 判会把"只有尾部"误判成"完整驻留"。
+   */
+  forcePartial = false,
 ): SessionLogCacheEntry {
   if (totalCount <= 0) {
     return { messages: [], totalCount: 0, allIds: null, bytes: 0, partial: false };
@@ -1825,10 +2244,15 @@ function buildLogCacheEntry(
     start = i;
   }
   const messages = source.slice(start);
-  const partial = messages.length < totalCount;
-  const allIds = partial
-    ? (allIdsForBudget ?? source.map((m) => String((m as { id?: unknown }).id ?? "")))
-    : null;
+  const partial = forcePartial || messages.length < totalCount;
+  /**
+   * ⚠️ 只有**真正持有全量 id**（`allIdsHint`）时才写 `allIds`。
+   *
+   * 旧代码在"partial 但没有 hint"时用 `source.map(id)` 补一份 —— 那在"窗口就是全量"的
+   * 调用里是对的，但 2026-12 起尾部读取拿不到全量 id，补出来的只是**最后 500 个**，
+   * `fts.rebuild` 会把未驻留的历史当孤儿删掉。未知就保持 `null`（调用方据此跳过 FTS 对齐）。
+   */
+  const allIds = partial ? allIdsForBudget : null;
   const bytes = bodyBytes + (allIds ? idListBytes(allIds) : 0);
   return { messages, totalCount, allIds, bytes, partial };
 }
@@ -2176,13 +2600,298 @@ function sessionIdFromLogMirror(messageId: string): string | null {
   return null;
 }
 
+/* ─────────────────── 日志 → 索引：流式重建（2026-12，Agent L） ─────────────────── */
+
 /**
- * 把会话的追加日志读进内存镜像（进入会话时调用一次）。
- * 之后 listMessagesMerged 就能同步合并出被索引裁掉的历史。
+ * 重建时每批 upsert 多少条。
+ *
+ * 与引擎的页大小（`MAX_MESSAGE_PAGE_LIMIT = 500`）同一量级但更小：重建是**后台维护**，
+ * 每批之间要能把控制权交回事件循环（IPC 往返），一批 200 条 ≈ 20k 条 = 100 批。
  */
+export const SESSION_INDEX_REBUILD_BATCH = 200;
+
+export interface SessionIndexRebuildResult {
+  sessionId: string;
+  /** 日志读得到吗（false ⇒ `error` 非空；此时**没有**任何"重建完成"的含义） */
+  readable: boolean;
+  error: Error | null;
+  /** 成功写进索引（含 tool_calls）的消息行数 */
+  upserted: number;
+  /** 按墓碑从索引里删掉的行数（`written` 回报；没有回报时是**请求数**） */
+  deletedTombstones: number;
+  /** 实际回调的批数 */
+  batches: number;
+  /** 失败的 upsert / delete 次数（>0 ⇒ 本次重建**没有**完成，不能当成成功） */
+  failedWrites: number;
+  /** 日志里活着的消息数（去重、去墓碑后；用于与 `messages.count` 对账） */
+  totalCount: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+  /** 没有可用写入通道（端口 / `data` 不在）——"没跑"，不是"0 条" */
+  skippedUnavailable: boolean;
+}
+
 /**
- * 把会话的追加日志读进内存镜像（进入会话时调用一次）。
- * 之后 listMessagesMerged 就能同步合并出被索引裁掉的历史。
+ * 把一条**权威日志记录**投影成 `messages.upsert_index` 的参数。
+ *
+ * 与 `writeIndexViaRust` 的区别是**方向**：那条是"内存里的 `Message` → 索引"，
+ * 这里是"日志记录 → 索引"。两份字段清单必须对齐 `logRecordForMessage` 的白名单
+ * （`hidden` / `toolCalls` / `generatedFiles` / `retrievedSources` / `metadata`）——
+ * 少一个字段，重建之后那个字段就永久消失（这个文件里已经为 `hidden` / 附件 / 引用来源
+ * 各付过一次代价）。
+ *
+ * `hidden` 一律**显式**写（0 或 1）：日志是权威，非 0 才写、读侧 `?? 0` 的约定
+ * 只适用于"未提供 = 不动"；重建是"这条日志说什么，索引就该是什么"。
+ * `trimmed` 刻意不传 —— 引擎的 `MessageFields` 里没有这一列（见 `session-log-bridge.ts`
+ * 的同一条注释），传一个没人读的参数会让下一个人以为它生效了。
+ */
+function indexParamsFromLogRecord(rec: JsonlMessageRecord, sessionId: string): Record<string, unknown> {
+  const r = rec as unknown as Record<string, unknown>;
+  const toolCalls = Array.isArray(r.toolCalls) ? (r.toolCalls as unknown[]) : null;
+  return {
+    id: rec.id,
+    session_id: sessionId,
+    role: typeof rec.role === "string" ? rec.role : "user",
+    content: typeof rec.content === "string" ? rec.content : "",
+    reasoning: typeof r.reasoning === "string" ? r.reasoning : null,
+    timestamp: typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp) ? rec.timestamp : Date.now(),
+    model: typeof r.model === "string" ? r.model : null,
+    status: typeof r.status === "string" ? r.status : "done",
+    generated_files: r.generatedFiles ?? null,
+    retrieved_sources: r.retrievedSources ?? null,
+    metadata: r.metadata ?? null,
+    hidden: hiddenFlagOf(rec),
+    // 未提供 = 不动（与 `upsert_index` 的 CASE WHEN 语义一致）；日志里有就必须送回去
+    tool_calls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
+  };
+}
+
+/** 结构化命令优先（`this` 必须绑在 `port.data` 上，见 `writeIndexViaRust` 第 192 波的真机教训） */
+function indexWriteCaller(port: RustMessagePortLike): ((cmd: string, params: Record<string, unknown>) => Promise<unknown>) | null {
+  const data = port.data as unknown as {
+    command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    execute?: (cmd: string, params?: Record<string, unknown>) => Promise<unknown>;
+  };
+  if (typeof data?.command === "function") {
+    return (cmd, params) => data.command!.call(port.data, cmd, params);
+  }
+  if (typeof data?.execute === "function") {
+    return (cmd, params) => data.execute!.call(port.data, cmd, params);
+  }
+  return null;
+}
+
+/**
+ * 从**权威日志**重建一个会话的查询索引（流式、有界、幂等）。
+ *
+ * ## 它修的是哪条残余
+ *
+ * 「索引缺失/落后 ⇒ 界面说读不到」这条兜底一直没有：唯一的重建入口
+ * `session-log-bridge.ts::rebuildIndexFromSessionLogs` 会先把**每个会话的全部消息**
+ * 读进一个数组（`batches: Array<{messages: [...]}>`），再一次性发给
+ * `messages.rebuild_index` —— 也就是说"修索引"这件事本身要付整份日志的内存代价。
+ *
+ * 现在：`forEachSessionMessageBatch` 按批（≤ `SESSION_INDEX_REBUILD_BATCH`）交记录，
+ * 这里逐条 `messages.upsert_index`（引擎单事务复合写：主行 + JSON 列 + tool_calls），
+ * **同一时刻只驻留一批**。与日志多大无关。
+ *
+ * ## 语义（逐条对齐日志）
+ *
+ * - **后写者胜**：只写每个 id 的最后一条快照（由流式 API 保证），重复调用天然幂等；
+ * - **墓碑**：最后一条记录是墓碑的 id 走 `messages.delete`（`confirm_bulk`），
+ *   否则"删过的消息"会在重建后复活；
+ * - **工具调用**：`tool_calls` 随 `upsert_index` 一起写（同一条 IPC），不会分叉；
+ * - **写失败不静默**：`failedWrites > 0` 时 `readable` 仍为 true，但调用方必须按
+ *   "本次没重建完"处理（`ensure…` 会把状态记成 `failed` 并让下一次重试）。
+ *
+ * ## 什么时候该调它
+ *
+ * - `hydrateSessionLog` 读到**大日志**（> `HYDRATE_INDEX_REBUILD_BYTES`）时后台触发一次；
+ * - 索引计数为 0 而日志非空（`messages.count` 与 `logLiveMessageCount` 对不上）；
+ * - 维护/诊断里的显式修复入口（`ensureSessionIndexRebuiltFromLog` 幂等去重）。
+ *
+ * @returns 本次重建的可核对结果（不是"成功/失败"布尔：条数、批数、失败数都要能看见）
+ */
+export async function rebuildSessionIndexFromLog(
+  sessionId: string,
+  options: { batchSize?: number } = {},
+): Promise<SessionIndexRebuildResult> {
+  const out: SessionIndexRebuildResult = {
+    sessionId,
+    readable: true,
+    error: null,
+    upserted: 0,
+    deletedTombstones: 0,
+    batches: 0,
+    failedWrites: 0,
+    totalCount: 0,
+    skippedLines: 0,
+    tornTailLines: 0,
+    salvagedLines: 0,
+    skippedUnavailable: false,
+  };
+  const port = rustMessagePort();
+  const call = port ? indexWriteCaller(port) : null;
+  if (!port || !call) {
+    out.skippedUnavailable = true;
+    return out;
+  }
+  let firstError: Error | null = null;
+  const stream = await forEachSessionMessageBatch(
+    sessionId,
+    async (batch) => {
+      out.batches++;
+      for (const record of batch.records) {
+        try {
+          await call("messages.upsert_index", indexParamsFromLogRecord(record, sessionId));
+          out.upserted++;
+        } catch (e) {
+          out.failedWrites++;
+          if (!firstError) firstError = e instanceof Error ? e : new Error(String(e));
+        }
+      }
+      if (batch.tombstones.length > 0) {
+        try {
+          const params = messageDeleteParams(batch.tombstones, "hard");
+          const r = await call("messages.delete", params);
+          const written = Number((r as { written?: unknown } | null)?.written);
+          // 回报读不到时如实按"请求数"计（不把"不知道"说成 0）
+          out.deletedTombstones += Number.isFinite(written) ? written : batch.tombstones.length;
+        } catch (e) {
+          out.failedWrites++;
+          if (!firstError) firstError = e instanceof Error ? e : new Error(String(e));
+        }
+      }
+    },
+    { batchSize: options.batchSize ?? SESSION_INDEX_REBUILD_BATCH },
+  );
+  out.readable = stream.readable;
+  out.error = stream.error ?? firstError;
+  out.totalCount = stream.totalCount;
+  out.skippedLines = stream.skippedLines;
+  out.tornTailLines = stream.tornTailLines;
+  out.salvagedLines = stream.salvagedLines;
+  if (!stream.readable) {
+    reportPersistFailure(
+      "message.rebuildSessionIndexFromLog",
+      stream.error ?? new Error("会话日志读取失败"),
+      `会话 ${sessionId} 的索引**没有**从日志重建（日志读不出来）。这不等于「日志里没有消息」：` +
+        `索引缺失期间这个会话的正文只能走日志镜像的尾部窗口。`,
+    );
+  } else if (out.upserted > 0) {
+    /**
+     * 重建只写索引，**不改日志**；镜像里那一份可能还是"重建前"的空/残缺集合
+     * （`ensureLoaded` 早已就绪 ⇒ 不会再拉）。所以按需重拉一次：
+     * 下次 `listMessages` 就能从索引里读到重建出来的行。
+     */
+    try {
+      if (port.messages?.isLoaded?.(sessionId)) port.messages.reload?.(sessionId);
+    } catch {
+      /* 重拉失败不影响重建结果：下一次整会话加载会以索引为准 */
+    }
+    console.log(
+      `[MessageStorage] 会话 ${sessionId} 的索引已从权威日志流式重建：` +
+        `${out.upserted}/${out.totalCount} 条消息、${out.batches} 批、墓碑删除 ${out.deletedTombstones} 条` +
+        (out.failedWrites > 0 ? `（⚠️ ${out.failedWrites} 次写失败）` : ""),
+    );
+  }
+  return out;
+}
+
+const indexRebuildInFlight = new Map<string, Promise<SessionIndexRebuildResult>>();
+const indexRebuildOutcome = new Map<string, "done" | "failed">();
+const INDEX_REBUILD_OUTCOME_MAX = 256;
+
+/** 该会话的"日志→索引重建"状态（`idle` = 没跑过；`running` = 在途；`done`/`failed` = 上一次的结论） */
+export function sessionIndexRebuildState(sessionId: string): "idle" | "running" | "done" | "failed" {
+  if (indexRebuildInFlight.has(sessionId)) return "running";
+  return indexRebuildOutcome.get(sessionId) ?? "idle";
+}
+
+/**
+ * 幂等去重的重建入口（hydrate 的大日志路径 / 维护调用）。
+ *
+ * 同一会话并发调用**只发一次 IO**（与 `ensureSessionLogHydrated` 同一条约定）；
+ * 结论记进 `sessionIndexRebuildState`，让"重建完了没有"有个可查的答案 ——
+ * 而不是让界面永远停在"读不到"。**失败不抛**（后台动作，不能打断调用方）。
+ */
+export function ensureSessionIndexRebuiltFromLog(sessionId: string): Promise<SessionIndexRebuildResult> {
+  const existing = indexRebuildInFlight.get(sessionId);
+  if (existing) return existing;
+  const job: Promise<SessionIndexRebuildResult> = rebuildSessionIndexFromLog(sessionId)
+    .then((result) => {
+      const ok = result.readable && result.failedWrites === 0;
+      indexRebuildOutcome.delete(sessionId);
+      indexRebuildOutcome.set(sessionId, ok ? "done" : "failed");
+      if (indexRebuildOutcome.size > INDEX_REBUILD_OUTCOME_MAX) {
+        const oldest = indexRebuildOutcome.keys().next().value;
+        if (oldest !== undefined) indexRebuildOutcome.delete(oldest);
+      }
+      return result;
+    })
+    .catch((e) => {
+      indexRebuildOutcome.delete(sessionId);
+      indexRebuildOutcome.set(sessionId, "failed");
+      console.warn(`[MessageStorage] 会话 ${sessionId} 的索引重建失败（下次会重试）:`, e);
+      return {
+        sessionId,
+        readable: false,
+        error: e instanceof Error ? e : new Error(String(e)),
+        upserted: 0,
+        deletedTombstones: 0,
+        batches: 0,
+        failedWrites: 1,
+        totalCount: 0,
+        skippedLines: 0,
+        tornTailLines: 0,
+        salvagedLines: 0,
+        skippedUnavailable: false,
+      } satisfies SessionIndexRebuildResult;
+    })
+    .finally(() => {
+      indexRebuildInFlight.delete(sessionId);
+    });
+  indexRebuildInFlight.set(sessionId, job);
+  return job;
+}
+
+/** 测试隔离：清掉重建状态（生产不需要复位它） */
+export function __resetSessionIndexRebuildStateForTests(): void {
+  indexRebuildInFlight.clear();
+  indexRebuildOutcome.clear();
+}
+
+/**
+ * 日志多大时，hydrate 除了"尾部窗口"还要**后台重建索引**。
+ *
+ * 这个数字就是旧实现里那条"太大就说读不到"的 64 MiB 护栏。护栏本身是错的
+ * （读不了 ≠ 没有数据），但它指出的**峰值**是真的；现在峰值由流式尾部窗口消掉，
+ * 这个阈值改成一件**建设性**的事：超过它说明这份日志大到"索引很可能缺失/落后过"，
+ * 顺手用同一份流式读把索引补上（`ensureSessionIndexRebuiltFromLog`）。
+ */
+const HYDRATE_INDEX_REBUILD_BYTES = 64 * 1024 * 1024;
+
+/**
+ * 把会话的追加日志读进内存镜像（进入会话时调用一次）—— **流式尾部窗口，无尺寸上限**。
+ *
+ * ## 2026-12（Agent L）：删掉"日志太大 ⇒ 永久读不到"
+ *
+ * 旧实现在这里有一条 `size > 64MiB ⇒ logReadFailures.add(sessionId); return 0`。
+ * 它的动机（`readSessionMessages` 会把整份日志解析成对象）是真的，但后果不是：
+ * 一旦 SQLite 索引缺失或落后（本仓真实发生过），**这个会话的正文就永久读不出来** ——
+ * 界面显示"读不到"，而权威副本就在磁盘上、完整无损。用户已明确否决这种"按大小放弃"。
+ *
+ * 现在：
+ * 1. `readSessionLogTail` **只读尾部**（EOF 附近 1 MB 起，不够再几何加倍，硬预算 16 MB；
+ *    滑动窗口只留最近 500 条）—— **O(尾部)，不是 O(文件)**：201 MB / 500k 行也不再整扫；
+ * 2. 超过 `HYDRATE_INDEX_REBUILD_BYTES` 时，后台用流式批重建索引
+ *    （`ensureSessionIndexRebuiltFromLog`，幂等去重、失败可重试）——
+ *    于是"索引缺失"从"永久读不到"变成"等一次重建就好"，且 `sessionIndexRebuildState`
+ *    让调用方/诊断能查到重建进行到哪一步；
+ * 3. 返回值：尾部覆盖整份日志时是**日志真实条数**；否则先用 O(1) 的 `messages.count`
+ *    （索引计数，不读正文），索引也不可用时退化为窗口条数（下界）—— 缓存 entry 会
+ *    **强制标 partial**，调用方的"还有更多"判据不会被窗口骗成"到底了"。
  *
  * 成功（哪怕读到 0 条）→ 写进镜像，`sessionLogReadState` 变 `hydrated`；
  * 失败 → 记进 `logReadFailures`（`failed`），**不写镜像**
@@ -2195,42 +2904,63 @@ export async function hydrateSessionLog(sessionId: string): Promise<number> {
    * 于是"释放瞬间正好在途的那次 hydrate"不会把刚释放的正文又写回来。
    * 返回值照常给条数（调用方不受影响）。
    *
-   * ⚠️ 必须放在**任何 await 之前**（包括下面的 sessionLogSize）：否则“读取期间
-   * 被释放”的判据会从释放之后才开始记账，LC-4 会退回 hydrated。
+   * ⚠️ 必须放在**任何 await 之前**：否则“读取期间被释放”的判据会从释放之后才记账。
    */
   const epochAtStart = logReleaseEpoch.get(sessionId) ?? 0;
-  /**
-   * 峰值护栏：readSessionMessages 会先把整份 JSONL 解析成对象再截尾。
-   * 超大日志（>64MiB）即使稳态只保留 500 条，解析峰值仍可能把渲染进程打爆。
-   * 此时不读全文：标 failed（界面说“读不到”，不是“空会话”），历史正文走 messages.page。
-   */
-  const MAX_LOG_HYDRATE_BYTES = 64 * 1024 * 1024;
   try {
-    const size = await sessionLogSize(sessionId);
-    if (size !== null && size > MAX_LOG_HYDRATE_BYTES) {
-      logReadFailures.add(sessionId);
-      console.warn(
-        `[SessionJSONL] 会话 ${sessionId} 日志 ${size} 字节 > ${MAX_LOG_HYDRATE_BYTES}：` +
-          "不在渲染进程整份解析；历史正文请走 messages.page，索引缺失时显示“读不到”而不是欢迎页",
-      );
-      return 0;
+    const tail = await readSessionLogTail(sessionId, {
+      maxMessages: MAX_LOG_MESSAGES_PER_SESSION,
+      collectIds: true,
+    });
+    if (!tail.readable) {
+      // 读失败（IPC / 权限 / 格式版本太新）：如实 failed，绝不写空镜像
+      throw tail.error ?? new Error("会话日志读取失败");
     }
-  } catch {
-    /* 取大小失败不阻塞后面的原有读取：不存在/不可读会在 readSessionMessages 里如实失败 */
-  }
-  try {
-    const { messages } = await readSessionMessages(sessionId);
     if ((logReleaseEpoch.get(sessionId) ?? 0) !== epochAtStart) {
       logReadFailures.delete(sessionId);
-      return messages.length;
+      return tail.totalCount ?? tail.messages.length;
     }
     /**
-     * WS4：写入的是**有界尾部窗口**（最多 500 条 / 64MB），不是整份解析结果。
-     * 返回值仍是日志里的真实条数（调用方契约不变）；更早的历史由分页 API 读。
+     * WS4：写入的是**有界尾部窗口**（最多 500 条 / 64MB 预算），不是整份日志。
+     * 窗口按文件序取"最后一次出现"，再按 timestamp 排序 —— 与 `readSessionMessages`
+     * 的排序口径一致（缓存与分页 API 的边界靠 timestamp 判"更旧"）。
      */
-    storeLogCacheEntry(sessionId, buildLogCacheEntry(messages, messages.length));
+    const window = [...tail.messages].sort(
+      (a, b) => ((a as { timestamp?: number }).timestamp ?? 0) - ((b as { timestamp?: number }).timestamp ?? 0),
+    );
+    /**
+     * ## 计数口径（2026-12，L2：尾部读取之后）
+     *
+     * `readSessionLogTail` 不再整扫日志，所以**只有尾部覆盖整份日志时** `totalCount` 才是
+     * 确切值（小会话 / 500 条以内）。拿不到时用引擎 **O(1) 的 `messages.count`**
+     * （不读正文、不加载镜像）回答；索引也不可用就退化成"窗口条数"这个**下界**，
+     * 并把 entry 强制标 partial —— 宁可在重建完成前少报，也**绝不**再说"到底了"。
+     */
+    let totalCount: number;
+    if (tail.totalCount !== null) {
+      totalCount = tail.totalCount;
+    } else {
+      const facts = await warmSessionMessageCounts(sessionId).catch(() => null);
+      totalCount = Math.max(window.length, facts?.total ?? 0);
+    }
+    // 计数期间也可能发生释放（`warmSessionMessageCounts` 是一次 await）⇒ 写回前再比一次
+    if ((logReleaseEpoch.get(sessionId) ?? 0) !== epochAtStart) {
+      logReadFailures.delete(sessionId);
+      return totalCount;
+    }
+    storeLogCacheEntry(
+      sessionId,
+      buildLogCacheEntry(window, totalCount, tail.liveIds, tail.complete === false),
+    );
     logReadFailures.delete(sessionId);
-    return messages.length;
+    if (tail.size > HYDRATE_INDEX_REBUILD_BYTES && totalCount > 0) {
+      /**
+       * 大日志：**不放弃**。尾部窗口已经让界面有内容可渲染；这里再后台把索引补齐，
+       * 让 `messages.page` / 完整历史重新可用（幂等去重，失败下一次进会话再试）。
+       */
+      void ensureSessionIndexRebuiltFromLog(sessionId);
+    }
+    return totalCount;
   } catch (e) {
     logReadFailures.add(sessionId);
     console.warn("[SessionJSONL] 读取日志失败（回退到索引）:", e);
@@ -2392,18 +3122,23 @@ export function __resetSessionLogReadFailuresForTests(): void {
  * `null` 是"日志还没读、我不知道"—— 把后者当成 0 会让对账得出"索引比日志多"的
  * 假结论，从而**永远发现不了真正落后的会话**。
  *
- * 口径对齐 `messages.count.total`：**含 hidden**（压缩/裁剪是软删除，行留在库里），
- * 因此这里数的是 `readSessionMessages` 去重、去墓碑之后留下的全部记录。
+ * 口径对齐 `messages.count.total`：**含 hidden**（压缩/裁剪是软删除，行留在库里）。
+ * 小会话（尾部覆盖整份日志）来自日志去重/去墓碑后的精确计数；大日志来自 O(1) 的索引计数
+ * （或"窗口条数"这个下界，见函数内注释）。
  */
 export function logLiveMessageCount(sessionId: string): number | null {
   const entry = cachedLogMessages.get(sessionId);
   if (!entry) return null;
   /**
-   * WS4：返回**日志里的真实条数**（`totalCount`），不是尾部窗口的条数。
+   * WS4：返回的是 entry 的 `totalCount`（不是尾部窗口的条数）。
    *
    * 缓存可能只保留最后 500 条（`sessionLogCachePartial`），但维护对账 / store 的
-   * "还有更多"要的是真实总数 —— 返回 `messages.length` 会把 8000 条的会话谎报成 500 条，
-   * 让 `indexRows < logIds` 永远不成立（漏报落后），或让界面以为只有 500 条。
+   * "还有更多"要的是总数 —— 返回 `messages.length` 会把 8000 条的会话谎报成 500 条。
+   *
+   * ⚠️ 2026-12（L2）：尾部读取不整扫日志，所以 `totalCount` 在**大日志**上来自
+   * O(1) 的 `messages.count`（索引计数）；索引也不可用时它是"窗口条数"这个**下界**，
+   * 同时 `sessionLogCachePartial()` 为 true。调用方若需要"确切的日志总数"，
+   * 只能在索引重建完成后重新读，或改用 `readSessionMessages`（会整扫，别在打开会话时用）。
    */
   return entry.totalCount;
 }
@@ -2658,6 +3393,19 @@ export async function rebuildSessionFts(sessionId: string): Promise<{ removed: n
    * 历史）不被当成孤儿删掉。若没有缓存（未 hydrate），保持既有行为（空集合）。
    */
   const keepEntry = cachedLogMessages.get(sessionId);
+  /**
+   * ⚠️ 2026-12（L2）：partial 但 `allIds === null` = **全量 id 未知**（尾部读取拿不到）。
+   *
+   * 这时绝不能拿窗口里的 500 个 id 当 `keep_ids` —— 那会把未驻留的历史当孤儿从 FTS 删掉
+   * （搜索静默少掉几百条）。宁可不做这次对齐（诚实返回 0/0 + 留一条 warn），
+   * 等索引重建 / 下次完整读之后 `allIds` 可用再做。
+   */
+  if (keepEntry?.partial && keepEntry.allIds === null) {
+    console.warn(
+      `[FTS] 会话 ${sessionId} 的日志只读到了尾部、全量 id 未知：跳过本次 fts.rebuild（宁可不删孤儿，也不误删历史）`,
+    );
+    return out;
+  }
   const keepIds = keepEntry ? (keepEntry.allIds ?? keepEntry.messages.map((m) => m.id)) : [];
   try {
     /**

@@ -50,6 +50,23 @@ fn create_messages(engine: &Engine, session_id: &str, rows: &[(String, i64)]) {
         .collect();
     let out = call(engine, "messages.create_many", json!({ "items": items }));
     assert_eq!(out["written"], json!(rows.len()), "create_many 必须写全");
+    /*
+     * 2026-12：裁剪只认**耐久已标记**的行（消息成功写进权威 JSONL 之后才标记）。
+     * 引擎侧契约测试不跑渲染侧的日志写入，所以这里显式补标记 —— 与真实写路径
+     * （`appendSessionMessage` 成功后 `messages.mark_log_durable`）同一形态。
+     * 未标记的行**不许被裁**由 `messages_durable.rs` 单独守。
+     * 单次标记上限 500，与真实写路径一样分块。
+     */
+    for chunk in rows.chunks(500) {
+        call(
+            engine,
+            "messages.mark_log_durable",
+            json!({
+                "session_id": session_id,
+                "ids": chunk.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            }),
+        );
+    }
 }
 
 fn candidates(engine: &Engine, params: Value) -> Value {

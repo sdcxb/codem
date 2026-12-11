@@ -48,6 +48,12 @@ pub const COMMANDS: &[&str] = &[
     "events.append",
     "events.append_batch",
     "events.list",
+    // 2026-12：事件读的**有界形态**（整会话 `readAll` 的引擎侧替代）。
+    // `events.page` 是 `after_seq` keyset 分页（严格 1..=500，回 rows + has_more + total）；
+    // `events.latest` 只回 `MAX(timestamp)/MAX(seq)/COUNT` 三个聚合，**不回事件行**
+    // （time-context 每轮只需要「上一条可见消息的时间」，不该为此读整会话）。
+    "events.page",
+    "events.latest",
     "events.count",
     "events.watermark",
     "events.delete_session",
@@ -77,6 +83,17 @@ pub const COMMANDS: &[&str] = &[
     // `trim_candidates` 只回 O(page) 的 (id, timestamp)；`trim` 只改标记、不删行。
     "messages.trim_candidates",
     "messages.trim",
+    // 2026-12：**整会话单语句裁剪**（500k soak：200 批 × 2.5 s/批 → 一条 UPDATE）。
+    // 判定条件与 `trim_candidates` 逐字一致，返回只有计数 —— 不再有批数上限。
+    "messages.trim_session",
+    // 2026-12：耐久事实（追加成功后逐批写标记）。裁剪候选只认已标记的行 ——
+    // 渲染侧不再需要为「哪些 id 已耐久」扫整份日志建 Set。
+    "messages.mark_log_durable",
+    // 2026-12：**整会话**耐久标记的引擎侧核验（500k soak：逐 id 标记 766 次 IPC → 1 次）。
+    // `log_id_set_digest` 是只读指纹（count/xor/sum），`mark_log_durable_verified`
+    // 在同一写事务里重算并比对 —— 不一致**绝不标记**（调用方退回逐批路径）。
+    "messages.log_id_set_digest",
+    "messages.mark_log_durable_verified",
     "messages.count",
     "context_epochs.upsert",
     "context_epochs.list",
@@ -225,6 +242,8 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "events.append" => repo::events_append(engine, params),
         "events.append_batch" => repo::events_append_batch(engine, params),
         "events.list" => repo::events_list(engine, params),
+        "events.page" => repo::events_page(engine, params),
+        "events.latest" => repo::events_latest(engine, params),
         "events.count" => repo::events_count(engine, params),
         "events.watermark" => repo::events_watermark(engine, params),
         "events.delete_session" => repo::events_delete_session(engine, params),
@@ -250,6 +269,12 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "messages.delete" => repo::messages_delete(engine, params),
         "messages.trim_candidates" => repo::messages_trim_candidates(engine, params),
         "messages.trim" => repo::messages_trim(engine, params),
+        "messages.trim_session" => repo::messages_trim_session(engine, params),
+        "messages.mark_log_durable" => repo::messages_mark_log_durable(engine, params),
+        "messages.log_id_set_digest" => repo::messages_log_id_set_digest(engine, params),
+        "messages.mark_log_durable_verified" => {
+            repo::messages_mark_log_durable_verified(engine, params)
+        }
         "messages.count" => repo::messages_count(engine, params),
         "context_epochs.upsert" => repo::context_epochs_upsert(engine, params),
         "context_epochs.list" => repo::context_epochs_list(engine, params),

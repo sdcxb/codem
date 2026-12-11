@@ -487,6 +487,54 @@ function logRecordForMessage(sessionId: string, message: Message): JsonlMessageR
 }
 
 /**
+ * 把"这批消息**已经成功写进权威日志**"记成库里的耐久事实（`messages.mark_log_durable`）。
+ *
+ * ## 为什么必须在这里（写成功之后）标记
+ *
+ * 索引裁剪只允许删"日志里已经有"的消息。旧实现让渲染侧在裁之前扫整份日志、
+ * 建一个全量 id Set —— 那是 O(会话大小) 的驻留。现在耐久性变成**写路径的副产品**：
+ * 每次 `appendFile` 成功之后逐批写标记，裁剪的候选 SQL 直接 `EXISTS` 这张标记表。
+ *
+ * ## 失败语义（保守）
+ *
+ * - 标记失败**不抛**：日志已经写成功（那是更高的权威），让标记失败把追加打断是本末倒置；
+ * - 只上报失败并**保持未标记** —— 未标记 = 耐久未知 ⇒ 裁剪**推迟**（绝不误删）。
+ *   下一次追加/回填还会再标（标记是 INSERT OR IGNORE，幂等）。
+ *
+ * 动态 import 端口模块是刻意的：`session-jsonl` 被 `message.ts` 静态依赖，
+ * 反过来静态 import 会形成环；这里只在真正需要时取一次（模块已缓存，代价是一次微任务）。
+ */
+async function markSessionLogDurable(sessionId: string, ids: readonly string[]): Promise<void> {
+  const unique = [
+    ...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0)),
+  ];
+  if (unique.length === 0) return;
+  try {
+    const { getStoragePort } = await import("./port");
+    const port = getStoragePort();
+    const command = (port?.data as unknown as {
+      command?: (cmd: string, params?: Record<string, unknown>) => Promise<unknown>;
+    })?.command;
+    // 旧端口没有结构化命令：不标记（裁剪会推迟，这是保守且可自愈的形态）
+    if (typeof command !== "function") return;
+    // 引擎单次上限 500（与候选页一致）；回填页已 ≤500，这里分块只为契约兜底
+    for (let i = 0; i < unique.length; i += 500) {
+      await command.call(port.data, "messages.mark_log_durable", {
+        session_id: sessionId,
+        ids: unique.slice(i, i + 500),
+      });
+    }
+  } catch (e) {
+    reportPersistFailure(
+      "sessionLog.markDurable",
+      e,
+      `会话 ${sessionId} 的 ${unique.length} 条消息**耐久标记没有写进索引**：日志已经写好了，` +
+        `但这些消息本轮不会被索引裁剪（耐久未知 ⇒ 推迟；下次追加/回填会重新标记）。`,
+    );
+  }
+}
+
+/**
  * 追加一条消息（**追加即持久**，不做任何整库导出）。
  *
  * 失败只记日志、不抛：调用方（消息写入路径）已经有 SQLite 索引兜底，
@@ -512,6 +560,8 @@ export function appendSessionMessage(sessionId: string, message: Message): Promi
       if (mine && mine.size > 0) await Promise.allSettled([...mine]);
       // Rust 侧 append_file 会补一个换行 —— 正好是 JSONL 需要的行分隔
       await appendFile(await sessionLogPath(sessionId), JSON.stringify(logRecordForMessage(sessionId, message)));
+      // 写成功之后才标记耐久（顺序不能反：标记必须代表"落盘已完成"）
+      await markSessionLogDurable(sessionId, [message.id]);
     } catch (e) {
       /**
        * ★ 第 233 轮审计：**权威副本写失败必须对用户可见**。
@@ -563,8 +613,7 @@ export function appendSessionMessages(sessionId: string, messages: readonly Mess
     const lines = list.map((m) => JSON.stringify(logRecordForMessage(sessionId, m)));
     try {
       await appendFile(await sessionLogPath(sessionId), lines.join("\n"));
-    } catch (e) {
-      reportPersistFailure(
+    } catch (e) {      reportPersistFailure(
         "sessionLog.backfillBatch",
         e,
         `会话 ${sessionId} 的**一批 ${list.length} 条**回填消息没有写进权威日志（索引仍在，下次维护会重试）。` +
@@ -572,6 +621,12 @@ export function appendSessionMessages(sessionId: string, messages: readonly Mess
       );
       throw e;
     }
+    /**
+     * 批量落盘成功后**一次性**标记整批（回填/分页写入的主路径）。
+     * 标记失败不抛：本函数对调用方的契约是"这一批到底落没落"（落盘成功就是成功），
+     * 耐久标记只影响"什么时候允许裁剪"，未标记 = 推迟，不会误删。
+     */
+    await markSessionLogDurable(sessionId, list.map((m) => m.id));
     return list.length;
   })();
   // 登记"不会 reject 的视图"：`flushSessionLogWrites` 用的是 allSettled，但
@@ -2223,4 +2278,765 @@ export async function verifySessionLogV2Migration(
     salvagedLines: scan.salvagedLines,
     deltaLines,
   };
+}
+
+/* ─────────────────────────── 流式逐条读取（2026-12，Agent L） ─────────────────────────── */
+
+/**
+ * ## 为什么要这一组 API（残余缺口的根因）
+ *
+ * 会话日志会随对话长到几百 MB（真机 600 MB）。读它的**唯一**低层原语是 `forEachLogLine`
+ * （8 MB 分窗、永不整读），但所有上层读者都在**把它拼回一个大数组**：
+ *
+ * | 读者 | 形态 | 后果 |
+ * | --- | --- | --- |
+ * | `readSessionMessages` | `records[]` + `entries[]` + `byId` Map | 峰值 ≈ 日志体积 ×2–3 |
+ * | `hydrateSessionLog` | 先 `readSessionMessages` 再截尾 | >64 MiB 时**直接放弃**（界面「读不到」） |
+ * | `rebuildIndexFromSessionLogs` | 所有会话的 `messages[]` 同时驻留 | 建索引时 OOM |
+ *
+ * 这一组把"逐条"这件事暴露给上层：**按批回调**，批大小有硬上限，
+ * 调用方在任何时刻只持有一批（≤ `SESSION_LOG_BATCH_MAX` 条）。
+ * 文件本身的读取仍然是 `forEachLogLine` 的 8 MB 分窗 —— 整份日志永不进 JS 堆。
+ *
+ * ## 语义（与 `readSessionMessages` 逐条一致，这是硬要求）
+ *
+ * - 快照行：**后写者胜**（同一 id 多行时只交最后一行）；
+ * - 墓碑行（`deleted` 真值）：该 id **从消息集合里删掉**，并以 `tombstones` 交给消费方
+ *   （索引重建必须能把库里的行删掉，否则"删过的消息"在重建后复活）；
+ * - delta 行：折叠回它之前的那条快照（`content`/`reasoning` 追加；
+ *   快照状态是终态时不折叠 —— 与 `readSessionMessages` 同一判据）；
+ * - 坏行：跳过并计数；残尾 `/` 残尾粘连抢救与 `readSessionMessages` 同一套规则；
+ * - 行格式版本高于本进程：**照原样抛出** `SessionLogVersionError`（读不了 ≠ 没有内容）。
+ */
+
+/** 一批默认多少条 */
+export const SESSION_LOG_BATCH_DEFAULT = 200;
+/** 一批硬上限（与引擎 `messages.upsert_index` 的调用节奏、`MAX_MESSAGE_PAGE_LIMIT` 同一量级） */
+export const SESSION_LOG_BATCH_MAX = 500;
+/** 尾部窗口默认保留多少条（hydrate 的缓存形态；与 `MAX_LOG_MESSAGES_PER_SESSION` 同值） */
+export const SESSION_LOG_TAIL_DEFAULT = 500;
+
+/** 一批：折叠后的快照记录 + 必须从索引里删掉的墓碑 id */
+export interface SessionLogBatch {
+  records: JsonlMessageRecord[];
+  tombstones: string[];
+}
+
+export interface SessionLogBatchOptions {
+  /** 每批最多几条（默认 200，硬上限 500） */
+  batchSize?: number;
+}
+
+export interface SessionLogBatchResult {
+  /** 读取是否成功（false = `error` 非空；文件不存在算 readable=true + 0 条） */
+  readable: boolean;
+  error: Error | null;
+  /** 日志里**活着的**消息数（去重、去墓碑之后） */
+  totalCount: number;
+  /** 实际回调了几批 */
+  batches: number;
+  /** 实际交出去的记录条数 */
+  delivered: number;
+  /** 实际交出去的墓碑 id 数 */
+  tombstones: number;
+  /** 非空行数（诊断；不是消息数） */
+  lines: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+  /** 日志文件字节数（0 = 空文件 / 未知） */
+  size: number;
+}
+
+/** `forEachLogLine` 的 async 迭代器版本：批回调要 `await`，而它的回调是同步的 */
+async function* iterateLogLines(
+  path: string,
+): AsyncGenerator<{ line: string; unterminated: boolean; size: number }> {
+  let offset = 0;
+  let size = 0;
+  for (;;) {
+    const w = await readTextWindow(path, offset, LOG_READ_WINDOW_BYTES);
+    if (w.size > size) size = w.size;
+    if (w.text) {
+      const parts = w.text.split("\n");
+      const last = parts.length - 1;
+      const endsWithNewline = w.text.endsWith("\n");
+      for (let i = 0; i < parts.length; i++) {
+        if (i === last && parts[i] === "") continue;
+        yield { line: parts[i], unterminated: w.eof && i === last && !endsWithNewline, size };
+      }
+    }
+    offset = w.nextOffset;
+    if (w.eof) break;
+    if (!w.text && !w.eof) {
+      throw new Error(`E_WINDOW_NO_PROGRESS: read_text_window 在 offset=${offset} 处既未读到内容也未到末尾`);
+    }
+  }
+}
+
+type ParsedLogLine =
+  | { kind: "snapshot"; record: JsonlMessageRecord }
+  | { kind: "salvaged"; record: JsonlMessageRecord }
+  | { kind: "delta"; record: SessionLogDeltaRecord }
+  | { kind: "bad"; torn: boolean }
+  | { kind: "skip" };
+
+/**
+ * 一条原始行 → 语义类型。**与 `scanSessionLogRecords` 同一套规则**（版本、delta、残尾抢救）。
+ *
+ * 抽成一份是为了让流式路径与既有读路径不会各自漂移：这个文件里 `hidden` / 附件 /
+ * `metadata` 都因为"两条路径各写一份"丢过数据。
+ */
+function parseSessionLogLine(line: string, unterminated: boolean): ParsedLogLine {
+  const trimmed = line.trim();
+  if (!trimmed) return { kind: "skip" };
+  let parsed: JsonlMessageRecord | null = null;
+  try {
+    parsed = JSON.parse(trimmed) as JsonlMessageRecord;
+  } catch {
+    parsed = null;
+  }
+  if (parsed === null || typeof (parsed as JsonlMessageRecord).id !== "string") {
+    if (isSessionLogDeltaRecord(parsed)) {
+      assertReadableLogVersion(parsed);
+      return { kind: "delta", record: parsed };
+    }
+    const salvaged = salvageGluedRecord(trimmed);
+    if (salvaged) {
+      assertReadableLogVersion(salvaged.record);
+      return { kind: "salvaged", record: salvaged.record };
+    }
+    return { kind: "bad", torn: unterminated };
+  }
+  assertReadableLogVersion(parsed);
+  return { kind: "snapshot", record: parsed };
+}
+
+/**
+ * 流式读一份会话日志，**按批**回调（重建索引的唯一入口）。
+ *
+ * ## 两遍扫描，两遍都只留"id 级"簿记
+ *
+ * 第 1 遍只读**行首**（`v` / `id` / `kind` / `deleted`，512 字符以内）：
+ * 得到每个 id 的**最后一条快照序号**、它是不是墓碑、以及最后一条 delta 的序号。
+ * 簿记是 `Map<id, number>` + `Set<id>` —— 与正文体积无关（20k 条消息 ≈ 几百 KB）。
+ *
+ * 第 2 遍按同样的序号前进，**只对"最后一条快照"整行解析**（被后续版本取代的旧行
+ * 一个字节都不解析）；需要 delta 折叠的 id（`lastDeltaSeq > lastSnapshotSeq`，
+ * 即"流式中途崩溃"那一小撮）才在内存里攥着它自己的那一条记录，读完立刻交出去。
+ *
+ * 于是**常驻 = 一批记录（≤500 条）+ id 簿记**，与日志体积无关。
+ *
+ * ## 幂等 / 墓碑 / 工具调用
+ *
+ * - 幂等：同一份日志读两遍得到同样的批次序列，消费方 `upsert` 天然覆盖；
+ * - 墓碑：最后一条记录是墓碑的 id 进 `tombstones`，消费方必须删索引行；
+ * - 工具调用：`records[i].toolCalls` 原样带出（消费方写 `messages.upsert_index` 的
+ *   `tool_calls` 参数即可），不在本函数里做任何投影。
+ *
+ * @throws {SessionLogVersionError} 行格式版本高于本进程（与 `readSessionMessages` 一致：
+ *   读不了要大声说，不能当成"没有内容"）
+ */
+export async function forEachSessionMessageBatch(
+  sessionId: string,
+  onBatch: (batch: SessionLogBatch) => void | Promise<void>,
+  options: SessionLogBatchOptions = {},
+): Promise<SessionLogBatchResult> {
+  const batchSize = Math.max(
+    1,
+    Math.min(SESSION_LOG_BATCH_MAX, Math.floor(Number(options.batchSize) || SESSION_LOG_BATCH_DEFAULT)),
+  );
+  const result: SessionLogBatchResult = {
+    readable: true,
+    error: null,
+    totalCount: 0,
+    batches: 0,
+    delivered: 0,
+    tombstones: 0,
+    lines: 0,
+    skippedLines: 0,
+    tornTailLines: 0,
+    salvagedLines: 0,
+    size: 0,
+  };
+  const path = await sessionLogPath(sessionId);
+
+  /* ---------- 第 1 遍：id 级簿记（不解析正文） ---------- */
+  const lastSnapshotSeq = new Map<string, number>();
+  const lastSnapshotDeleted = new Set<string>();
+  const lastDeltaSeq = new Map<string, number>();
+  let seq = 0;
+  try {
+    for await (const { line, unterminated, size } of iterateLogLines(path)) {
+      if (size > result.size) result.size = size;
+      if (!line.trim()) continue;
+      result.lines++;
+      /**
+       * 快路径：行首能判出类型就不整行解析（大工具结果行是主要收益）。
+       * 三种形态**不能**信任行首，一律交给慢路径（与 `scanSessionLogLiveIds` 同一条理由）：
+       * 残尾 / 行尾不是 `}`（尾随垃圾）/ 嵌着第二条记录开头（残尾粘连）。
+       */
+      const header =
+        unterminated || line[line.length - 1] !== "}" || hasEmbeddedRecordStart(line)
+          ? null
+          : parseLogLineHeader(line);
+      if (header) {
+        if (header.version > LINE_VERSION) throw new SessionLogVersionError(header.version);
+        const at = ++seq;
+        if (header.delta) {
+          // delta 行很小（只有 seq/messageId/field/text），整行解析不构成峰值
+          try {
+            const parsed = JSON.parse(line) as unknown;
+            if (isSessionLogDeltaRecord(parsed)) lastDeltaSeq.set(parsed.messageId, at);
+          } catch {
+            /* 坏行：第 2 遍不认它（集合语义不受影响），统计也不在这里重复计 */
+          }
+          continue;
+        }
+        if (header.id === null) continue;
+        lastSnapshotSeq.set(header.id, at);
+        if (fastHeaderDeleted(line)) lastSnapshotDeleted.add(header.id);
+        else lastSnapshotDeleted.delete(header.id);
+        continue;
+      }
+      const parsed = parseSessionLogLine(line, unterminated);
+      const at = ++seq;
+      if (parsed.kind === "snapshot" || parsed.kind === "salvaged") {
+        if (parsed.kind === "salvaged") result.salvagedLines++;
+        lastSnapshotSeq.set(parsed.record.id, at);
+        if (parsed.record.deleted) lastSnapshotDeleted.add(parsed.record.id);
+        else lastSnapshotDeleted.delete(parsed.record.id);
+      } else if (parsed.kind === "delta") {
+        lastDeltaSeq.set(parsed.record.messageId, at);
+      } else if (parsed.kind === "bad") {
+        if (parsed.torn) result.tornTailLines++;
+        else result.skippedLines++;
+      }
+    }
+  } catch (e) {
+    if (e instanceof SessionLogVersionError) throw e;
+    if (!isFileMissingError(e)) {
+      result.readable = false;
+      result.error = e instanceof Error ? e : new Error(String(e));
+      return result;
+    }
+    // 文件不存在 = 这个会话还没有日志（新会话 / 老会话未回填）⇒ 0 条是定论
+    return result;
+  }
+
+  /** 需要 delta 折叠的 id：最后一条 delta 在最后一条快照**之后**（流式中途 / 写失败重锚） */
+  const needsFold = new Set<string>();
+  for (const [id, deltaSeq] of lastDeltaSeq) {
+    const snapshotSeq = lastSnapshotSeq.get(id);
+    if (snapshotSeq !== undefined && deltaSeq > snapshotSeq) needsFold.add(id);
+  }
+  result.totalCount = lastSnapshotSeq.size - lastSnapshotDeleted.size;
+
+  /* ---------- 第 2 遍：只解析"最后一条快照"，按批回调 ---------- */
+  let batch: SessionLogBatch = { records: [], tombstones: [] };
+  const flush = async (): Promise<void> => {
+    if (batch.records.length === 0 && batch.tombstones.length === 0) return;
+    const current = batch;
+    batch = { records: [], tombstones: [] };
+    result.batches++;
+    result.delivered += current.records.length;
+    result.tombstones += current.tombstones.length;
+    await onBatch(current);
+  };
+  /** 有 delta 需要折叠的记录（通常只有"正在流式"的那一两条） */
+  const fold = new Map<string, JsonlMessageRecord>();
+
+  let seq2 = 0;
+  for await (const { line, unterminated } of iterateLogLines(path)) {
+    if (!line.trim()) continue;
+    const header =
+      unterminated || line[line.length - 1] !== "}" || hasEmbeddedRecordStart(line)
+        ? null
+        : parseLogLineHeader(line);
+    if (header && header.delta) {
+      ++seq2;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (isSessionLogDeltaRecord(parsed) && needsFold.has(parsed.messageId)) {
+          const current = fold.get(parsed.messageId);
+          if (current && !isTerminalMessageStatus(current.status)) {
+            const previous = parsed.field === "content" ? current.content : current.reasoning;
+            fold.set(parsed.messageId, {
+              ...current,
+              [parsed.field]: (typeof previous === "string" ? previous : "") + parsed.text,
+            });
+          }
+        }
+      } catch {
+        /* 坏 delta 行：与第 1 遍同一处置 */
+      }
+      continue;
+    }
+    if (header && header.id !== null) {
+      const at = ++seq2;
+      if (lastSnapshotSeq.get(header.id) !== at) continue;
+      if (lastSnapshotDeleted.has(header.id)) {
+        batch.tombstones.push(header.id);
+      } else {
+        let record: JsonlMessageRecord | null = null;
+        try {
+          record = JSON.parse(line) as JsonlMessageRecord;
+        } catch {
+          record = null;
+        }
+        if (record && typeof record.id === "string") {
+          if (needsFold.has(record.id)) fold.set(record.id, record);
+          else batch.records.push(record);
+        }
+      }
+      if (batch.records.length >= batchSize || batch.tombstones.length >= batchSize) await flush();
+      continue;
+    }
+    const parsed = parseSessionLogLine(line, unterminated);
+    ++seq2;
+    if (parsed.kind === "delta") {
+      if (!needsFold.has(parsed.record.messageId)) continue;
+      const current = fold.get(parsed.record.messageId);
+      if (current && !isTerminalMessageStatus(current.status)) {
+        const previous = parsed.record.field === "content" ? current.content : current.reasoning;
+        fold.set(parsed.record.messageId, {
+          ...current,
+          [parsed.record.field]: (typeof previous === "string" ? previous : "") + parsed.record.text,
+        });
+      }
+      continue;
+    }
+    if (parsed.kind !== "snapshot" && parsed.kind !== "salvaged") continue;
+    const id = parsed.record.id;
+    // 只有"最后一条快照"才是这个 id 的当前状态（被取代的旧行不交出去）
+    if (lastSnapshotSeq.get(id) !== seq2) continue;
+    if (lastSnapshotDeleted.has(id)) {
+      batch.tombstones.push(id);
+    } else if (needsFold.has(id)) {
+      fold.set(id, parsed.record);
+    } else {
+      batch.records.push(parsed.record);
+    }
+    if (batch.records.length >= batchSize || batch.tombstones.length >= batchSize) await flush();
+  }
+
+  for (const record of fold.values()) batch.records.push(record);
+  await flush();
+  return result;
+}
+
+/** 尾部窗口读取的结果（hydrate 的唯一数据源；`readable:false` 时 `messages` 无意义） */
+export interface SessionLogTailResult {
+  readable: boolean;
+  error: Error | null;
+  /** 尾部窗口（≤ `maxMessages` 条，按"最后一次出现"去重；文件序） */
+  messages: JsonlMessageRecord[];
+  /**
+   * 日志里**活着的**消息数（去重、去墓碑后）。
+   *
+   * ⚠️ **只有 `complete === true`（尾部窗口真的覆盖了整份日志）时才是确切值**；
+   * 否则是 `null` —— 不知道就是不知道，**绝不能把窗口条数冒充总数**。
+   *
+   * 为什么允许 `null`：500k 行 / 201 MB 的日志如果为了一个数字整扫一遍，打开会话会阻塞
+   * 34.8 s（2026-12 的 500k 单会话 soak 实测）。调用方应当改用 O(1) 的索引计数
+   * （`messages.count`）；索引也不可用时，把"未知"如实暴露给 UI/维护，而不是编一个数。
+   */
+  totalCount: number | null;
+  /**
+   * 全量活 id（FTS `keep_ids` 用）。
+   *
+   * 只在 `complete === true` **且** `collectIds:true` 时给出；否则 `null`
+   * （不完整的窗口拿不到全量 id，编一份只会让 `fts.rebuild` 把未驻留历史当孤儿删掉）。
+   */
+  liveIds: string[] | null;
+  /** 尾部窗口是否被截断（= 还有更早的消息没进窗口） */
+  truncated: boolean;
+  /** 尾部窗口是否覆盖整份日志（从字节 0 读到 EOF）。false ⇒ `totalCount` / `liveIds` 不可知 */
+  complete: boolean;
+  /**
+   * 窗口里因"基准快照在窗口之外"而**无法折叠**的 delta 数。
+   *
+   * 这些 delta 对应的消息**不会**被伪造进窗口（宁可少一条，也不编内容）；
+   * `unresolvedDeltas > 0` 时这份窗口必然是 partial（`truncated` 同时为 true）。
+   */
+  unresolvedDeltas: number;
+  /** 本次读取实际经由 `read_text_window` 读到的字节数（诊断/判据；size 探测不读字节） */
+  bytesRead: number;
+  /** 尾部窗口的起始字节偏移（0 = 覆盖到文件开头） */
+  tailStart: number;
+  size: number;
+  /** 非空行数（**只统计本次读到的尾部窗口**，不是整份日志；诊断用） */
+  lines: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+}
+
+export interface SessionLogTailOptions {
+  /** 窗口最多保留几条（默认 `SESSION_LOG_TAIL_DEFAULT`） */
+  maxMessages?: number;
+  /** 是否带回全量活 id（仅在窗口覆盖整份日志时可用） */
+  collectIds?: boolean;
+  /**
+   * 尾部读取的字节预算（默认 `SESSION_LOG_TAIL_MAX_BYTES`）。
+   *
+   * 只为测试/调参暴露：预算用尽仍不够 `maxMessages` 时就返回**显式的 partial**，
+   * 绝不为了凑条数去扫全文件 —— "打开会话"的时间上界必须与文件大小无关。
+   */
+  maxTailBytes?: number;
+}
+
+/** 尾部读取的初始窗口（常见 500 条记录 ≈ 200 KB；1 MB 足够覆盖绝大多数会话） */
+const SESSION_LOG_TAIL_INITIAL_BYTES = 1024 * 1024;
+
+/**
+ * 尾部读取的**字节预算**：不够 `maxMessages` 就停在这里并返回 `complete:false`。
+ *
+ * 这不是"文件大小上限"（文件多大都照样打开），而是"打开会话时最多愿意读多少尾部字节"。
+ * 16 MB 比 500 条常见消息（几十 KB ~ 几 MB）宽裕得多；真遇到 500 条 × 几十 KB 的尾部，
+ * 也只是少几条正文 + 显式 partial，绝不再把 201 MB 全扫一遍。
+ */
+export const SESSION_LOG_TAIL_MAX_BYTES = 16 * 1024 * 1024;
+
+/** 探测文件大小用的窗口（`read_text_window` 的最小窗口；越界 offset 不读任何字节） */
+const SESSION_LOG_SIZE_PROBE_BYTES = 64 * 1024;
+
+/** 起始偏移落在多字节 UTF-8 字符中间时，Rust 侧会返回这个稳定错误前缀 */
+function isUtf8WindowError(e: unknown): boolean {
+  const message = e instanceof Error ? e.message : String(e ?? "");
+  return message.includes("E_NOT_UTF8");
+}
+
+/**
+ * 只取文件大小 —— **不读任何字节**。
+ *
+ * `read_text_window` 在 `offset >= size` 时直接返回 `{ text: "", eof: true, size }`
+ * （Rust `read_text_window_impl` 的第一条分支），所以传一个肯定越界的 offset 就等价于
+ * 一次 stat。为什么不新增一个 `stat` 命令：现有文件 API 已经能回答，多一条命令就多一份
+ * 要维护的 Rust/TS 契约；这里的 offset 是 `Number.MAX_SAFE_INTEGER`，远小于 u64 上限。
+ */
+async function probeSessionLogSize(path: string): Promise<number> {
+  const window = await readTextWindow(
+    path,
+    Number.MAX_SAFE_INTEGER,
+    SESSION_LOG_SIZE_PROBE_BYTES,
+  );
+  return Number.isFinite(window.size) && window.size > 0 ? window.size : 0;
+}
+
+interface SessionLogTailSlice {
+  /** 从 `start` 到 EOF 的文本（`start > 0` 时第一段是半行，调用方负责丢掉） */
+  text: string;
+  start: number;
+  bytesRead: number;
+  size: number;
+}
+
+/**
+ * 从 `size - windowBytes` 处**向后**读一段到 EOF（只读尾部，不碰文件开头）。
+ *
+ * ## 为什么是"先定位、再向后读完这一段"
+ *
+ * `read_text_window` 是**向前**的行对齐窗口（返回 `nextOffset`），没有"从 EOF 往回读"
+ * 的原语。但"只读尾部"并不需要真的倒着读：知道文件大小后，从 `size - windowBytes` 开始
+ * 一次向前读到 EOF，读的字节数就是 `windowBytes`（+ 行对齐的几个字节）—— 与文件总大小无关。
+ * 窗口不够时由调用方把 `windowBytes` 加倍、从更早的位置**重新**读这一段（几何增长，
+ * 总读取量 ≤ 2 × 最终窗口；见 `readSessionLogTail`）。
+ *
+ * ## 起始偏移可能落在多字节字符中间
+ *
+ * Rust 侧对窗口做整段 UTF-8 解码，起始偏移切在 3 字节汉字的中间会返回 `E_NOT_UTF8`。
+ * 这种失败只可能发生在**第一窗的起始偏移**（窗口结尾一定是换行边界），所以向后挪
+ * 1~3 个字节重试即可（UTF-8 字符最长 4 字节）。挪动后仍然丢掉第一段半行 —— 与正常
+ * 边界情况同一处置，不会把半行当记录。
+ */
+async function readSessionLogTailSlice(
+  path: string,
+  size: number,
+  windowBytes: number,
+): Promise<SessionLogTailSlice> {
+  const start = Math.max(0, size - Math.max(0, windowBytes));
+  let offset = start;
+  let text = "";
+  let bytesRead = 0;
+  let firstWindow = true;
+
+  for (;;) {
+    const want = Math.min(size - offset, LOG_READ_WINDOW_BYTES);
+    let window;
+    try {
+      window = await readTextWindow(path, offset, want);
+    } catch (e) {
+      if (!firstWindow || offset === 0 || !isUtf8WindowError(e)) throw e;
+      let shifted = false;
+      for (let delta = 1; delta <= 3; delta++) {
+        const retryOffset = offset + delta;
+        if (retryOffset >= size) break;
+        try {
+          window = await readTextWindow(
+            path,
+            retryOffset,
+            Math.min(size - retryOffset, LOG_READ_WINDOW_BYTES),
+          );
+          offset = retryOffset;
+          shifted = true;
+          break;
+        } catch (retryError) {
+          if (!isUtf8WindowError(retryError)) throw retryError;
+        }
+      }
+      if (!shifted) throw e;
+    }
+
+    const advance = window.nextOffset - offset;
+    text += window.text;
+    bytesRead += Math.max(0, advance);
+    offset = window.nextOffset;
+    firstWindow = false;
+
+    if (window.eof || offset >= size) break;
+    if (!window.text || advance <= 0) {
+      // 与 `forEachLogLine` 同一防御：nextOffset 不前进会变成死循环
+      throw new Error(
+        `E_WINDOW_NO_PROGRESS: read_text_window 在 offset=${offset} 处既未读到内容也未到末尾`,
+      );
+    }
+  }
+
+  let body = text;
+  if (start > 0) {
+    // 起点不在行首时第一段是半行（也可能是切在多字节字符边界前的一小段）——必须丢掉
+    const newline = body.indexOf("\n");
+    body = newline >= 0 ? body.slice(newline + 1) : "";
+  }
+  return { text: body, start, bytesRead, size };
+}
+
+interface ParsedSessionLogTail {
+  messages: JsonlMessageRecord[];
+  liveIds: Set<string>;
+  unresolvedDeltas: number;
+  lines: number;
+  skippedLines: number;
+  tornTailLines: number;
+  salvagedLines: number;
+}
+
+/**
+ * 解析一段**尾部文本**（已经是行边界开头；结尾可能没有换行 = 残尾）。
+ *
+ * 语义与 `readSessionMessages` / `forEachSessionMessageBatch` 完全一致：
+ * 后写者胜、墓碑删除、delta 折叠回它之前的那条快照、坏行计数、残尾抢救。
+ *
+ * ⚠️ 与整份扫描的**刻意差异**：delta 的基准快照如果不在本窗口（更早的历史），
+ * 这条 delta **无法折叠** —— 直接丢掉并计入 `unresolvedDeltas`，绝不把半截文本当成
+ * 一条消息交出去。`window` 超 `maxMessages` 时从最旧那头删（滑动窗口）。
+ */
+function parseSessionLogTailText(text: string, maxMessages: number): ParsedSessionLogTail {
+  const out: ParsedSessionLogTail = {
+    messages: [],
+    liveIds: new Set<string>(),
+    unresolvedDeltas: 0,
+    lines: 0,
+    skippedLines: 0,
+    tornTailLines: 0,
+    salvagedLines: 0,
+  };
+  if (!text) return out;
+
+  /** 滑动窗口：Map 的插入序 = "最后出现"的顺序（delete + set 即移到末尾） */
+  const window = new Map<string, JsonlMessageRecord>();
+  /** 窗口读过的所有快照 id（含墓碑）—— 用来区分"基准在窗口外"与"基准被窗口挤出去了" */
+  const seenIds = new Set<string>();
+
+  const putSnapshot = (record: JsonlMessageRecord): void => {
+    seenIds.add(record.id);
+    if (record.deleted) {
+      out.liveIds.delete(record.id);
+      window.delete(record.id);
+      return;
+    }
+    out.liveIds.add(record.id);
+    window.delete(record.id);
+    window.set(record.id, record);
+    if (window.size > maxMessages) {
+      const oldest = window.keys().next().value;
+      if (oldest !== undefined) window.delete(oldest);
+    }
+  };
+
+  const parts = text.split("\n");
+  const last = parts.length - 1;
+  const endsWithNewline = text.endsWith("\n");
+  for (let i = 0; i < parts.length; i++) {
+    if (i === last && parts[i] === "") continue;
+    const line = parts[i];
+    if (!line.trim()) continue;
+    out.lines++;
+    /** 只有文件最后一行没有换行时才是残尾（窗口结尾一定对齐到 EOF） */
+    const unterminated = i === last && !endsWithNewline;
+    const parsed = parseSessionLogLine(line, unterminated);
+    if (parsed.kind === "snapshot" || parsed.kind === "salvaged") {
+      if (parsed.kind === "salvaged") out.salvagedLines++;
+      putSnapshot(parsed.record);
+      continue;
+    }
+    if (parsed.kind === "delta") {
+      const current = window.get(parsed.record.messageId);
+      if (!current) {
+        // 基准快照在窗口外（或已被墓碑删除）：无法折叠 ⇒ 不交出去，只记账
+        if (!seenIds.has(parsed.record.messageId)) out.unresolvedDeltas++;
+        continue;
+      }
+      if (isTerminalMessageStatus(current.status)) continue;
+      const previous = parsed.record.field === "content" ? current.content : current.reasoning;
+      window.set(parsed.record.messageId, {
+        ...current,
+        [parsed.record.field]: (typeof previous === "string" ? previous : "") + parsed.record.text,
+      });
+      continue;
+    }
+    if (parsed.kind === "bad") {
+      if (parsed.torn) out.tornTailLines++;
+      else out.skippedLines++;
+    }
+  }
+
+  out.messages = [...window.values()];
+  return out;
+}
+
+/**
+ * 读日志的**尾部窗口** —— 从 EOF 附近开始，只读够 `maxMessages` 条就停。
+ *
+ * ## 为什么改（2026-12，500k 单会话 soak）
+ *
+ * 旧实现是"单遍**整文件**扫描"：为了知道 `totalCount` / `liveIds`，它从字节 0 读到 EOF。
+ * 201 MB / 500k 行的日志因此让打开会话阻塞 **34.8 s**，而界面真正需要的只是**最后 500 条**
+ * 正文。计数和全量 id 是"整扫"唯一站得住的理由 —— 而它们都可以**不**从日志里拿：
+ * - **总数**：`totalCount = null`，调用方用 O(1) 的 `messages.count`（索引）回答；
+ * - **全量 id**：`liveIds = null`，FTS 的 `keep_ids` 在"全量未知"时**跳过对齐**
+ *   （宁可暂时不删孤儿，也不把未驻留的历史当孤儿删掉）。
+ *
+ * ## 读取形态（O(尾部)，不是 O(文件)）
+ *
+ * 1. 先用一次越界 `read_text_window` 取文件大小（不读字节）；
+ * 2. 从 `size - 1 MB` 处读到 EOF（只读 1 MB）；
+ * 3. 解析出窗口后，若**活记录不足** `maxMessages` 且还没到文件开头，就把窗口加倍
+ *    （2/4/8/16 MB）重读这一段 —— 总读取量 ≤ 2 × 最终窗口，硬上限
+ *    `SESSION_LOG_TAIL_MAX_BYTES`；
+ * 4. 到文件开头才 `complete:true`，此时才计算 `totalCount` / `liveIds`。
+ *
+ * ## 边界语义
+ *
+ * - **残尾**（最后一行没有换行）：`tornTailLines++`，若后面粘着合法记录则按
+ *   `salvageGluedRecord` 抢救（与整份读同一套规则）；
+ * - **墓碑在尾部**：从活集合 + 窗口里删掉该 id（`totalCount` 不可知时不影响正文语义）；
+ * - **delta 的基准快照在窗口外**：不折叠、不伪造（`unresolvedDeltas++`，窗口标 partial）；
+ * - **文件不存在**：`readable:true` + 0 条（新会话的定论，不是失败）；
+ * - **读失败 / 版本太新**：照原样抛出/返回 `readable:false`（"读不到 ≠ 没有数据"）。
+ *
+ * 与 `readSessionMessages` 的差异（刻意、调用方必须知道）：返回的是**尾部窗口**；
+ * `truncated === true` 表示更早的历史没有正文（由分页 API `messages.page` 读），
+ * `totalCount === null` 表示连总数也不知道。
+ */
+export async function readSessionLogTail(
+  sessionId: string,
+  options: SessionLogTailOptions = {},
+): Promise<SessionLogTailResult> {
+  const maxMessages = Math.max(
+    1,
+    Math.floor(Number(options.maxMessages) || SESSION_LOG_TAIL_DEFAULT),
+  );
+  const collectIds = options.collectIds === true;
+  const maxTailBytes = Math.max(
+    SESSION_LOG_TAIL_INITIAL_BYTES,
+    Math.floor(Number(options.maxTailBytes) || SESSION_LOG_TAIL_MAX_BYTES),
+  );
+  const out: SessionLogTailResult = {
+    readable: true,
+    error: null,
+    messages: [],
+    totalCount: 0,
+    liveIds: null,
+    truncated: false,
+    complete: false,
+    unresolvedDeltas: 0,
+    bytesRead: 0,
+    tailStart: 0,
+    size: 0,
+    lines: 0,
+    skippedLines: 0,
+    tornTailLines: 0,
+    salvagedLines: 0,
+  };
+  const path = await sessionLogPath(sessionId);
+
+  try {
+    const size = await probeSessionLogSize(path);
+    out.size = size;
+    if (size === 0) {
+      // 空文件 / 刚创建：空是**定论**（不是"读不到"）
+      out.complete = true;
+      out.totalCount = 0;
+      out.liveIds = collectIds ? [] : null;
+      return out;
+    }
+
+    let windowBytes = Math.min(size, SESSION_LOG_TAIL_INITIAL_BYTES);
+    let bytesRead = 0;
+    let slice: SessionLogTailSlice | null = null;
+    let parsed: ParsedSessionLogTail | null = null;
+    for (;;) {
+      slice = await readSessionLogTailSlice(path, size, windowBytes);
+      bytesRead += slice.bytesRead;
+      parsed = parseSessionLogTailText(slice.text, maxMessages);
+      // 够 maxMessages 条活记录就停；到文件开头也停；预算用尽也停（之后只能是 partial）
+      if (parsed.messages.length >= maxMessages) break;
+      if (slice.start === 0) break;
+      if (windowBytes >= maxTailBytes) break;
+      windowBytes = Math.min(maxTailBytes, windowBytes * 2, size);
+    }
+
+    const complete = slice !== null && slice.start === 0;
+    out.complete = complete;
+    out.tailStart = slice?.start ?? 0;
+    out.bytesRead = bytesRead;
+    out.lines = parsed?.lines ?? 0;
+    out.skippedLines = parsed?.skippedLines ?? 0;
+    out.tornTailLines = parsed?.tornTailLines ?? 0;
+    out.salvagedLines = parsed?.salvagedLines ?? 0;
+    out.unresolvedDeltas = parsed?.unresolvedDeltas ?? 0;
+    out.messages = parsed?.messages ?? [];
+    /**
+     * 只有"从字节 0 读到 EOF"才可能知道全量 —— 尾部窗口里的 id 集合
+     * **不是**全量（这正是旧实现整扫 201 MB 换来的东西，现在明确标成未知）。
+     */
+    out.totalCount = complete ? (parsed?.liveIds.size ?? 0) : null;
+    out.liveIds = complete && collectIds ? [...(parsed?.liveIds ?? [])] : null;
+    out.truncated =
+      !complete || (out.totalCount !== null && out.totalCount > out.messages.length);
+
+    if ((out.tornTailLines > 0 || out.salvagedLines > 0) && !tornTailWarned.has(sessionId)) {
+      tornTailWarned.add(sessionId);
+      console.warn(
+        `[SessionJSONL] 会话 ${sessionId} 的日志有**残尾**（文件末尾没有换行 = 崩在写入中途）：` +
+          `残尾行 ${out.tornTailLines} 条、从坏行里**救回**了 ${out.salvagedLines} 条记录、` +
+          `另有坏行 ${out.skippedLines} 条。`,
+      );
+    }
+    return out;
+  } catch (e) {
+    if (e instanceof SessionLogVersionError) throw e;
+    if (!isFileMissingError(e)) {
+      out.readable = false;
+      out.error = e instanceof Error ? e : new Error(String(e));
+      return out;
+    }
+    // 文件不存在 ⇒ 0 条是定论
+    out.complete = true;
+    out.totalCount = 0;
+    out.liveIds = collectIds ? [] : null;
+    return out;
+  }
 }

@@ -60,6 +60,41 @@ import type {
 // 否则"主键冲突"在测试里只能是一句普通 Error，`retryable` 分类会与真机分叉。
 import { StorageError } from "../core/storage/port";
 
+/**
+ * 整会话耐久标记的 id 集合摘要（假端口的**本地**实现）。
+ *
+ * 刻意不从 `message.ts` import：那会给测试基座加一条"假端口 → 生产模块"的
+ * 模块图边，改变既有用例的初始化顺序（实测会让 `message-port-coverage` 的
+ * `vi.mock` 夹具失效）。算法与 `repo.rs::id_set_digest` /
+ * `message.ts::logIdSetDigest` 逐字节一致，跨语言一致性由 Rust 用例的固定向量
+ * 与 TS 用例 DGV-4 的同一组常量钉住；这里若漂移，DGV-1 的 `verified: true`
+ * 会当场变红（不会静默通过）。
+ */
+function fakeIdSetDigest(ids: readonly string[]): { count: number; xor: string; sum: string } {
+  const encoder = new TextEncoder();
+  const OFFSET = 0xcbf29ce484222325n;
+  const PRIME = 0x100000001b3n;
+  const MASK = 0xffffffffffffffffn;
+  let count = 0;
+  let xor = 0n;
+  let sum = 0n;
+  for (const id of ids) {
+    let h = OFFSET;
+    for (const byte of encoder.encode(id)) {
+      h ^= BigInt(byte);
+      h = (h * PRIME) & MASK;
+    }
+    count += 1;
+    xor ^= h;
+    sum = (sum + h) & MASK;
+  }
+  return {
+    count,
+    xor: xor.toString(16).padStart(16, "0"),
+    sum: sum.toString(16).padStart(16, "0"),
+  };
+}
+
 type Row = Record<string, unknown>;
 
 /** 深拷贝一行，避免测试之间通过引用串味（真实端口的行总是新对象） */
@@ -165,6 +200,15 @@ export interface FakeStoragePortOptions {
    */
   compactReclaims?: number;
   /**
+   * 是否让假端口支持 `messages.trim_session`（**默认 false**）。
+   *
+   * 默认关闭是刻意的：既有裁剪用例（`trim-bounded-batches` / `trim-hidden-marker` /
+   * `trim-durable-mark` 等）钉的是**候选页循环**的契约 —— 它们必须继续走那条路径
+   * （`trimIndexedMessages` 看到 `UNSUPPORTED` 会退回候选页），否则那一整批判据
+   * 会被"换了一条实现"掩盖掉。要验证单语句批量路径的用例显式打开它。
+   */
+  supportTrimSession?: boolean;
+  /**
    * `integrity_check` 的测试双开关：设成一段细节文本即表示**检查失败**
    * （用来验"页损坏 → 写索引重建标记 + 如实上报"那条路径）。
    */
@@ -178,6 +222,14 @@ export interface FakeStoragePort extends StoragePort {
   __writeFailures(): number;
   /** 端口累计落库的写命令（断言"确实写穿了"，而不是只改了内存） */
   __writes(): Array<{ command: string; params?: Record<string, unknown> }>;
+  /**
+   * 某会话**当前**的耐久标记集合（断言用）。
+   *
+   * 为什么需要它（2026-12）：整会话摘要核验路径用**一条 SQL** 落标记，
+   * 不再有逐批 `messages.mark_log_durable` 的 ids 参数可供"从写日志里反推"。
+   * 只从 `__writes()` 数 id 会把新路径下的标记数看成 0（假红）。
+   */
+  __durable(sessionId: string): string[];
   /**
    * 运行期切换"异步就绪"（A-7）。
    *
@@ -232,6 +284,26 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
     }
     return m;
   };
+  /**
+   * **权威日志耐久标记**（与 `repo.rs::message_log_durable` 同语义）。
+   *
+   * 只有出现在这里的 id 才是 `messages.trim_candidates` 的候选、`messages.trim` 才肯裁。
+   * 老库（空集）= 耐久未知 ⇒ 候选为空 + `has_unmarked: true` ⇒ 裁剪推迟，绝不误删。
+   */
+  const durableIds = new Map<string, Set<string>>();
+  const durableOf = (sessionId: string): Set<string> => {
+    let s = durableIds.get(sessionId);
+    if (!s) {
+      s = new Set();
+      durableIds.set(sessionId, s);
+    }
+    return s;
+  };
+  /** 本会话在索引里的全部 id（摘要核验与整会话标记都按集合语义用它） */
+  const sessionMessageIds = (sessionId: string): string[] =>
+    table("messages")
+      .filter((r) => String(r.session_id) === sessionId)
+      .map((r) => String(r.id));
   /** 全局事件 seq 水位（真实侧是 AUTOINCREMENT，这里用一个单调计数器等价替代） */
   let eventSeqWatermark = 0;
   const reportFakeFailure = (scope: string, e: unknown) => {
@@ -536,19 +608,81 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
      * 假端口缺这条命令会让**整条裁剪在测试里不可达**（SLOG-4/5/6、TRIM-* 全都会变成
      * "未实现的命令"），那不是产品行为。
      */
+    if (command === "messages.mark_log_durable") {
+      const sid = String(params?.session_id ?? "");
+      if (!sid) throw new Error("fake-port: messages.mark_log_durable 缺少 session_id");
+      const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
+      if (ids.length === 0) throw new Error("fake-port: messages.mark_log_durable 的 ids 不能为空");
+      const durable = durableOf(sid);
+      // 先建本会话 id 集合：逐 id 做 `some()` 在 2 万行会话上是 O(n²)（会拖垮用例时限）
+      const sessionIds = new Set(
+        table("messages")
+          .filter((r) => String(r.session_id) === sid)
+          .map((r) => String(r.id)),
+      );
+      let marked = 0;
+      for (const id of new Set(ids)) {
+        // 只标记真实属于该会话、索引里存在的行（与 Rust 的 INSERT…SELECT 同语义）
+        if (!sessionIds.has(id)) continue;
+        if (durable.has(id)) continue;
+        durable.add(id);
+        marked++;
+      }
+      return marked;
+    }
+    /**
+     * `messages.mark_log_durable_verified`（**写**，2026-12 整会话摘要核验）。
+     *
+     * 与 `repo.rs::messages_mark_log_durable_verified` 同语义：重算本会话 id 集合的
+     * `(count, xor, sum)`，与入参**完全一致**才落标记（一条 `INSERT … SELECT` 的等价物），
+     * 不一致**一行都不改**。
+     *
+     * 指纹与生产代码的 `logIdSetDigest` 逐字节一致（本文件顶部的 `fakeIdSetDigest`）：假端口的"假"只在表的形态上，不能在
+     * 指纹算法上另写一套 —— 两边漂移只会表现为"永远 mismatch"，把批量路径
+     * 测成假绿或假红。跨语言（TS/Rust）一致性由 Rust 用例里的固定向量钉住。
+     */
+    if (command === "messages.mark_log_durable_verified") {
+      const sid = String(params?.session_id ?? "");
+      if (!sid) throw new Error("fake-port: messages.mark_log_durable_verified 缺少 session_id");
+      const ids = sessionMessageIds(sid);
+      const digest = fakeIdSetDigest(ids);
+      const verified =
+        Number(params?.count) === digest.count &&
+        String(params?.xor ?? "") === digest.xor &&
+        String(params?.sum ?? "") === digest.sum;
+      if (!verified) return 0;
+      const durable = durableOf(sid);
+      let marked = 0;
+      for (const id of ids) {
+        if (durable.has(id)) continue;
+        durable.add(id);
+        marked++;
+      }
+      return marked;
+    }
     if (command === "messages.trim") {
       const sid = String(params?.session_id ?? "");
       if (!sid) throw new Error("fake-port: messages.trim 缺少 session_id");
       const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
       if (ids.length === 0) throw new Error("fake-port: messages.trim 的 ids 不能为空");
       const target = table("messages");
+      const durable = durableOf(sid);
+      /**
+       * id → 行下标：逐 id `findIndex` 在 2 万行会话上是 O(每批 × 全表)
+       * （39 批 × 500 × 20k ≈ 4 亿次比较，测试会超时）。建一次映射即可。
+       */
+      const posOf = new Map<string, number>();
+      for (let i = 0; i < target.length; i++) {
+        if (String(target[i].session_id) !== sid) continue;
+        posOf.set(String(target[i].id), i);
+      }
       let hidden = 0;
       for (const id of new Set(ids)) {
-        const idx = target.findIndex(
-          (r) => String(r.id) === id && String(r.session_id) === sid,
-        );
-        if (idx < 0) continue;
+        const idx = posOf.get(id);
+        if (idx === undefined) continue;
         if (Number(target[idx].hidden ?? 0) !== 0) continue; // 已隐藏/已压缩：不动
+        // 耐久闸门：未标记 = 耐久未知 ⇒ 拒绝裁（与 Rust 的 EXISTS 闸门一致）
+        if (!durable.has(id)) continue;
         target[idx] = { ...target[idx], hidden: 1, trimmed: 1 };
         hidden++;
       }
@@ -1226,7 +1360,8 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           const bi = String(b.id ?? "");
           return ai < bi ? -1 : ai > bi ? 1 : 0;
         };
-        const visible = table("messages")
+        const durable = durableOf(sid);
+        const visibleAll = table("messages")
           .filter(
             (r) =>
               String(r.session_id) === sid &&
@@ -1235,19 +1370,24 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           )
           .map(cloneRow)
           .sort(cmp);
-        // 保留窗口的边界 = 第 keep 新的可见行。
-        // keep=0 ⇒ 没有保留窗口（全部可见行都是候选）；可见行不足 keep ⇒ 没有候选。
-        // ⚠️ 这两种情形不能都写成 cutoff=null：那会让"恰好只剩 keep 条"的会话
-        //    在下一轮把**保留窗口**也裁掉（TRIM-P0-2 第 4 轮实测会多裁 10 条）。
+        /**
+         * 保留窗口的边界 = 第 keep 新的**可见**行（**不过滤耐久**）。
+         *
+         * ⚠️ 必须与 Rust 同序：`cutoff` 子查询只看 `hidden=0`，耐久只筛候选。
+         * 先按耐久过滤再取窗口会让"最新 keep 条恰好未标记"时把**更旧已标记**的行
+         * 也一起排除（少数一条都裁不了），那是假端口的语义偏差。
+         */
         let candidates: Row[];
         if (keep === 0) {
-          candidates = visible.slice();
-        } else if (visible.length <= keep) {
+          candidates = visibleAll.slice();
+        } else if (visibleAll.length <= keep) {
           candidates = [];
         } else {
-          const cutoff = visible[visible.length - keep];
-          candidates = visible.filter((r) => cmp(r, cutoff) < 0);
+          const cutoff = visibleAll[visibleAll.length - keep];
+          candidates = visibleAll.filter((r) => cmp(r, cutoff) < 0);
         }
+        // 耐久闸门：只有已标记的行才是候选（未标记 = 耐久未知 ⇒ 推迟）
+        candidates = candidates.filter((r) => durable.has(String(r.id)));
         if (afterTs !== null && afterId !== null) {
           candidates = candidates.filter((r) => {
             const ts = Number(r.timestamp ?? 0);
@@ -1260,10 +1400,99 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           id: String(r.id),
           timestamp: Number(r.timestamp ?? 0),
         }));
+        /**
+         * 空页时如实回报"是否有**未标记**的候选被耐久闸门挡住"（老库 = 推迟，不是 0 条）。
+         * 与 Rust 的 `has_unmarked` 同口径：只在空页时探测。
+         */
+        const hasUnmarked =
+          items.length === 0 &&
+          visibleAll.some((r) => !durable.has(String(r.id)));
         return {
           items,
           has_more: candidates.length > limit,
           total,
+          has_unmarked: hasUnmarked,
+        } as unknown as T;
+      }
+      /**
+       * `events.page`（2026-12：事件读的有界形态）—— 与 Rust `repo.rs::events_page` 逐条对齐：
+       * - `after_seq` **开区间**游标（`seq > after`），页内按 seq 升序；
+       * - `limit` 严格 1..=500（不静默夹取：游标推进依赖两边对页大小有同一个数）；
+       * - `has_more` 由候选总量判、`next_after_seq` 是本页最后一行的 seq；
+       * - `total` 是**整会话**行数（不随游标变化）。
+       *
+       * 这是**读**命令：不写 `writeLog`。
+       */
+      if (command === "events.page") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: events.page 缺少 session_id");
+        const rawLimit = Number(params?.limit ?? 0);
+        if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+          throw new Error("fake-port: events.page 的 limit 必须是 1..=500 的整数");
+        }
+        const afterRaw = params?.after_seq;
+        let after: number | undefined;
+        if (afterRaw !== undefined && afterRaw !== null) {
+          const n = Number(afterRaw);
+          if (!Number.isInteger(n) || n < 0) {
+            throw new Error("fake-port: events.page 的 after_seq 必须是 ≥ 0 的整数");
+          }
+          after = n;
+        }
+        const all = table("session_events")
+          .filter((r) => String(r.session_id) === sid)
+          .map(asEvent)
+          .sort((a, b) => a.seq - b.seq);
+        const filtered = after === undefined ? all : all.filter((e) => e.seq > after);
+        const items = filtered.slice(0, rawLimit);
+        return {
+          items,
+          has_more: filtered.length > rawLimit,
+          next_after_seq: items.length > 0 ? items[items.length - 1].seq : null,
+          total: all.length,
+        } as unknown as T;
+      }
+      /**
+       * `events.latest`（2026-12）：只回 `MAX(timestamp)/MAX(seq)/COUNT`，**不回事件行**。
+       * `event_types` 给了就只在这些类型上取最大值（形状不合契约必须报错，不能静默忽略）。
+       */
+      if (command === "events.latest") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: events.latest 缺少 session_id");
+        const rawTypes = params?.event_types;
+        let types: string[] | null = null;
+        if (rawTypes !== undefined && rawTypes !== null) {
+          if (
+            !Array.isArray(rawTypes) ||
+            rawTypes.length === 0 ||
+            rawTypes.some((t) => typeof t !== "string" || t.length === 0)
+          ) {
+            throw new Error("fake-port: events.latest 的 event_types 必须是非空字符串数组");
+          }
+          types = rawTypes as string[];
+        }
+        const rows = table("session_events").filter(
+          (r) => String(r.session_id) === sid && (types === null || types.includes(String(r.event_type))),
+        );
+        let maxTimestamp: number | null = null;
+        let maxSeq = 0;
+        for (const r of rows) {
+          const ts = Number(r.timestamp ?? 0);
+          if (Number.isFinite(ts) && (maxTimestamp === null || ts > maxTimestamp)) maxTimestamp = ts;
+          const seq = Number(r.seq ?? 0);
+          if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        }
+        return {
+          max_timestamp: maxTimestamp,
+          max_seq: maxSeq,
+          count: rows.length,
+        } as unknown as T;
+      }
+      if (command === "events.count") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: events.count 缺少 session_id");
+        return {
+          count: table("session_events").filter((r) => String(r.session_id) === sid).length,
         } as unknown as T;
       }
       /**
@@ -1597,6 +1826,129 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           next_cursor: null,
         } as unknown as T;
       }
+      /**
+       * `messages.log_id_set_digest`（**读**，2026-12）：真实现只回
+       * `{session_id, count, xor, sum}`（见 `repo.rs::messages_log_id_set_digest`），
+       * 扫的是**索引里该会话的全部 id**。
+       *
+       * 必须放在下面那条通用 `writeLog.push` **之前**：读命令不该出现在
+       * `__writes()`（它是"确实写穿了"的判据，混进读调用就失去意义）——
+       * 与 `messages.trim_candidates` / `tool_calls.list` 同一约定。
+       */
+      if (command === "messages.log_id_set_digest") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.log_id_set_digest 缺少 session_id");
+        const digest = fakeIdSetDigest(sessionMessageIds(sid));
+        return { session_id: sid, ...digest } as unknown as T;
+      }
+      /**
+       * `messages.mark_log_durable_verified`（**写**，2026-12）：形状与
+       * `repo.rs::messages_mark_log_durable_verified` 逐字对齐 —
+       * `{verified, marked, count, xor, sum, session_id}`。
+       *
+       * 必须放在通用 `writeLog.push` 之前：**核验不通过就一行都不改**，
+       * 也就不该在 `__writes()` 里留下一条"写过了"的记录。只有 `verified` 时
+       * 才走 `persist`（既落表、又记日志、并支持 `failCommands` 注入失败）。
+       */
+      if (command === "messages.mark_log_durable_verified") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.mark_log_durable_verified 缺少 session_id");
+        const digest = fakeIdSetDigest(sessionMessageIds(sid));
+        const verified =
+          Number(params?.count) === digest.count &&
+          String(params?.xor ?? "") === digest.xor &&
+          String(params?.sum ?? "") === digest.sum;
+        if (!verified) {
+          return {
+            verified: false,
+            marked: 0,
+            count: digest.count,
+            xor: digest.xor,
+            sum: digest.sum,
+            session_id: sid,
+          } as unknown as T;
+        }
+        const marked = persist(command, params);
+        return {
+          verified: true,
+          marked,
+          count: digest.count,
+          xor: digest.xor,
+          sum: digest.sum,
+          session_id: sid,
+        } as unknown as T;
+      }
+      /**
+       * `messages.trim_session`（**写**，2026-12：500k 单会话的单语句裁剪）。
+       *
+       * ## 默认**不**实现（`supportTrimSession: false`）⇒ 明确 `UNSUPPORTED`
+       *
+       * 既有裁剪用例钉的是**候选页循环**（`trim_candidates` + `trim`）的契约；
+       * 假端口默认支持它会让那一整批用例改走另一条路径，判据就不再守原来的东西。
+       * 产品代码的语义是：引擎回 `UNSUPPORTED` ⇒ 退回候选页循环（行为不变）。
+       * 所以这里"默认未实现"恰好就是老引擎的形态 —— 而且必须**在通用
+       * `writeLog.push` 之前**抛出：什么都没写就不该在 `__writes()` 里留下记录。
+       *
+       * 打开后语义与 `repo.rs::messages_trim_session` 逐条对齐：
+       * - 只裁**可见**且 `trimmed ≠ 1` 的行（压缩隐藏绝不升级）；
+       * - 保留窗口 = 第 keep 新的**可见**行（keep=0 无窗口）；
+       * - 耐久闸门（`message_log_durable`）与附件排除（`attachments.message_id`）；
+       * - 只回 `{ hidden, written, session_id }`（不回 id）。
+       */
+      if (command === "messages.trim_session") {
+        if (opts.supportTrimSession !== true) {
+          throw new StorageError("UNSUPPORTED", `未实现的命令：${command}`);
+        }
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.trim_session 缺少 session_id");
+        const keepRaw = Number(params?.keep ?? 0);
+        if (!Number.isFinite(keepRaw) || keepRaw < 0) {
+          throw new Error("fake-port: messages.trim_session 的 keep 必须 ≥ 0");
+        }
+        const keep = Math.floor(keepRaw);
+        const cmp = (a: Row, b: Row): number => {
+          const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+          if (dt !== 0) return dt;
+          const ai = String(a.id ?? "");
+          const bi = String(b.id ?? "");
+          return ai < bi ? -1 : ai > bi ? 1 : 0;
+        };
+        const visible = table("messages")
+          .filter(
+            (r) =>
+              String(r.session_id) === sid &&
+              Number(r.hidden ?? 0) === 0 &&
+              Number(r.trimmed ?? 0) !== 1,
+          )
+          .sort(cmp);
+        // 保留窗口：第 keep 新的可见行（升序数组里下标 length - keep）。
+        // 可见行不足 keep 时与 Rust 的 `(timestamp,id) < (NULL,NULL)` 同语义 ⇒ 一行都不裁。
+        const keepWindow = keep > 0;
+        const cutoff =
+          keepWindow && visible.length >= keep ? visible[visible.length - keep] : null;
+        const durable = durableOf(sid);
+        const attached = new Set(
+          table("attachments")
+            .map((r) => String(r.message_id ?? ""))
+            .filter((id) => id.length > 0),
+        );
+        let hidden = 0;
+        for (const row of visible) {
+          if (keepWindow) {
+            // 没有边界（可见行不足 keep）⇒ 全部落在保留窗口里，一条都不裁
+            if (!cutoff) continue;
+            if (cmp(row, cutoff) >= 0) continue; // 落在保留窗口里
+          }
+          if (!durable.has(String(row.id))) continue; // 耐久未知 ⇒ 不裁
+          if (attached.has(String(row.id))) continue; // 附件消息 ⇒ 不裁
+          row.hidden = 1;
+          row.trimmed = 1;
+          hidden++;
+        }
+        // 与其它写命令一样进写日志（`__writes()` 是"确实写穿了"的判据）
+        writeLog.push({ command, params });
+        return { hidden, written: hidden, session_id: sid } as unknown as T;
+      }
       writeLog.push({ command, params });
       /**
        * `messages.delete`（**结构化回报**）—— 第 45 轮线协议审计 P2-4。
@@ -1687,15 +2039,37 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
        * 调用点在 `trimIndexedMessages` 里读 `hidden` —— 假端口少给这个字段，
        * 测试里就会退化成"裁了但计数 0"（正是 PC-7 要防的假绿）。
        */
+      if (command === "messages.mark_log_durable") {
+        const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
+        const sid = String(params?.session_id ?? "");
+        const marked = persist(command, params);
+        return { marked, requested: new Set(ids).size, session_id: sid } as unknown as T;
+      }
       if (command === "messages.trim") {
         const ids = ((params?.ids as string[] | undefined) ?? []).map(String);
         const sid = String(params?.session_id ?? "");
+        /*
+         * `unmarked` 与真实现同口径：**可见但未标记**的 id 被耐久闸门拒绝。
+         * 必须在 `persist`（真正改表）之前数，之后它们仍然是可见的，数不出来区别。
+         */
+        const durable = durableOf(sid);
+        const target = table("messages");
+        let unmarked = 0;
+        for (const id of new Set(ids)) {
+          const row = target.find(
+            (r) => String(r.id) === id && String(r.session_id) === sid,
+          );
+          if (!row) continue;
+          if (Number(row.hidden ?? 0) !== 0) continue;
+          if (!durable.has(id)) unmarked++;
+        }
         const hidden = persist(command, params);
         return {
           hidden,
           written: hidden,
-          requested: ids.length,
-          unchanged: Math.max(0, ids.length - hidden),
+          requested: new Set(ids).size,
+          unchanged: Math.max(0, new Set(ids).size - hidden),
+          unmarked,
           session_id: sid,
         } as unknown as T;
       }
@@ -2428,8 +2802,12 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
     __writes() {
       return writeLog.map((w) => ({ ...w }));
     },
+    __durable(sessionId: string) {
+      return [...durableOf(sessionId)];
+    },
     __setAsyncLoad(on: boolean) {
       asyncLoad = on;
     },
   } as FakeStoragePort;
 }
+

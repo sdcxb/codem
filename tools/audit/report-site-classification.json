@@ -2,8 +2,8 @@
   "_note": "上报点分诊登记表（第 90 轮）。每条 = 一个 `report<Kind>` 调用点（key 为 `文件::area::#第几次出现`，由 tools/audit/scan-report-sites.mjs --json 的 `key` 字段给出，**别自己拼**）。`status: triaged` = 逐处看过并写了理由；`status: pending` = 还没逐处分诊（只记当前实际通道）。闸门 tools/audit/scan-report-sites.mjs --check 要求：新站点必须登记、kind 必须与实际一致、登记不许过期、`_counts` 必须与 `sites` 现算一致；pending 数量在用例里做**棘轮（只许降不许升）**。",
   "_how_to_triage": "真失败 ⇒ persist（写盘）/ action（功能没生效）；自检、普查、对账、自愈的**发现** ⇒ advisory —— ★ 但第 50 波起多一步：**先问「用户有没有可介入的动作」**。有（如凭据普查 ⇒ 轮换密钥）⇒ advisory（用户可见）；没有（已自动修好、要我们自己看）⇒ **只进日志**（console.log/warn，别进上报通道）。判完把这行改成 status: triaged + 一句真实理由（写清「为什么它不是另一种」）。★ 补站点后 `_counts` 一律**从 sites 现算**（第 188 波手写漏记 2 条 ⇒ 扫描 247 / 缓存 245 两个数字并存）。",
   "_counts": {
-    "total": 322,
-    "triaged": 322,
+    "total": 324,
+    "triaged": 324,
     "pending": 0
   },
   "sites": [
@@ -78,17 +78,17 @@
       "round": 104
     },
     {
-      "site": "src/components/ContextMonitor.tsx::contextMonitor.manualCompact.write::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "压缩写盘失败 ⇒ persist（刻意与上面那条分开：这条是真写盘失败）。",
-      "round": 104
-    },
-    {
       "site": "src/components/ContextMonitor.tsx::contextMonitor.manualCompact::#1",
       "kind": "action",
       "status": "triaged",
       "reason": "手动压缩没生效 ⇒ action（旧消息与摘要标记没有全部写完）。",
+      "round": 104
+    },
+    {
+      "site": "src/components/ContextMonitor.tsx::contextMonitor.manualCompact.write::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "压缩写盘失败 ⇒ persist（刻意与上面那条分开：这条是真写盘失败）。",
       "round": 104
     },
     {
@@ -451,6 +451,13 @@
       "round": 255
     },
     {
+      "site": "src/core/knowledge/storage.ts::notebook.refreshCounts::#1",
+      "kind": "action",
+      "status": "triaged",
+      "reason": "读侧失败：计数读不到 ⇒ 本次不刷新。走 action。刻意不是 persist —— 代码注释写明「**没有**写回 0（旧值保留）」，而 persist 的默认后果句是「本次改动只存在于内存」，与实际恰好相反。",
+      "round": 100
+    },
+    {
       "site": "src/core/knowledge/storage.ts::noteVersion.restore::#1",
       "kind": "persist",
       "status": "triaged",
@@ -462,13 +469,6 @@
       "kind": "persist",
       "status": "triaged",
       "reason": "写路径失败：笔记版本快照的保存/回滚没落盘（域镜像未接手或未就绪）⇒ persist。这两个是 `noteVersion.save` / `noteVersion.restore`（本文件里读侧的 `chunk.onDemand` 与 `notebook.refreshCounts` 已按上面的理由单独改成 advisory / action）。（本处：noteVersion.save，第 1731 行）",
-      "round": 100
-    },
-    {
-      "site": "src/core/knowledge/storage.ts::notebook.refreshCounts::#1",
-      "kind": "action",
-      "status": "triaged",
-      "reason": "读侧失败：计数读不到 ⇒ 本次不刷新。走 action。刻意不是 persist —— 代码注释写明「**没有**写回 0（旧值保留）」，而 persist 的默认后果句是「本次改动只存在于内存」，与实际恰好相反。",
       "round": 100
     },
     {
@@ -1012,6 +1012,20 @@
       "round": 104
     },
     {
+      "site": "src/core/session/executor.ts::executor.exceptionFinalize::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "异常结束时把已产生的助手内容定稿失败 ⇒ persist：消息可能停在 streaming 或正文未落盘。",
+      "round": 257
+    },
+    {
+      "site": "src/core/session/executor.ts::executor.flushTurnLog::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "回合结束等待权威 JSONL 落盘失败 ⇒ persist：正常结束的内容可能只在内存/索引里，意外退出会丢。",
+      "round": 257
+    },
+    {
       "site": "src/core/session/executor.ts::executor.settleEmptyAssistant::#1",
       "kind": "persist",
       "status": "triaged",
@@ -1249,6 +1263,20 @@
       "status": "triaged",
       "reason": "内容库迁移失败 ⇒ action：本次仍从主库读历史，修复后重试。",
       "family": "存储启动链路的失败与**发现**（流读失败、引擎未起、能力缺失、索引重建未完成、旧库迁移未完成）+ 一处已改为 advisory 的对账发现",
+      "round": 259
+    },
+    {
+      "site": "src/core/storage/bootstrap.ts::<动态>::#8",
+      "kind": "advisory",
+      "status": "triaged",
+      "reason": "新库关键表为空但旧库有数据 ⇒ advisory：自检发现并自动重建，用户无需操作。",
+      "round": 259
+    },
+    {
+      "site": "src/core/storage/bootstrap.ts::<动态>::#9",
+      "kind": "action",
+      "status": "triaged",
+      "reason": "旧数据自动迁移失败 ⇒ action：本次仍可用新库，但旧历史未搬入，下次启动重试。",
       "round": 259
     },
     {
@@ -1513,16 +1541,23 @@
       "reason": "空间回收**没跑成** ⇒ 真失败，已补 title「维护：空间回收未跑成」"
     },
     {
+      "site": "src/core/storage/maintenance.ts::maintenance.telemetryPrune::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "遥测裁剪**没跑成** ⇒ 真失败（维护动作未生效），已补真实 title「维护：遥测裁剪未跑成」"
+    },
+    {
       "site": "src/core/storage/maintenance.ts::maintenance.telemetryPrune.mirror::#1",
       "kind": "persist",
       "status": "triaged",
       "reason": "镜像未同步 ⇒ 真失败（界面那份数据落后），已补 title「维护：遥测镜像未同步」"
     },
     {
-      "site": "src/core/storage/maintenance.ts::maintenance.telemetryPrune::#1",
+      "site": "src/core/storage/message-write-buffer.ts::message.streamingBuffer::#1",
       "kind": "persist",
       "status": "triaged",
-      "reason": "遥测裁剪**没跑成** ⇒ 真失败（维护动作未生效），已补真实 title「维护：遥测裁剪未跑成」"
+      "reason": "流式内容 flush 写盘失败 ⇒ persist：该窗口的正文尚未进入权威日志；下一次 flush/定稿会重试。",
+      "round": 257
     },
     {
       "site": "src/core/storage/message.ts::<动态>::#1",
@@ -1616,6 +1651,13 @@
       "family": "消息与索引写入/读取失败（权威日志已写但索引没跟上、索引裁剪跳过、FTS 未更新、计数未重算）—— **写盘失败**；索引可由日志重建，但仍属失败"
     },
     {
+      "site": "src/core/storage/message.ts::message.rebuildSessionIndexFromLog::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "日志读不出来导致「索引没有从日志重建」——这是修复动作失败（不是自检发现）：索引缺失期间该会话只能读尾部窗口，完整历史/分页仍不可用。用户可介入（重启/稍后重试），按 persist 上报。",
+      "round": 259
+    },
+    {
       "site": "src/core/storage/message.ts::message.reconcileMessageCount::#1",
       "kind": "persist",
       "status": "triaged",
@@ -1628,13 +1670,6 @@
       "status": "triaged",
       "reason": "会话行在镜像里读不到 ⇒ 计数未重算（没跑成）",
       "family": "消息与索引写入/读取失败（权威日志已写但索引没跟上、索引裁剪跳过、FTS 未更新、计数未重算）—— **写盘失败**；索引可由日志重建，但仍属失败"
-    },
-    {
-      "site": "src/core/storage/message.ts::message.warmSessionMessageCounts::#1",
-      "kind": "action",
-      "status": "triaged",
-      "reason": "读取权威计数 messages.count 失败 ⇒ 水位/压缩的隐藏状态判据按「未知」处理（功能没生效，不是写盘失败，也不加载整份镜像）；下一次读数自动重试",
-      "family": "水位/压缩的隐藏状态判据来自 messages.count 的**动作失败**：计数读不到 ⇒ 判据按未知（自动重试），与写盘无关"
     },
     {
       "site": "src/core/storage/message.ts::message.sessionIdsForMessages::#1",
@@ -1686,6 +1721,13 @@
       "family": "消息与索引写入/读取失败（权威日志已写但索引没跟上、索引裁剪跳过、FTS 未更新、计数未重算）—— **写盘失败**；索引可由日志重建，但仍属失败"
     },
     {
+      "site": "src/core/storage/message.ts::message.warmSessionMessageCounts::#1",
+      "kind": "action",
+      "status": "triaged",
+      "reason": "读取权威计数 messages.count 失败 ⇒ 水位/压缩的隐藏状态判据按「未知」处理（功能没生效，不是写盘失败，也不加载整份镜像）；下一次读数自动重试",
+      "family": "水位/压缩的隐藏状态判据来自 messages.count 的**动作失败**：计数读不到 ⇒ 判据按未知（自动重试），与写盘无关"
+    },
+    {
       "site": "src/core/storage/persist-failure.ts::<动态>::#1",
       "kind": "persist",
       "status": "triaged",
@@ -1718,17 +1760,17 @@
       "round": 104
     },
     {
-      "site": "src/core/storage/recovery-restore.ts::storage.recoveryRestore.setting::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "从损坏库恢复的设置/归属没写回 ⇒ persist：这是数据恢复路径，没写回等于恢复白做。（本处：storage.recoveryRestore.setting，第 156 行）",
-      "round": 104
-    },
-    {
       "site": "src/core/storage/recovery-restore.ts::storage.recoveryRestore::#1",
       "kind": "persist",
       "status": "triaged",
       "reason": "从损坏库恢复的设置/归属没写回 ⇒ persist：这是数据恢复路径，没写回等于恢复白做。（本处：storage.recoveryRestore，第 298 行）",
+      "round": 104
+    },
+    {
+      "site": "src/core/storage/recovery-restore.ts::storage.recoveryRestore.setting::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "从损坏库恢复的设置/归属没写回 ⇒ persist：这是数据恢复路径，没写回等于恢复白做。（本处：storage.recoveryRestore.setting，第 156 行）",
       "round": 104
     },
     {
@@ -1774,6 +1816,13 @@
       "family": "自愈链路的**没跑成**（水位读不到、恢复后复核读不到）—— 都不能被当成「没问题」"
     },
     {
+      "site": "src/core/storage/session-jsonl.ts::sessionLog.appendDelta::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "流式正文增量追加失败 ⇒ persist：该窗口的正文尚未进入权威日志；最终全量快照仍会兜底。",
+      "round": 258
+    },
+    {
       "site": "src/core/storage/session-jsonl.ts::sessionLog.appendMessage::#1",
       "kind": "persist",
       "status": "triaged",
@@ -1782,11 +1831,25 @@
       "family": "???????/?????????????????????????FTS ???????????? **????**???????????????"
     },
     {
+      "site": "src/core/storage/session-jsonl.ts::sessionLog.backfillBatch::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "回填的一批消息没有写进权威日志（分页回填的批量写盘失败）⇒ persist：权威副本缺行，索引损坏后这些会话无法完整重建；调用方据此把本次回填计为『没做完』并在下次维护重试。",
+      "round": 309
+    },
+    {
       "site": "src/core/storage/session-jsonl.ts::sessionLog.compact::#1",
       "kind": "persist",
       "status": "triaged",
       "reason": "日志压缩没做成（读不出来）⇒ persist：权威副本的**磁盘状态**没有改善（体积一直是这样），属持久状态问题；不是 action（压缩不是一个「动作没生效」就结束的功能点），也不是 advisory（这条是失败，不是发现）。",
       "round": 104
+    },
+    {
+      "site": "src/core/storage/session-jsonl.ts::sessionLog.markDurable::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "耐久标记没写进索引 ⇒ 本轮索引裁剪推迟（日志已写好、数据不丢，但索引体积不会按预期收敛）。这是写盘/落库失败（不是自检发现），按 persist 上报；下一次追加/回填会重新标记。",
+      "round": 259
     },
     {
       "site": "src/core/storage/session-jsonl.ts::sessionLog.messageTombstone::#1",
@@ -2010,6 +2073,13 @@
       "round": 104
     },
     {
+      "site": "src/core/subagent/tool-call-recorder.ts::subagent.toolCall::#1",
+      "kind": "persist",
+      "status": "triaged",
+      "reason": "记录器处理事件时落库失败的最后一道网（各站点自己没接住的异常）⇒ 这一轮的工具结果可能进不了模型上下文 —— 真写盘失败",
+      "family": "Bot/子智能体回合的工具调用落库：工具调用、结果或「模型看不到它们」这条链上的写失败"
+    },
+    {
       "site": "src/core/subagent/tool-call-recorder.ts::subagent.toolCall.createAssistant::#1",
       "kind": "persist",
       "status": "triaged",
@@ -2021,13 +2091,6 @@
       "kind": "persist",
       "status": "triaged",
       "reason": "助手行定稿（status=done）没写进去 ⇒ 界面上永远停在流式中，且定稿的那份日志快照缺失 —— 真写盘失败",
-      "family": "Bot/子智能体回合的工具调用落库：工具调用、结果或「模型看不到它们」这条链上的写失败"
-    },
-    {
-      "site": "src/core/subagent/tool-call-recorder.ts::subagent.toolCall::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "记录器处理事件时落库失败的最后一道网（各站点自己没接住的异常）⇒ 这一轮的工具结果可能进不了模型上下文 —— 真写盘失败",
       "family": "Bot/子智能体回合的工具调用落库：工具调用、结果或「模型看不到它们」这条链上的写失败"
     },
     {
@@ -2204,55 +2267,6 @@
       "status": "triaged",
       "reason": "反馈写入抛错 ⇒ 未保存",
       "family": "前端 store 的读/写失败：历史读不出来（**本次读失败**）与消息/反馈写不进去（**写盘失败**）"
-    },
-    {
-      "site": "src/core/session/executor.ts::executor.flushTurnLog::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "回合结束等待权威 JSONL 落盘失败 ⇒ persist：正常结束的内容可能只在内存/索引里，意外退出会丢。",
-      "round": 257
-    },
-    {
-      "site": "src/core/session/executor.ts::executor.exceptionFinalize::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "异常结束时把已产生的助手内容定稿失败 ⇒ persist：消息可能停在 streaming 或正文未落盘。",
-      "round": 257
-    },
-    {
-      "site": "src/core/storage/message-write-buffer.ts::message.streamingBuffer::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "流式内容 flush 写盘失败 ⇒ persist：该窗口的正文尚未进入权威日志；下一次 flush/定稿会重试。",
-      "round": 257
-    },
-    {
-      "site": "src/core/storage/session-jsonl.ts::sessionLog.appendDelta::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "流式正文增量追加失败 ⇒ persist：该窗口的正文尚未进入权威日志；最终全量快照仍会兜底。",
-      "round": 258
-    },
-    {
-      "site": "src/core/storage/bootstrap.ts::<动态>::#8",
-      "kind": "advisory",
-      "status": "triaged",
-      "reason": "新库关键表为空但旧库有数据 ⇒ advisory：自检发现并自动重建，用户无需操作。",
-      "round": 259
-    },
-    {
-      "site": "src/core/storage/bootstrap.ts::<动态>::#9",
-      "kind": "action",
-      "status": "triaged",
-      "reason": "旧数据自动迁移失败 ⇒ action：本次仍可用新库，但旧历史未搬入，下次启动重试。",
-      "round": 259
-    },
-    {
-      "site": "src/core/storage/session-jsonl.ts::sessionLog.backfillBatch::#1",
-      "kind": "persist",
-      "status": "triaged",
-      "reason": "回填的一批消息没有写进权威日志（分页回填的批量写盘失败）⇒ persist：权威副本缺行，索引损坏后这些会话无法完整重建；调用方据此把本次回填计为『没做完』并在下次维护重试。",
-      "round": 309
     }
   ],
   "_families": {

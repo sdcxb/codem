@@ -59,6 +59,15 @@ export interface TimeContextConfig {
 /** 回退读消息表时只取**最新一页**（有界；不再整会话读） */
 const TIME_CONTEXT_FALLBACK_PAGE = 200;
 
+/**
+ * "模型可见消息"的事件类型（`events.latest` 的过滤条件）。
+ *
+ * 必须与旧实现从尾部扫描的类型集合**逐字一致**：`user_message` / `assistant_text` /
+ * `tool_result`（工具结果也是模型可见的一次活动）。不显式过滤的话，
+ * `tool_call` / `session_meta` / 维护事件更晚的时间戳会把"上次活动"算得太近。
+ */
+const MODEL_VISIBLE_EVENT_TYPES = ["user_message", "assistant_text", "tool_result"] as const;
+
 /** 最近一次回退原因（按会话；诊断/判据可读，不静默） */
 const lastFallbackReasons = new Map<string, string>();
 
@@ -153,6 +162,14 @@ function formatDuration(ms: number): string {
  * - 调用方传了 `preloadedMessages`（本轮的有界窗口）⇒ 直接用它；
  * - 否则用 `listMessagesPage` 取**最新一页**，页内取最大时间戳；
  * - 读失败/页为空 ⇒ 返回 null，并通过 `onFallbackReason` 给出**显式原因**。
+ *
+ * ## 2026-12 终局：**事件侧也不再读整会话**
+ *
+ * 事件侧原来 `readAll(sessionId)` 把整份事件语料读进内存再从尾部扫（工具输出的
+ * payload 单条可达数百 KB）。现在换成引擎侧 `events.latest`：一条 `MAX(timestamp)`
+ * 聚合，**一行事件都不回**，也**不触发事件镜像加载**。
+ * 类型过滤必须显式给（`MODEL_VISIBLE_EVENT_TYPES`）—— 否则 `tool_call` /
+ * `session_meta` / 维护事件更晚的时间戳会把"上次活动"算得太近。
  */
 async function findLastVisibleMessageTime(
   sessionId: string,
@@ -168,20 +185,17 @@ async function findLastVisibleMessageTime(
     }
   };
   try {
-    const events = getEventLog().readAll(sessionId);
-    for (let i = events.length - 1; i >= 0; i--) {
-      const evt = events[i];
-      if (
-        evt.type === "user_message" ||
-        evt.type === "assistant_text" ||
-        evt.type === "tool_result"
-      ) {
-        lastFallbackReasons.delete(sessionId);
-        return evt.timestamp;
-      }
+    /*
+     * 事件侧：引擎聚合读（有界，O(1) 返回）。`null` = 过滤范围内确实没有事件
+     * （或没有可用的引擎端口）⇒ 继续走消息表回退；引擎报错则落到外层 catch。
+     */
+    const latest = await getEventLog().latestTimestamp(sessionId, MODEL_VISIBLE_EVENT_TYPES);
+    if (latest !== null) {
+      lastFallbackReasons.delete(sessionId);
+      return latest;
     }
   } catch {
-    // 事件日志可能不存在（新会话）
+    // 事件日志可能不存在（新会话 / 端口未就绪）
   }
   /*
    * 回退：消息表（**最新一页**）。`message.ts` 不 import `time-context`，

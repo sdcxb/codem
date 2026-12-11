@@ -100,6 +100,23 @@ pub fn fts_module(conn: &Connection) -> DbResult<String> {
     })
 }
 
+/// 建"权威日志耐久标记"表（幂等；主库与内容库各自调用一次）。
+///
+/// 幂等 + 无列迁移 ⇒ 老库升级时安全：空表 = 全部消息"耐久未知"（裁剪推迟），
+/// 绝不把"没标记"当成"日志里没有"。
+pub fn ensure_message_log_durable(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_log_durable (\
+           message_id TEXT PRIMARY KEY, \
+           session_id TEXT NOT NULL, \
+           marked_at INTEGER NOT NULL\
+         );\
+         CREATE INDEX IF NOT EXISTS idx_message_log_durable_session \
+           ON message_log_durable(session_id);",
+    )
+    .map_err(DbError::from)
+}
+
 /// 应用 schema + 迁移（幂等；与渲染侧 `initDatabase()` 的 schema 部分等价）
 ///
 /// `create_session_fts`：
@@ -147,6 +164,26 @@ pub fn apply(conn: &Connection, create_session_fts: bool) -> DbResult<SchemaRepo
          );",
     )
     .map_err(DbError::from)?;
+
+    /*
+     * 权威日志耐久标记（2026-12）：`message_log_durable` 记录"这条消息已经成功写进
+     * 会话 JSONL"这一**库内事实**，索引裁剪只允许裁有标记的行。
+     *
+     * ## 为什么是独立表而不是 `messages` 的列
+     *
+     * 拆分形态下 `messages` 在内容库（`sql/content.sql`），而列迁移由
+     * `sql/migrations.json` 驱动、只作用于主库 —— 加列会让内容库缺列
+     * （裁剪 SQL 在内容库执行，直接报 `no such column`）。独立表在两处各自
+     * `CREATE TABLE IF NOT EXISTS` 建（见 `content::ContentEngine::open`），
+     * 不依赖列迁移，也不进 TS schema 真源（与 `memories_fts` 同一类"引擎维护的表"）。
+     *
+     * ## 老库 = 未知，不是"耐久"
+     *
+     * 老库这张表是空的 ⇒ 所有历史消息都是**未标记（未知）**，
+     * `trim_candidates` 会返回空页 + `has_unmarked: true`，裁剪**推迟**而不是把
+     * 索引里仅存的行删掉。回填/追加成功后会逐批补标记。
+     */
+    ensure_message_log_durable(conn)?;
 
     // 迁移：逐条执行，容忍"列已存在"（与渲染侧的 try/catch 等价）
     let migrations: Vec<String> = serde_json::from_str(MIGRATIONS_JSON)

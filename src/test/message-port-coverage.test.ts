@@ -298,8 +298,15 @@ describe("维护路径覆盖（rust 模式）", () => {
     });
     setStoragePort(port);
     port.messages.ensureLoaded("s1");
-    // 日志里只有 m1 是"确实持久化"的 → 只有它允许被裁
-    durableIds = new Set(["m1"]);
+    /**
+     * 2026-12：耐久性是**库内事实**（`message_log_durable`），不再由渲染侧扫日志建 Set。
+     * 日志里只有 m1 "确实持久化" ⇒ 只给它写标记（真实路径由追加成功后写）。
+     */
+    await (
+      port.data as unknown as {
+        command: (cmd: string, p?: Record<string, unknown>) => Promise<unknown>;
+      }
+    ).command.call(port.data, "messages.mark_log_durable", { session_id: "s1", ids: ["m1"] });
     const { trimIndexedMessages } = await import("../core/storage/message");
 
     const out = await trimIndexedMessages({ keepPerSession: 1 });
