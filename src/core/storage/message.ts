@@ -198,6 +198,36 @@ function rowToMessage(row: MessageRow, toolCalls: ToolCall[], attachments?: Mess
  */
 const TRIM_MIRROR_WAIT_TOTAL_MS = 5000;
 
+/**
+ * **索引裁剪的硬上限**（2026-12，剩余 P0 维护 OOM 路径）。
+ *
+ * ## 为什么要按会话消息数跳过
+ *
+ * 裁剪必须先把会话的消息镜像**完整载入**（否则无法判断候选、也过不了耐久性检查）。
+ * 一个几万条 / 几百 MB 的会话仅为了"裁掉前 N 条旧索引"就要把整份正文搬进渲染进程 ——
+ * 这与"维护不许和正在进行的回合争内存"直接冲突。
+ *
+ * 所以：`message_count > 5000` 的会话在**载入之前**跳过并**显式计数/打日志**
+ * （`skippedOversized`）—— 跳过是**有意的防 OOM 取舍**，不是"没有可裁的"：
+ * 下一次维护会重新评估（等它被别的路径拆小 / 分页 API 接管后再裁）。
+ *
+ * 5000 与消息镜像的单会话行数硬上限（`MIRROR_SESSION_MAX_ROWS`）同量级：
+ * 超过它本来也载不全，裁剪只会在截断镜像上跳过，不如在入口就省掉这次加载。
+ */
+export const MAX_TRIM_SESSION_MESSAGES = 5000;
+
+/**
+ * **索引裁剪每轮最多处理几个会话**（2026-12，剩余 P0）。
+ *
+ * 原来是 20，而且这 20 个会话的 `ensureLoaded` 是**并发**发起的 ——
+ * 单个会话最大 64MB时，20 个并发就是"最多 1.2GB 的瞬时加载"。现在：
+ * - 上限降到 **2**（一次最多两份会话镜像，最坏 ≈128MB，仍在全局 192MB 预算内）；
+ * - **串行**：一个会话就绪 → 处理 → 下一个，任一时刻最多一份在加载。
+ *
+ * 超出的候选只**推迟**（日志里写明数量），不漏跑：下一次维护继续。
+ */
+const TRIM_SCAN_LIMIT = 2;
+
 /** 到整批截止时间还剩多少毫秒（至少 0；已过期就立即返回 0 → 走同步快路径判定） */
 function remainingWaitMs(deadline: number): number {
   return Math.max(0, deadline - Date.now());
@@ -330,7 +360,7 @@ export async function waitForMessageMirrors(
  *           真机上真实原因是"镜像未就绪"，排查方向因此被日志带偏）
  */
 export async function trimIndexedMessages(
-  opts: { keepPerSession?: number; mirrorWaitMs?: number } = {},
+  opts: { keepPerSession?: number; mirrorWaitMs?: number; maxSessionMessages?: number } = {},
 ): Promise<{
   deletedMessages: number;
   skippedSessions: number;
@@ -342,8 +372,18 @@ export async function trimIndexedMessages(
   skippedNoLog: number;
   /** 有候选但一条都裁不了（带附件 / 日志缺该 id） */
   skippedNoCandidates: number;
+  /**
+   * `message_count` 超过上限、**在载入之前主动跳过**的会话数（2026-12 防 OOM）。
+   *
+   * 与 `skippedSessions` 分开：后者是"尝试过但没裁成"，这里是"有意不去碰"
+   * —— 两者在日志上必须分得开，否则又会出现"跳过原因被说错"。
+   */
+  skippedOversized: number;
+  /** 有候选但超出本轮 `TRIM_SCAN_LIMIT` 而**推迟**到下次维护的会话数（不丢） */
+  deferredCandidates: number;
 }> {
   const keepPerSession = opts.keepPerSession ?? 500;
+  const maxSessionMessages = Math.max(1, Math.floor(opts.maxSessionMessages ?? MAX_TRIM_SESSION_MESSAGES));
   const out = {
     deletedMessages: 0,
     skippedSessions: 0,
@@ -351,6 +391,8 @@ export async function trimIndexedMessages(
     skippedTruncated: 0,
     skippedNoLog: 0,
     skippedNoCandidates: 0,
+    skippedOversized: 0,
+    deferredCandidates: 0,
   };
 
   /**
@@ -400,44 +442,67 @@ const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) =
     );
     return out;
   }
-  /*
-   * ## 先**并发**发起所有会话的镜像加载（第 44 轮：修"每会话 5s 串行"）
+  /**
+   * ## 2026-12：**串行 + 双上限**（剩余 P0 维护 OOM 路径）
    *
-   * 真端口的 `ensureLoaded` 是异步的，而等待只在**成功**时被唤醒（失败时回调永不触发）。
-   * 如果"发起 + 等待"写在同一个串行循环里，N 个坏会话就要付 N × 超时：
-   * 审计实测 3 个会话 = **15009 ms**，外推 100 个会话 ≈ 8.3 分钟 ——
-   * 而这一步后面还串着附件预热 / 遥测裁剪 / 审计裁剪 / 空间回收 / 完整性检查 / 计数对账。
+   * 旧实现为了省"每会话 5 秒串行"的时间，先把最多 20 个会话的 `ensureLoaded`
+   * **一起发起**，再共用一个截止时间逐个确认。代价在 2026-12 的独立审计里暴露：
+   * 单会话镜像本来就可能是几十 MB，20 个并发加载 = 瞬时把维护链的内存顶到 GB 级，
+   * 与"维护不许和正在进行的回合争内存"直接冲突。
    *
-   * 所以：所有加载**先一起发起**，再用**一个整批共享的截止时间**逐个确认。
-   * 最坏情况从 N × 5s 变成 5s（总量有界），正常情况几乎立即全部就绪。
+   * 现在：
+   * 1. `message_count > maxSessionMessages(5000)` 的会话**在载入之前跳过**
+   *    （`skippedOversized`，显式计数 + 日志；不是"没有可裁的"）；
+   * 2. 每轮最多 `TRIM_SCAN_LIMIT = 2` 个候选（超出的计入 `deferredCandidates`，下次继续）；
+   * 3. **串行**：一次只 `ensureLoaded` 一个会话，等它就绪、处理完，再开始下一个。
+   *    共享截止时间仍保留 ⇒ 最坏总等待仍是 `mirrorWaitMs`，不会 N×5s。
    */
   // `mirrorWaitMs` 只为测试注入（默认走上面那个有依据的常量）：
   // 让"超时分支"能被快速覆盖，而不必让用例真的等 5 秒。
   const deadline = Date.now() + (opts.mirrorWaitMs ?? TRIM_MIRROR_WAIT_TOTAL_MS);
   /**
+   * 先按 `message_count` 把**超大会话**摘出去（宁可不裁，也不整份载入）。
+   * `message_count` 缺失/为 0 时按"未知"处理、保留原行为（老库/假端口）。
+   */
+  const oversizedIds = new Set<string>();
+  for (const row of sessionsMirror) {
+    const count = row.message_count;
+    if (count === undefined || count === null) continue;
+    const n = Number(count);
+    const id = String(row.id ?? "");
+    if (id && Number.isFinite(n) && n > maxSessionMessages) oversizedIds.add(id);
+  }
+  out.skippedOversized = oversizedIds.size;
+  if (out.skippedOversized > 0) {
+    console.log(
+      `[Index] 索引裁剪跳过 ${out.skippedOversized} 个**超大会话**` +
+        `（message_count > ${maxSessionMessages}）：不为了裁旧索引把整份正文载入渲染进程` +
+        `（这是防 OOM 的有意跳过，不是"没有可裁的"；下一次维护会重新评估）`,
+    );
+  }
+  /**
    * 启动维护不能把 600+ 个会话的消息镜像**同时**拉起来（真机 669 个会话 / 942 MB 库，
    * 这一步会在首屏后把全部会话的正文读进渲染进程，堆一度到 1 GB）。
-   * 只裁剪"消息数 > 保留数"的会话，并按消息数从大到小取前 80：
+   * 只裁剪"消息数 > 保留数"的会话，并按消息数从大到小优先：
    * - 消息数不超过 keep 的会话没有可裁候选，加载纯浪费；
    * - 真正需要裁的长会话优先覆盖；其余下次维护再处理。
    */
-  const TRIM_SCAN_LIMIT = 20;
   const trimCandidates = sessionsMirror
     .filter((row) => {
+      const id = String(row.id ?? "");
+      if (id && oversizedIds.has(id)) return false;
       const count = row.message_count;
       // 镜像缺该列（假端口/老数据）时按"未知"处理，保留原行为；真实行有计数。
       return count === undefined || count === null || Number(count) <= 0 || Number(count) > keepPerSession;
     })
     .sort((a, b) => Number(b.message_count ?? 0) - Number(a.message_count ?? 0));
   const scanRows = trimCandidates.slice(0, TRIM_SCAN_LIMIT);
-  if (trimCandidates.length > scanRows.length) {
+  out.deferredCandidates = Math.max(0, trimCandidates.length - scanRows.length);
+  if (out.deferredCandidates > 0) {
     console.log(
-      `[Index] 本轮只裁剪 ${scanRows.length}/${trimCandidates.length} 个长会话（按消息数优先；其余下次维护继续）`,
+      `[Index] 本轮只裁剪 ${scanRows.length}/${trimCandidates.length} 个长会话` +
+        `（按消息数优先、串行且每轮最多 ${TRIM_SCAN_LIMIT} 个；其余 ${out.deferredCandidates} 个下次维护继续）`,
     );
-  }
-  for (const row of scanRows) {
-    const sid = String(row.id ?? "");
-    if (sid) port.messages.ensureLoaded(sid);
   }
 
   for (const row of scanRows) {
@@ -452,12 +517,9 @@ const sessionsMirror = domainReadMany<Record<string, unknown>>("sessions", (r) =
      * 于是索引裁剪在真机上一条都没裁过，而日志还把原因写成"日志尚未覆盖"。
      * 测试双的 `ensureLoaded` 是同步就绪的，所以 CI 里看不见这件事。
      *
-     * ⚠️ 等待用的是**整批共享的截止时间**（`deadline`），**不是每会话 5 秒**：
-     * 真端口的 `ensureLoaded` 只在**加载成功**时回调，加载失败时回调**永不触发** ——
-     * 于是"每会话 5s 超时"会让 N 个坏会话付 N×5s（审计实测 3 个会话 = **15009 ms**，
-     * 线性外推 100 个会话 ≈ 8.3 分钟），而它后面还串着附件预热、遥测裁剪、审计裁剪、
-     * 空间回收、完整性检查、计数对账 —— 拖住的不是一步，是整条维护链。
-     * 所有会话的加载已经在循环之前**并发发起**了，所以共享截止时间不会漏掉谁会把谁饿死。
+     * 2026-12：`ensureLoaded` 由本次调用**串行**触发（`waitForSessionMirror` 内部会发起）
+     * —— 等这个会话就绪、处理完，才进入下一个；不再"先把 20 个一起拉起来"。
+     * 共享截止时间保证坏会话最多付一次超时（不是每会话 5s × N）。
      */
     const readiness = await waitForSessionMirror(port, sessionId, remainingWaitMs(deadline));
     if (readiness !== "ready") {

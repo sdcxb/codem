@@ -24,6 +24,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { reportPersistFailure } from "./persist-failure";
 import { isDebugEnabled } from "../debug";
+import { formatBytes } from "../utils/bytes";
 import {
   StorageError,
   hasStoragePort,
@@ -1869,10 +1870,11 @@ class RustMessageMirror {
   private loading = new Map<string, Promise<void>>();
   private failures = 0;
   /**
-   * 单会话加载上限（防极端会话无限拉取；超出时记录并截断，读操作会回退）。
+   * 单页行数 / 轮次兜底（2026-12 起只是**第二道**防线）。
    *
-   * 这个值同时是**单会话**的内存上限：`MirrorMessageRow` 持有 `content` 字符串，
-   * 5000 条大消息就是几十上百 MB。所以它必须与 `totalBudgetRows` 一起看。
+   * 真正的单会话硬上限是 `maxSessionRows` / `maxSessionBytes`（见字段注释）：
+   * 两者在加载时逐行判定、超限**先停**。`maxRounds` 保留为"后端一直说 has_more"
+   * 这类异常形态的最终收敛点，触顶同样记入 `truncatedSessions`。
    */
   private readonly maxBatch = 5000;
   private readonly maxRounds = 60;
@@ -1924,6 +1926,16 @@ class RustMessageMirror {
    * 字节口径按 JS 字符串保守估算 **2 字节/字符** ✓（宁严不宽 ✓）。
    */
   private readonly totalBudgetBytes: number;
+  /**
+   * `loadSession` 的**单会话硬上限**（与 `totalBudgetBytes` 独立生效）。
+   *
+   * 全局预算逐出"其它会话"，但**永远不逐出尾巴**（正在被读的那个）——
+   * 于是单会话超预算时全局预算救不了它。这两个字段就是那道**单会话**闸：
+   * 加载时逐行累计，超限**先停**（不再发下一次 IPC），并把会话记进
+   * `truncatedSessions`（读路径据此回退，不会把不完整集合当成完整历史）。
+   */
+  private readonly maxSessionRows: number;
+  private readonly maxSessionBytes: number;
   /** 访问序（Map 的迭代顺序即插入序）：命中时删除再插入 = 移到末尾 = 最新使用 */
   private lru = new Map<string, true>();
   private evictions = 0;
@@ -1936,15 +1948,33 @@ class RustMessageMirror {
     totalBudgetRows = 20_000,
     totalBudgetBytes = MIRROR_MESSAGE_BUDGET_BYTES,
     private readonly keepSessions = MIRROR_KEEP_SESSIONS,
+    maxSessionRows = MIRROR_SESSION_MAX_ROWS,
+    maxSessionBytes = MIRROR_SESSION_MAX_BYTES,
   ) {
     this.totalBudgetRows = totalBudgetRows;
     this.totalBudgetBytes = totalBudgetBytes;
+    this.maxSessionRows = Math.max(1, Math.floor(maxSessionRows));
+    this.maxSessionBytes = Math.max(1, Math.floor(maxSessionBytes));
+  }
+
+  /**
+   * 单行的**估算字节**（保守口径：正文 + 推理 + 生成文件清单 + 固定字段开销，按 2 字节/字符）。
+   *
+   * 为什么把 `reasoning` 也算进来：思考型模型的推理与正文同量级，只算 `content`
+   * 会让 64MB 的单会话上限在真机上明显低估（低估 ⇒ 超限）。
+   */
+  private estimateRowBytes(r: MirrorMessageRow): number {
+    const chars =
+      (r.content?.length ?? 0) +
+      (r.reasoning?.length ?? 0) +
+      (r.generated_files?.length ?? 0);
+    return chars * 2 + MIRROR_ROW_OVERHEAD_BYTES;
   }
 
   /** 一批消息的**估算字节**（JS 字符串 ≈ 2 字节/字符 ✓，另有少量字段开销忽略不计 ✓） */
   private bytesOf(rows: MirrorMessageRow[]): number {
     let n = 0;
-    for (const r of rows) n += (r.content?.length ?? 0) * 2;
+    for (const r of rows) n += this.estimateRowBytes(r);
     return n;
   }
 
@@ -1998,6 +2028,14 @@ class RustMessageMirror {
     budgetBytes: number;
     budgetRows: number;
     /**
+     * **单会话**硬上限（与上面的全局预算独立生效；超限即截断并记账）。
+     *
+     * 暴露出来是为了让"上限到底是多少"可被契约测试直接钉住 ——
+     * 只写在私有字段里的话，改小/改大都没有判据拦得住。
+     */
+    sessionMaxBytes: number;
+    sessionMaxRows: number;
+    /**
      * **被截断的会话 id 列表**（第 184 波 S3：截断必须可见，且必须能看出是哪一个会话）。
      *
      * 上面的 `truncated` 是"有没有任何会话被截断"的兼容读数 —— 只有它的话，
@@ -2018,6 +2056,8 @@ class RustMessageMirror {
       bytes: this.totalResidentBytes(),
       budgetBytes: this.totalBudgetBytes,
       budgetRows: this.totalBudgetRows,
+      sessionMaxBytes: this.maxSessionBytes,
+      sessionMaxRows: this.maxSessionRows,
     };
   }
 
@@ -2176,12 +2216,27 @@ class RustMessageMirror {
   private async loadSession(sessionId: string): Promise<void> {
     const rows: MirrorMessageRow[] = [];
     let offset = 0;
+    /** 已驻留行的估算字节（与全局预算是**两把独立的尺子**） */
+    let bytes = 0;
+    /** 本次加载是否因**硬上限**（单会话字节/行数，或轮次兜底）而停下 */
+    let truncated = false;
     /**
      * 重新加载**先作废本会话的截断标记**（第 184 波 S3）：
      * 这次如果真的拉全了，就不该再被上次的截断拖着（否则截断会永久粘住这个会话）。
      */
     this.truncatedSessions.delete(sessionId);
     for (let round = 0; round < this.maxRounds; round++) {
+      /**
+       * **已经到硬上限就先停，不再请求下一页**（2026-12）。
+       *
+       * 顺序很重要：`page.items` 本身是已经过线的数据（Rust 侧 16MiB 字节预算），
+       * 而我们能控制的是"下一批还要不要拉" —— 在发 IPC **之前**判上限，
+       * 单会话的峰值就不会超过"当前行 + 一页"，而不是"先拉满再截"。
+       */
+      if (rows.length >= this.maxSessionRows || bytes >= this.maxSessionBytes) {
+        truncated = true;
+        break;
+      }
       const page = await call<{ items?: unknown[]; has_more?: boolean }>(this.t, "messages.list", {
         session_id: sessionId,
         limit: this.maxBatch,
@@ -2190,10 +2245,38 @@ class RustMessageMirror {
       });
 
       const items = (page?.items ?? []).map((r) => this.normalize(r));
-      rows.push(...items);
+      for (const item of items) {
+        const rowBytes = this.estimateRowBytes(item);
+        /**
+         * **逐行判上限**：不先 push 再截 —— 一条超大消息（单行 > 上限）宁可
+         * 让该会话加载 0 行并标截断，也不允许它把单会话的驻留顶过 64MB。
+         */
+        if (rows.length >= this.maxSessionRows || bytes + rowBytes > this.maxSessionBytes) {
+          truncated = true;
+          break;
+        }
+        rows.push(item);
+        bytes += rowBytes;
+      }
+      if (truncated) break;
       if (!page?.has_more || items.length === 0) break;
       offset += items.length;
-      if (round === this.maxRounds - 1) this.truncatedSessions.add(sessionId);
+      if (round === this.maxRounds - 1) truncated = true;
+    }
+    if (truncated) {
+      this.truncatedSessions.add(sessionId);
+      /**
+       * 截断必须**可查**（但走调试日志，不冒充持久化失败）：
+       * 真机上要能回答"这个会话为什么读不到历史" —— 是超了哪个上限、驻留了多少。
+       */
+      if (isDebugEnabled("storage-trace")) {
+        console.debug(
+          `[RustStoragePort] 会话 ${sessionId} 的消息镜像达到单会话硬上限` +
+            `（${rows.length}/${this.maxSessionRows} 行、${formatBytes(bytes)}/` +
+            `${formatBytes(this.maxSessionBytes)}）⇒ 已截断；` +
+            `该会话的索引读回退旧引擎（不会把不完整集合当成完整历史）`,
+        );
+      }
     }
     this.bySession.set(sessionId, rows);
     for (const r of rows) this.byId.set(r.id, r);
@@ -2566,6 +2649,32 @@ function effectiveDomainRowLimit(table: string, maxRowsOverride: number | undefi
  * 又不至于让"浏览过很多大会话"把渲染进程顶爆 ✗。
  */
 const MIRROR_MESSAGE_BUDGET_BYTES = 192 * 1024 * 1024;
+
+/**
+ * **单会话**消息镜像的硬字节上限（2026-12，独立审计的剩余 P0 —— 与全局预算**独立**生效）。
+ *
+ * ## 为什么只有 192MB 的跨会话预算还不够
+ *
+ * `enforceBudget` 有一条正确的规则：**尾巴（最近使用的那一个）永不逐出** ——
+ * 它既是"正在被读的会话"，也是"单会话超过整个预算时不至于自己逐出自己、
+ * 来回重新加载"的闸。但这条规则的另一面是：**一个会话自己就可以把预算撑爆** ✗。
+ * 单会话的旧上限是 `maxRounds(60) × maxBatch(5000)` ≈ 29.5 万行，
+ * 1000 条 × 200KB 的会话就有约 195MB、更大的会话可以到 GB 级 ——
+ * 而它是"正在被读"的那一个，全局预算一条也不会逐出它 ✗。
+ *
+ * ## 取值
+ *
+ * - **64MB**：约占全局预算（192MB）的 1/3，正好留下"当前 + 另外两份"的余量；
+ *   与 WebView2 的危险线（GB 级）相比是保守值。
+ * - **5000 行**：字节是主尺子，行数兜住"每条都很小、但对象开销/排序 CPU 无界"的形态。
+ *
+ * 超限时**停止加载并在 `truncatedSessions` 里记账**（截断必须可见）——
+ * 该会话的索引读会自动回退旧引擎，绝不会把不完整集合当成完整历史。
+ */
+const MIRROR_SESSION_MAX_BYTES = 64 * 1024 * 1024;
+const MIRROR_SESSION_MAX_ROWS = 5000;
+/** 每行的固定字段开销（`id`/`role`/`timestamp`… 十余个字段；按字节保守计入单会话上限） */
+const MIRROR_ROW_OVERHEAD_BYTES = 128;
 
 /**
  * **同一时刻驻留几个会话的镜像**（第 138 波，S2 ✓）。
@@ -3016,6 +3125,12 @@ export class RustStoragePort implements StoragePort {
        * 而 S2 的「只留最近 N 个」是另一条独立规则 ✓；两者混在同一个夹具里会让判据失真 ✗。
        */
       mirrorKeepSessions?: number;
+      /**
+       * **单会话**消息镜像的硬上限（2026-12）。默认 `MIRROR_SESSION_MAX_ROWS = 5000` /
+       * `MIRROR_SESSION_MAX_BYTES = 64MB`；契约测试注入小值来验证"超限先停 + 截断可见"。
+       */
+      messageMirrorSessionMaxRows?: number;
+      messageMirrorSessionMaxBytes?: number;
     } = {},
   ) {
     this.reportFailure = onFailure;
@@ -3037,7 +3152,15 @@ export class RustStoragePort implements StoragePort {
     this.configDomain = new RustConfigDomainCache(transport, onFailure);
     this.events = new RustEventMirror(transport, onFailure, opts.eventMirrorBudgetRows, undefined, opts.mirrorKeepSessions);
     // 预算可注入：契约测试要用小预算来验证"驻留真的有界"（否则得造两万条消息）
-    this.messages = new RustMessageMirror(transport, onFailure, opts.messageMirrorBudgetRows, undefined, opts.mirrorKeepSessions);
+    this.messages = new RustMessageMirror(
+      transport,
+      onFailure,
+      opts.messageMirrorBudgetRows,
+      undefined,
+      opts.mirrorKeepSessions,
+      opts.messageMirrorSessionMaxRows,
+      opts.messageMirrorSessionMaxBytes,
+    );
     this.domains = new RustDomainMirror(transport, onFailure);
   }
 

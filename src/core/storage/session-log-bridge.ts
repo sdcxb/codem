@@ -43,6 +43,19 @@ import { sessionTombstoneBinding } from "./session";
  */
 const DEFAULT_BACKFILL_SWEEP_MAX = 8;
 
+/**
+ * **回填的单会话消息数上限**（2026-12，剩余 P0 维护 OOM 路径）。
+ *
+ * 回填必须 `listMessages(sessionId)` 拿到整份消息才能写 JSONL —— 对几万条 / 几百 MB
+ * 的会话，这一步会同时把索引镜像与合并结果搬进渲染进程。超过 5000 条时**跳过本次回填**
+ * 并显式计数/打日志（`skippedOversized`），而不是"尽力读一下"。
+ *
+ * 与索引裁剪的 `MAX_TRIM_SESSION_MESSAGES` 同一量级、同一理由：
+ * 大会话应该由分页 API/后续拆分接手，而不是在启动维护里整份载入。
+ * 跳过是**有意推迟**（不是"没有可回填的"）：会话被拆小/日志已存在后下次维护会重新评估。
+ */
+export const MAX_BACKFILL_SESSION_MESSAGES = 5000;
+
 export { trimIndexedMessages };
 
 /**
@@ -174,8 +187,23 @@ export async function hydrateAllAttachments(): Promise<{ warmed: number; orphans
  * @returns `backfilled` = 本次回填的消息数；`skippedUnreadable` = 因镜像没就绪而**没回填**的会话数
  */
 export async function backfillAllSessions(
-  opts: { mirrorWaitMs?: number; maxSessions?: number; hydrateLogMirror?: boolean } = {},
-): Promise<{ backfilled: number; skippedUnreadable: number; deferredSessions: number }> {
+  opts: {
+    mirrorWaitMs?: number;
+    maxSessions?: number;
+    hydrateLogMirror?: boolean;
+    /** 单会话消息数上限（默认 `MAX_BACKFILL_SESSION_MESSAGES = 5000`；仅测试注入用） */
+    maxSessionMessages?: number;
+  } = {},
+): Promise<{
+  backfilled: number;
+  skippedUnreadable: number;
+  deferredSessions: number;
+  /**
+   * `message_count` 超过上限、**在载入之前主动跳过**的会话数（2026-12 防 OOM）。
+   * 与 `deferredSessions` 不同：后者是"名额满了，下次继续"，这里是"这份太大，本次不碰"。
+   */
+  skippedOversized: number;
+}> {
   // 第 17 轮（L4）：原来的 `await initDatabase()` 已删 —— 它的唯一作用是"确保旧库存在"，
   // 而新架构下旧库刻意不加载（那次调用只会把 sql.js 拖进渲染进程）。
   let sessionIds: string[] = [];
@@ -194,7 +222,39 @@ export async function backfillAllSessions(
     // 第 17 轮（L4）：旧库回退（`SELECT DISTINCT session_id FROM messages`）已删 ——
     // 镜像未就绪时如实跳过，下次维护重试（静默"回填 0 条"才是要避免的那种假正常）。
     console.warn("[SessionLog] sessions 域镜像未就绪，本次跳过回填（下次维护会重试）");
-    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0 };
+    return { backfilled: 0, skippedUnreadable: 0, deferredSessions: 0, skippedOversized: 0 };
+  }
+
+  /**
+   * ## 2026-12：**超大会话在载入之前摘出去**（剩余 P0 维护 OOM 路径）
+   *
+   * 回填必须 `listMessages(sessionId)` 拿整份消息；几万条 / 几百 MB 的会话仅为了
+   * "把索引里已有的行写进日志"就会把整份正文搬进渲染进程 —— 与"维护让路给正在进行的回合"
+   * 直接冲突。`message_count` 能在载入**之前**判出来，所以先摘出去：
+   * 显式计数（`skippedOversized` + 日志），不是"没有可回填的"。
+   *
+   * `message_count` 缺失/为 0 时按"未知"处理、保留原行为（老库/假端口）。
+   */
+  const maxSessionMessages = Math.max(
+    1,
+    Math.floor(opts.maxSessionMessages ?? MAX_BACKFILL_SESSION_MESSAGES),
+  );
+  const oversizedIds = new Set<string>();
+  for (const row of fromPort) {
+    const raw = row.message_count;
+    if (raw === undefined || raw === null) continue;
+    const n = Number(raw);
+    const id = String(row.id ?? "");
+    if (id && Number.isFinite(n) && n > maxSessionMessages) oversizedIds.add(id);
+  }
+  const skippedOversized = oversizedIds.size;
+  if (skippedOversized > 0) {
+    sessionIds = sessionIds.filter((id) => !oversizedIds.has(id));
+    console.log(
+      `[SessionLog] 本次回填跳过 ${skippedOversized} 个**超大会话**（message_count > ${maxSessionMessages}）：` +
+        `不为了回填把整份正文载入渲染进程（防 OOM 的有意跳过，不是"没有可回填的"；` +
+        `等会话被拆小/日志已存在后，下一次维护会重新评估）`,
+    );
   }
 
   /**
@@ -245,10 +305,19 @@ export async function backfillAllSessions(
     );
   }
 
-  const unreadable = await waitForMessageMirrors(sweep, opts.mirrorWaitMs ?? 5000);
+  /**
+   * 2026-12：**串行**等待/处理（剩余 P0）。
+   *
+   * 旧实现 `waitForMessageMirrors(sweep, budget)` 会把 `sweep`（默认最多 8 个）会话的
+   * `ensureLoaded` **一起发起** —— 每个都可能拉起一份几十 MB 的消息镜像。
+   * 现在一次只触发一个：就绪 → `listMessages` → 回填 → 下一个。
+   * 共享截止时间仍保留（最坏总等待仍是 `mirrorWaitMs`，不随会话数线性增长）。
+   */
+  const deadline = Date.now() + (opts.mirrorWaitMs ?? 5000);
   let total = 0;
   let skippedUnreadable = 0;
   for (const sessionId of sweep) {
+    const unreadable = await waitForMessageMirrors([sessionId], Math.max(1, deadline - Date.now()));
     if (unreadable.has(sessionId)) {
       skippedUnreadable += 1;
       continue;
@@ -291,7 +360,7 @@ export async function backfillAllSessions(
         `**权威日志一个文件都建不出来**（真机实测：隔离启动的三次维护全是"回填 0 条"，日志目录始终是空的）`,
     );
   }
-  return { backfilled: total, skippedUnreadable, deferredSessions };
+  return { backfilled: total, skippedUnreadable, deferredSessions, skippedOversized };
 }
 
 /** 已存在日志文件的会话数（诊断用） */

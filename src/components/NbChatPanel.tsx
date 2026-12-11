@@ -67,7 +67,7 @@ export function NbChatPanel({
    * 用户以为 27 条消息的会话被清空了），且**连重试入口都没有**。
    * 主面板对同一事实有三态（`ChatPanel.tsx:865` 在途 / `:879` 读不到+重试 / `:905` 确实空）。
    */
-  const { messages, isStreaming, activeSessions, removeGeneratedFiles, hasMoreMessages, isLoadingMore, loadMoreMessages, loadMoreReadUnavailable, messagesReadUnavailable, messagesLoading } = useAppStore();
+  const { messages, isStreaming, activeSessions, removeGeneratedFiles, hasMoreMessages, isLoadingMore, loadMoreMessages, loadMoreReadUnavailable, loadMoreUnavailableReason, messagesReadUnavailable, messagesLoading } = useAppStore();
   const { currentSession } = useProjectStore();
   const [showReasoning, setShowReasoning] = useState(true);
   const [quoteContext, setQuoteContext] = useState<string | null>(null);
@@ -215,7 +215,7 @@ export function NbChatPanel({
             */}
             {loadMoreReadUnavailable && (
               <div className="nb-chat-load-more is-unavailable" data-testid="nb-load-more-unavailable">
-                <span>{isZh ? '暂时读不到更早的消息（这不代表没有历史）' : 'Can\'t read earlier messages right now (this doesn\'t mean there are none)'}</span>
+                <span>{loadMoreUnavailableReason ?? (isZh ? '暂时读不到更早的消息（这不代表没有历史）' : 'Can\'t read earlier messages right now (this doesn\'t mean there are none)')}</span>
                 <span
                   className="nb-chat-load-more-retry"
                   onClick={() => currentSessionId && !isLoadingMore && loadMoreMessages(currentSessionId)}

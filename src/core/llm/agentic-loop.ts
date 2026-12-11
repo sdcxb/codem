@@ -2489,6 +2489,19 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     this.guardSuppressedThisIteration = 0;
     this.delegationProgressAtWait.clear();
     this.delegationStuckPeeks.clear();
+    /**
+     * ★ 2026-12（剩余 P0 内存）：**本回合余下的全部执行包在 try/finally 里，
+     * 结束即释放整会话缓存**（`releaseTurnCaches()`）。
+     *
+     * 为什么是 finally：`run()` 有 10+ 个提前 return（中止 / 截断 / 守卫 / 成本上限…），
+     * 漏一条就泄漏一次；而且它是**生成器** —— 消费方提前 `.return()`（点 ■ / 切会话）
+     * 也必须清理。try/finally 同时覆盖「正常完成 / 提前返回 / 抛错 / 消费方关闭」。
+     *
+     * 为什么从这里开始、而不是函数第一行：缓存只会在下面的循环里由 `buildMessages()`
+     * 填充；起点放在按轮重置之后，既不改变任何初始化语义，也不移动
+     * `repeatGuard` / `delegation*` 这几条**按源码位置断言**的判据锚点。
+     */
+    try {
     this.stallGuard.reset();
     this.redFingerprint.reset();
     this.workspaceMutationRevision = 0;
@@ -5169,6 +5182,35 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     }, Date.now() - turnStartTime);
     yield { type: "end", result };
     return result;
+    } finally {
+      /**
+       * 回合结束（任何终止形态）⇒ 释放整会话缓存。
+       *
+       * 只清"跨迭代保留的整份副本"，不清任何**回合内**状态：本函数的所有收尾逻辑
+       * （`finishWithNudges` / 完成门 / 遥测）都在 `try` 内先跑完，走到这里时本回合已经结束。
+       * 下一回合 `buildMessages()` 会重新读、重新建（行为不变，只是不跨回合驻留）。
+       */
+      this.releaseTurnCaches();
+    }
+  }
+
+  /**
+   * 释放**整会话**缓存副本（回合结束时由 `run()` 的 `finally` 调用）。
+   *
+   * ## 守的缺陷（2026-12 独立审计的剩余 P0）
+   *
+   * `AgenticLoop` 是按会话复用的实例；`msgCache.llmMessages` 存的是**整份转换后的上下文**，
+   * `_lastRawMessagesForIteration` 存的是**整份原始消息**。两者原先都只在"下一条消息来了"
+   * 时被覆盖 —— 一个回合结束后（用户不再发消息），这几百 MB 副本会一直挂在该实例上，
+   * 直到下一次 `run()`。大会话 + 暂停发送 = 渲染进程长期驻留整份会话。
+   *
+   * 回合内**不能**清：`buildMessages()` 建好缓存后，同一迭代的 `checkHasDocumentAttachment()`
+   * 与相邻迭代都要复用它（`loop-message-read-dedupe.test.ts` 的 PERF-1 钉的就是这个）。
+   * 所以清理点只有一个：`run()` 的 `finally`。
+   */
+  private releaseTurnCaches(): void {
+    this._lastRawMessagesForIteration = null;
+    this.msgCache = null;
   }
 
   /**

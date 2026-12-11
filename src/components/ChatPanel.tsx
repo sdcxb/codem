@@ -457,7 +457,7 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     messages, isStreaming, activeSessions, removeGeneratedFiles, hasMoreMessages, isLoadingMore,
     loadMoreMessages, stepProgress, streamStartTime, llmStatus, displayMode, setDisplayMode,
     guidanceMessages, removeGuidanceMessage, messagesReadUnavailable, messagesLoading, loadMoreReadUnavailable,
-    historyTotal, historyWindowTruncated,
+    loadMoreUnavailableReason, historyTotal, historyWindowTruncated,
   } = useAppStore(
     useShallow((s) => ({
       messages: s.messages,
@@ -477,6 +477,8 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
       messagesReadUnavailable: s.messagesReadUnavailable,
       messagesLoading: s.messagesLoading,
       loadMoreReadUnavailable: s.loadMoreReadUnavailable,
+      /** 具体解释：索引不可用 / 日志尾部只有最近 N 条；不能只给一个布尔 */
+      loadMoreUnavailableReason: s.loadMoreUnavailableReason,
       /** 会话真实条数（`messages.page` 的 total；`null` = 这次没读到，未知）——不是窗口长度 */
       historyTotal: s.historyTotal,
       /** 窗口因上限丢过历史 ⇒ 界面必须如实说明"只保留最近 N 条" */
@@ -1888,9 +1890,10 @@ setStepTooltipLocked(false);
           {loadMoreReadUnavailable && (
             <div className="load-more-indicator is-unavailable" data-testid="load-more-unavailable">
               <span className="load-more-unavailable-text">
-                {lang === "zh"
-                  ? "暂时读不到更早的消息（这不代表没有历史）"
-                  : "Can't read earlier messages right now (this doesn't mean there are none)"}
+                {loadMoreUnavailableReason ??
+                  (lang === "zh"
+                    ? "暂时读不到更早的消息（这不代表没有历史）"
+                    : "Can't read earlier messages right now (this doesn't mean there are none)")}
               </span>
               <button
                 type="button"

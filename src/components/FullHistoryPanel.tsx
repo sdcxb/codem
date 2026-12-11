@@ -125,6 +125,15 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [olderError, setOlderError] = useState<string | null>(null);
+  /**
+   * 分页读**没能覆盖已知权威历史**时的解释（索引为空/落后、日志还没读/读失败）。
+   *
+   * 与 `error` 分开：`error` 是"这次读抛错了"；这里是"读成功了一页，但这一页可能
+   * 不是全部历史"。界面必须说「这不代表没有历史」，且**不许**自动去迁移/修复。
+   */
+  const [readUnavailableReason, setReadUnavailableReason] = useState<string | null>(null);
+  /** 日志镜像报告的权威条数（`null` = 未知）；只用于把顶部计数说诚实 */
+  const [logTotal, setLogTotal] = useState<number | null>(null);
   /** 窗口为了控制内存释放过"更新"的行 ⇒ 必须给出「回到最新」 */
   const [newerReleased, setNewerReleased] = useState(false);
   const [repairing, setRepairing] = useState(false);
@@ -176,6 +185,8 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
       setModelMessages(page.model);
       setTotals({ timeline: page.timelineTotal, model: page.modelTotal });
       setHasMore({ timeline: page.timelineHasMore, model: page.modelHasMore });
+      setReadUnavailableReason(page.readUnavailable ? page.readUnavailableReason ?? "完整历史暂时读不到（这不代表没有历史）" : null);
+      setLogTotal(page.logTotal ?? null);
       setNewerReleased(false);
       pendingAnchorRef.current = null;
       setLoadStamp((v) => v + 1);
@@ -187,6 +198,8 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
       setModelMessages([]);
       setTotals({ timeline: null, model: null });
       setHasMore({ timeline: false, model: false });
+      setReadUnavailableReason(null);
+      setLogTotal(null);
       setNewerReleased(false);
     } finally {
       if (requestRef.current === req) setLoading(false);
@@ -250,6 +263,10 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
       setModelMessages(nextModel.items);
       setTotals({ timeline: page.timelineTotal, model: page.modelTotal });
       setHasMore({ timeline: page.timelineHasMore, model: page.modelHasMore });
+      setReadUnavailableReason(
+        page.readUnavailable ? page.readUnavailableReason ?? "完整历史暂时读不到（这不代表没有历史）" : null,
+      );
+      setLogTotal(page.logTotal ?? null);
       if (nextTimeline.released > 0 || nextModel.released > 0) setNewerReleased(true);
 
       /**
@@ -285,6 +302,8 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
     setEpochRows((prev) => (prev.length === 0 ? prev : []));
     setRepairText(null);
     setOlderError(null);
+    setReadUnavailableReason(null);
+    setLogTotal(null);
     setNewerReleased(false);
     pendingAnchorRef.current = null;
   }, [open, sessionId]);
@@ -386,7 +405,19 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
     setScrollTop(el.scrollTop);
   }, [messages, view, heights]);
 
+  /**
+   * 显式回填旧压缩历史（**只有用户点按钮才会执行**）。
+   *
+   * 成本必须说清：`migrateSessionLegacyHistory` 会扫描该会话的**完整索引**，并且为了
+   * 幂等会读**整份权威日志**（大会话上可能很慢、瞬时占用较多内存）。分页读不会再
+   * 自动触发它（见 `context-history.ts` 的说明），所以这里是唯一入口，先确认再跑。
+   */
   const repair = async () => {
+    const ok = await confirmDialog(
+      "回填会扫描本会话的完整索引，并可能读取整份旧日志（大会话可能较慢、占用较多内存），" +
+        "把旧压缩 hidden 行以正常记录写回权威日志。只会在你点击后执行。继续？",
+    );
+    if (!ok) return;
     setRepairing(true);
     setRepairText(null);
     try {
@@ -438,8 +469,20 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
   ).length;
   /** 会话级 hidden 计数（`messages.count`）；拿不到时退回"已加载页里数到的"（不编造 0） */
   const hiddenCount = Math.max(counts?.hidden ?? 0, legacyHiddenInWindow);
-  const timelineTotalLabel = totals.timeline === null ? `≥${timeline.length}` : String(totals.timeline);
-  const modelTotalLabel = totals.model === null ? `≥${modelMessages.length}` : String(totals.model);
+  /**
+   * 顶部计数**不许拿数组长度冒充历史总数**：分页读不可用时 `totals` 可能是未知的
+   * （日志还没读/读失败），这时用 `≥已加载`/`?`，而不是把窗口长度印成总数。
+   */
+  const timelineTotalLabel =
+    readUnavailableReason !== null && logTotal === null
+      ? "?"
+      : totals.timeline === null
+        ? `≥${timeline.length}`
+        : String(totals.timeline);
+  const modelTotalLabel =
+    readUnavailableReason !== null || totals.model === null
+      ? `≥${modelMessages.length}`
+      : String(totals.model);
   const measureItem = (id: string) => {
     let cb = itemRefsRef.current.get(id);
     if (cb) return cb;
@@ -515,7 +558,8 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
               className="context-history-close"
               disabled={repairing}
               onClick={repair}
-              title="把旧压缩 hidden 行以正常记录回填到权威日志，防止索引重建后丢失"
+              data-testid="history-backfill-legacy"
+              title="把旧压缩 hidden 行以正常记录回填到权威日志，防止索引重建后丢失。会扫描完整索引，并可能读取整份旧日志（大会话可能较慢/占用较多内存）；点击后会先确认。"
             >
               {repairing ? "回填中…" : "回填旧历史"}
             </button>
@@ -556,10 +600,19 @@ export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelP
               </button>
             </div>
           )}
-          {!loading && !error && messages.length === 0 && (
+          {!loading && !error && readUnavailableReason && (
+            <div className="context-history-state" role="alert" data-testid="history-read-unavailable">
+              {/* 分页读没覆盖已知权威历史：绝不能说"这个会话还没有历史消息" */}
+              {readUnavailableReason}（这不代表历史不存在）
+              <button type="button" className="context-history-close" onClick={() => void loadNewest()} style={{ marginLeft: 8 }}>
+                重试
+              </button>
+            </div>
+          )}
+          {!loading && !error && !readUnavailableReason && messages.length === 0 && (
             <div className="context-history-state">这个会话还没有历史消息。</div>
           )}
-          {!loading && !error && viewHasMore && (
+          {!loading && !error && !readUnavailableReason && viewHasMore && (
             <div className="context-history-state">
               <button
                 type="button"

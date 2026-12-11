@@ -74,6 +74,13 @@ export interface MaintenanceResult {
    * `回填 0 条` 看着正常、实则整件事没做 ✗）。
    */
   backfillDeferredSessions: number;
+  /**
+   * 2026-12：因**会话太大**（`message_count` 超上限）而**在载入之前跳过**的会话数。
+   *
+   * 与上面两个都不同：这是**有意的防 OOM 取舍**（不为了回填整份载入），
+   * 不是异常、也不是名额用满。必须单独报，否则又变成"静默少回填了 N 个会话"。
+   */
+  backfillSkippedOversized: number;
   /** 本次**从权威日志重建进索引**的消息数（第 91 波：崩溃自愈） */
   rebuiltIndexMessages: number;
   /**
@@ -2131,6 +2138,8 @@ export async function runDatabaseMaintenance(
   const result: MaintenanceResult = {
     /** 第 309 波：有界清扫 ⇒ 被推迟的会话数（与 backfillSkippedUnreadable 不同：那是异常 ✓） */
     backfillDeferredSessions: 0,
+    /** 2026-12：超大会话在载入之前跳过（有意的防 OOM 取舍，单独计数） */
+    backfillSkippedOversized: 0,
     sizeBefore: 0,
     sizeAfter: 0,
     reclaimed: 0,
@@ -2342,6 +2351,7 @@ export async function runDatabaseMaintenance(
       result.backfilledMessages = backfill.backfilled;
       result.backfillSkippedUnreadable = backfill.skippedUnreadable;
       result.backfillDeferredSessions = backfill.deferredSessions;
+      result.backfillSkippedOversized = backfill.skippedOversized;
 
       if (keepIndexedMessages > 0) {
         performance.mark('maint:trim-start');
@@ -2359,6 +2369,20 @@ export async function runDatabaseMaintenance(
          * 三者的处置完全不同：①是缺陷、②是正常、③要看是不是附件太多。
          * 真机上真实原因是①，而日志说成②——排查方向就是这样被带偏的。
          */
+        /**
+         * 2026-12：**超大会话的跳过必须单独说**（防 OOM 的有意跳过，不是"没有可裁的"）。
+         * 同时把"本轮名额用满、其余推迟"的候选数报出来 —— 推迟不是跳过，下次维护继续。
+         */
+        if (trimmed.skippedOversized > 0 || trimmed.deferredCandidates > 0) {
+          const notes: string[] = [];
+          if (trimmed.skippedOversized > 0) {
+            notes.push(`跳过 ${trimmed.skippedOversized} 个超大会话（message_count 超上限，不为裁索引整份载入）`);
+          }
+          if (trimmed.deferredCandidates > 0) {
+            notes.push(`${trimmed.deferredCandidates} 个候选因本轮名额已满而推迟到下次`);
+          }
+          console.log(`[Maintenance] 追加日志：索引裁剪${notes.join("；")}`);
+        }
         if (trimmed.deletedMessages > 0 || trimmed.skippedSessions > 0) {
           const reasons: string[] = [];
           if (trimmed.skippedNotLoaded > 0) reasons.push(`镜像未就绪 ${trimmed.skippedNotLoaded} 个`);
@@ -2371,12 +2395,27 @@ export async function runDatabaseMaintenance(
           );
         }
       }
-      if (result.backfilledMessages > 0 || result.backfillSkippedUnreadable > 0) {
+      if (
+        result.backfilledMessages > 0 ||
+        result.backfillSkippedUnreadable > 0 ||
+        result.backfillSkippedOversized > 0 ||
+        result.backfillDeferredSessions > 0
+      ) {
+        const backfillNotes: string[] = [];
+        if (result.backfillSkippedUnreadable > 0) {
+          backfillNotes.push(`**${result.backfillSkippedUnreadable} 个会话的消息镜像未就绪 → 本次未回填**`);
+        }
+        if (result.backfillSkippedOversized > 0) {
+          backfillNotes.push(
+            `跳过 ${result.backfillSkippedOversized} 个超大会话（不为回填整份载入；有意防 OOM，不是"没有可回填的"）`,
+          );
+        }
+        if (result.backfillDeferredSessions > 0) {
+          backfillNotes.push(`${result.backfillDeferredSessions} 个因本轮名额已满而推迟到下次`);
+        }
         console.log(
           `[Maintenance] 追加日志：回填 ${result.backfilledMessages} 条历史` +
-            (result.backfillSkippedUnreadable > 0
-              ? `（**${result.backfillSkippedUnreadable} 个会话的消息镜像未就绪 → 本次未回填**）`
-              : ""),
+            (backfillNotes.length > 0 ? `（${backfillNotes.join("；")}）` : ""),
         );
       }
 
@@ -2868,6 +2907,9 @@ export async function runDatabaseMaintenance(
       `、日志回填 ${result.backfilledMessages} 条` +
       (result.backfillSkippedUnreadable > 0
         ? `（${result.backfillSkippedUnreadable} 个会话镜像未就绪未回填）`
+        : "") +
+      (result.backfillSkippedOversized > 0
+        ? `（${result.backfillSkippedOversized} 个超大会话本次跳过，防 OOM）`
         : "") +
       `、` +
       `索引裁剪 ${result.trimmedIndexMessages} 条、附件预热 ${result.warmedAttachments} 个、孤儿清理 ${result.prunedAttachmentOrphans} 个、` +

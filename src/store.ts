@@ -27,6 +27,22 @@ const LOAD_MORE_DELAY_MS = 300;
 /** 一次翻页最多补多少（同时受窗口上限约束） */
 const LOAD_MORE_MAX = 100;
 
+/** 索引不可用、只能用日志尾部时，给用户看的具体解释（不要只说"读不到"） */
+function logTailUnavailableReason(
+  tailCount: number,
+  total: number | null,
+  cachePartial = false,
+): string {
+  const totalText = total !== null ? `日志共 ${total} 条` : "日志里还有更多";
+  return (
+    `索引不可用，日志尾部只能显示最近 ${tailCount} 条` +
+    `${cachePartial ? "（日志缓存只保留尾部）" : ""}（${totalText}）；可重试或重建索引`
+  );
+}
+
+/** 当前窗口的数据来源：分页索引 / 权威日志尾部兜底 */
+export type HistoryReadSource = "page" | "log-tail";
+
 /** 窗口最旧一条的定位信息（向上翻页游标 + 滚动锚点） */
 export interface MessageAnchor {
   id: string;
@@ -324,7 +340,25 @@ interface AppState {
    */
   loadMoreReadUnavailable: boolean;
   /**
-   * 会话的真实消息总数（来自 `messages.page` 的 `total`；`null` = 这次没读到，未知）。
+   * `loadMoreReadUnavailable` 的**具体解释**（索引不可用 / 日志尾部只显示最近 N 条 /
+   * 可重试或重建索引）。`null` = 没有异常。
+   *
+   * 为什么不能只给一个布尔：同样是"读不到"，"索引暂时没接上"与"索引为空、只能看
+   * 权威日志尾部 50 条"对用户该做的事完全不同（前者等/重试，后者重试或重建索引）。
+   */
+  loadMoreUnavailableReason: string | null;
+  /**
+   * 当前消息窗口的**数据来源**。
+   *
+   * `"log-tail"` = 分页索引读不到（空页），窗口来自权威日志的**有界尾部**。
+   * 这个事实决定了两件事：① 空页不能被当成"翻到开头了"（引擎索引不可用，
+   * 它说 0 条不代表历史只有 0 条）；② 之后的翻页/重试要按"索引恢复没有"来判。
+   * 正常分页读成功后回到 `"page"`；读失败/清空时为 `null`。
+   */
+  historyReadSource: HistoryReadSource | null;
+  /**
+   * 会话的真实消息总数（正常来自 `messages.page` 的 `total`；索引不可用、退回权威
+   * 日志尾部时来自 `logLiveMessageCount`，含 hidden）。`null` = 这次没读到，未知。
    *
    * 不许用 `messages.length` 冒充：窗口是有界的（≤200），数组长度不是历史条数。
    * 完整历史面板/历史计数必须读这个值。
@@ -486,6 +520,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   messagesReadUnavailable: false,
   messagesLoading: false,
   loadMoreReadUnavailable: false,
+  loadMoreUnavailableReason: null,
+  historyReadSource: null,
   historyTotal: null,
   historyWindowAnchor: null,
   historyLoadCursor: null,
@@ -620,6 +656,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     messagesReadUnavailable: false,
     messagesLoading: false,
     loadMoreReadUnavailable: false,
+    loadMoreUnavailableReason: null,
+    historyReadSource: null,
     hasMoreMessages: false,
     isLoadingMore: false,
     historyTotal: null,
@@ -662,6 +700,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       messagesLoading: true,
       messagesReadUnavailable: false,
       loadMoreReadUnavailable: false,
+      loadMoreUnavailableReason: null,
+      historyReadSource: null,
       historyTotal: null,
       historyWindowAnchor: null,
       historyLoadCursor: null,
@@ -680,6 +720,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         messagesLoading: false,
         messagesReadUnavailable: false,
         loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
+        historyReadSource: "page",
         historyTotal: page.total,
         historyWindowAnchor: anchorOf(messages),
         // 游标取**这一页的最旧一条**（单调向更早）；窗口裁剪不回退游标
@@ -691,23 +733,54 @@ export const useAppStore = create<AppState>((set, get) => ({
     /**
      * 索引页为空时的**有界日志兜底**：
      * 只取已 hydrate 日志镜像的最后 50 条（`listLogMirrorTail` 不做 IO、不复制整份数组）。
+     *
+     * ⚠️ 关键（2026-12-12 审计）：日志镜像可能是 **partial**（只保留最后 500 条正文），
+     * 而这里又只投影 50 条 —— 绝不能把"只看到 50 条"渲染成"历史只有 50 条"。
+     * 因此：
+     * - `hasMoreMessages` 用日志**真实条数**（`logLiveMessageCount`，不是尾部条数）判断；
+     * - 还有更早的行时立刻标 `loadMoreReadUnavailable` + 具体解释，并保留重试入口；
+     * - `historyWindowTruncated` 如实标记窗口不完整，`historyTotal` 给真实总数。
      */
     const applyLogTailFallback = (tail: Message[]): void => {
       if (get().loadedSessionId !== sessionId) return;
       const merged = mergePageKeepingNewRows(tail, get().messages, knownAtStart);
       const { messages, evicted } = capMessageWindow(merged);
       const live = MessageStorage.logLiveMessageCount(sessionId);
+      const total = live ?? tail.length;
+      const visibleFacts = MessageStorage.getSessionMessageCountFacts(sessionId);
+      /**
+       * `logLiveMessageCount` **含 hidden**（压缩/裁剪行），而主对话的翻页只看可见行。
+       * 有权威 `visible` 计数时用它判断"还有没有更早的可见行"；没有时退回总数——
+       * 两者都只回答"可见窗口是否完整"，完整历史面板另有 hidden 视图。
+       */
+      const hasEarlier = visibleFacts !== null
+        ? visibleFacts.visible > tail.length
+        : total > tail.length;
+      const historyIncomplete = total > tail.length;
+      const cachePartial = MessageStorage.sessionLogCachePartial(sessionId);
+      const reason = hasEarlier
+        ? logTailUnavailableReason(tail.length, total, cachePartial)
+        : null;
+      if (hasEarlier) {
+        console.warn(
+          `[Store] 索引页为空，改用权威日志尾部（${tail.length}/${total} 条，sessionId=${sessionId}）` +
+            (cachePartial ? "；日志缓存是 partial" : ""),
+        );
+      }
       set({
         messages,
-        hasMoreMessages: (live ?? tail.length) > tail.length,
+        hasMoreMessages: hasEarlier,
         isLoadingMore: false,
         messagesLoading: false,
         messagesReadUnavailable: false,
-        loadMoreReadUnavailable: false,
-        historyTotal: live ?? tail.length,
+        loadMoreReadUnavailable: hasEarlier,
+        loadMoreUnavailableReason: reason,
+        // 只有"还有更早的可见行"时才算索引不可用；完整的小会话不算
+        historyReadSource: hasEarlier ? "log-tail" : "page",
+        historyTotal: total,
         historyWindowAnchor: anchorOf(messages),
         historyLoadCursor: anchorOf(tail) ?? get().historyLoadCursor,
-        historyWindowTruncated: get().historyWindowTruncated || evicted > 0,
+        historyWindowTruncated: get().historyWindowTruncated || evicted > 0 || historyIncomplete,
       });
     };
 
@@ -758,6 +831,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         messagesLoading: false,
         messagesReadUnavailable: true,
         loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
+        historyReadSource: null,
         historyTotal: null,
         historyWindowAnchor: null,
         historyLoadCursor: null,
@@ -787,7 +862,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       const mirrorPending = logPending && MessageStorage.isMessagesReadPending(sessionId);
       if (logPending || mirrorPending) {
         // 第 49/50 轮语义：镜像/日志"在途" → 加载中，不许渲染成"读不到"，更不许欢迎页
-        set({ messagesLoading: true, messagesReadUnavailable: false, historyTotal: page.total });
+        set({
+          messagesLoading: true,
+          messagesReadUnavailable: false,
+          loadMoreReadUnavailable: false,
+          loadMoreUnavailableReason: null,
+          historyReadSource: null,
+          historyTotal: page.total,
+        });
         MessageStorage.ensureSessionLogHydrated(sessionId, () => {
           void retryTail();
         });
@@ -802,6 +884,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           messagesLoading: false,
           messagesReadUnavailable: true,
           loadMoreReadUnavailable: false,
+          loadMoreUnavailableReason: null,
+          historyReadSource: null,
           historyTotal: page.total,
           historyWindowAnchor: null,
           historyLoadCursor: null,
@@ -817,6 +901,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         messagesLoading: false,
         messagesReadUnavailable: false,
         loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
+        historyReadSource: "page",
         historyTotal: page.total,
         historyWindowAnchor: null,
         historyLoadCursor: null,
@@ -917,6 +1003,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         hasMoreMessages: false,
         historyWindowTruncated: true,
         loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
       });
       return;
     }
@@ -941,38 +1028,112 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ isLoadingMore: false });
         return;
       }
+      /**
+       * 当前会话是否正**只靠权威日志尾部**在显示（分页索引读不到）。
+       *
+       * 只在 `historyReadSource === "log-tail"` 时才有意义：此时索引的空页/小总数
+       * **不能**当成"翻到开头了"，否则 520 条的会话会被一条 `total:0` 的空页
+       * 渲染成"就这 50 条"（`hasMoreMessages=false` 后连重试入口都没了）。
+       *
+       * ⚠️ 比较口径要一致：`historyTotal` 来自日志（**含** hidden），而 `messages.page`
+       * 的 `total` 默认**不含** hidden。所以有隐藏行时不能直接比大小；优先用
+       * `messages.count` 的 `visible`（O(1) 的权威计数，若已 warm 过），否则只在
+       * "索引总数为 0"这种明确形态上判丢。
+       */
+      const knownTotal = get().historyTotal;
+      const logTailSource = get().historyReadSource === "log-tail";
+      const visibleFacts = MessageStorage.getSessionMessageCountFacts(sessionId);
+      const indexBehind =
+        logTailSource &&
+        (page.total === 0
+          ? (knownTotal ?? 0) > 0
+          : visibleFacts !== null && page.total < visibleFacts.visible);
+      const indexLooksLost =
+        indexBehind || (page.total === 0 && get().messages.length > 0);
+
       if (page.items.length === 0 && page.hasMore) {
         /**
          * 空页 + has_more=true：引擎没有推进（例如整页都超字节预算且未保留一行）。
          * 这**不是**"到头了"：保持 `hasMoreMessages` 原值、标"读不到"、给重试入口，
          * 否则用户会以为历史只有这么多（与第 48 轮同一条语义）。
          */
-        set({ isLoadingMore: false, loadMoreReadUnavailable: true });
+        const reason = "更早的消息这次没有读出来（这不代表没有历史）；可点「重试」或稍后再试";
+        set({
+          isLoadingMore: false,
+          loadMoreReadUnavailable: true,
+          loadMoreUnavailableReason: reason,
+        });
         reportActionFailure(
           "store.loadMoreMessages",
           new Error(`会话 ${sessionId} 的分页返回空页但仍声明 has_more=true`),
-          "更早的消息这次没有读出来（这不代表没有历史）；可点「重试」或稍后再试",
+          reason,
         );
         return;
       }
       if (page.items.length === 0) {
+        /**
+         * ## 空页只有在"索引与已知总数一致"时才是走到底了
+         *
+         * 索引为空/落后而窗口来自日志尾部时，`total:0`（或小于日志真实条数）
+         * 是**索引不可用**，不是"前面没有历史"：
+         * - `hasMoreMessages` **保持 true**（读不到不构成"没有"的证据）；
+         * - `loadMoreReadUnavailable=true` + 具体解释（可重试/重建索引）；
+         * - `historyWindowTruncated=true`，总数保留日志真实条数。
+         */
+        if (indexLooksLost) {
+          const shownCount =
+            knownTotal !== null && knownTotal > 0
+              ? Math.min(get().messages.length, knownTotal)
+              : get().messages.length;
+          const reason = logTailUnavailableReason(
+            shownCount,
+            knownTotal,
+            MessageStorage.sessionLogCachePartial(sessionId),
+          );
+          set({
+            isLoadingMore: false,
+            loadMoreReadUnavailable: true,
+            loadMoreUnavailableReason: reason,
+            historyWindowTruncated: true,
+            historyReadSource: "log-tail",
+          });
+          reportActionFailure(
+            "store.loadMoreMessages",
+            new Error(
+              `会话 ${sessionId} 的分页索引为空/落后（索引 ${page.total} 条，已知 ${knownTotal ?? "?"} 条）`,
+            ),
+            reason,
+          );
+          return;
+        }
         // 读可用且确实翻到开头了 → 才允许收掉入口
         set({
           isLoadingMore: false,
           hasMoreMessages: false,
           loadMoreReadUnavailable: false,
+          loadMoreUnavailableReason: null,
+          historyReadSource: "page",
           historyTotal: page.total,
         });
         return;
       }
       const merged = mergeIntoWindow(page.items, get().messages);
       const { messages, evicted } = capMessageWindow(merged);
+      /**
+       * 索引落后于已知日志总数时，不能因为这一页的 `has_more=false` 就把入口收掉：
+       * 更早的行可能还在日志里，只是索引还没追上。标记"窗口不完整"并保留翻页入口，
+       * 下一次空页会走上面的"索引不可用"分支给出解释与重试。
+       */
+      const nextTotal = indexBehind && knownTotal !== null ? knownTotal : page.total;
       set({
         messages,
-        hasMoreMessages: page.hasMore,
+        hasMoreMessages:
+          page.hasMore || (indexBehind && nextTotal > messages.length),
         isLoadingMore: false,
         loadMoreReadUnavailable: false,
-        historyTotal: page.total,
+        loadMoreUnavailableReason: null,
+        historyReadSource: indexBehind ? "log-tail" : "page",
+        historyTotal: nextTotal,
         historyWindowAnchor: anchorOf(messages),
         historyLoadCursor: anchorOf(page.items) ?? cursor,
         /**
@@ -984,6 +1145,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         historyWindowTruncated:
           get().historyWindowTruncated ||
           evicted > 0 ||
+          indexBehind ||
           (messages.length >= MESSAGE_WINDOW_LIMIT && page.hasMore),
       });
     } catch (e) {
@@ -995,8 +1157,13 @@ export const useAppStore = create<AppState>((set, get) => ({
        * 抛错同样是"读不到"，不是"没有更多"：保持 `hasMoreMessages` 原值
        * （让重试入口还在），并把失败上报到可见通道。
        */
-      set({ isLoadingMore: false, loadMoreReadUnavailable: true });
-      reportActionFailure("store.loadMoreMessages", e, "更早的消息没有读出来（这不代表没有历史）");
+      const reason = "更早的消息没有读出来（这不代表没有历史）；可重试或重建索引";
+      set({
+        isLoadingMore: false,
+        loadMoreReadUnavailable: true,
+        loadMoreUnavailableReason: reason,
+      });
+      reportActionFailure("store.loadMoreMessages", e, reason);
     }
   },
 

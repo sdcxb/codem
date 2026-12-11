@@ -47,6 +47,25 @@ describe("MEM-WIN：大会话内存窗口的静态闸门", () => {
     expect(panel).toContain("timelineHasMore");
   });
 
+  it("分页读不自动回填旧历史 —— 回填只能由完整历史面板显式触发", () => {
+    const history = code("src/core/storage/context-history.ts");
+    expect(
+      history,
+      "分页/兼容读里不许再出现自动回填（打开/滚页会扫完整索引 + 读整份旧日志）",
+    ).not.toContain("migrateSessionLegacyHistory");
+    expect(history).not.toContain("scheduleLegacyBackfill");
+    const panel = code("src/components/FullHistoryPanel.tsx");
+    expect(panel, "显式按钮仍是唯一入口").toContain("migrateSessionLegacyHistory");
+    expect(panel).toContain("confirmDialog");
+  });
+
+  it("store 消费 sessionLogCachePartial，索引空 + 日志尾部 partial 不许说「到头了」", () => {
+    const store = code("src/store.ts");
+    expect(store).toContain("sessionLogCachePartial");
+    expect(store).toContain("loadMoreUnavailableReason");
+    expect(store).toContain("historyReadSource");
+  });
+
   it("日志/附件缓存有硬预算与 stats，而不是无界 Map", () => {
     const msg = src("src/core/storage/message.ts");
     expect(msg).toContain("MAX_LOG_CACHE_BYTES");

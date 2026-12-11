@@ -7,7 +7,7 @@
  * 用来钉住「按游标翻页 / 没了就说没了 / 读不到 ≠ 没有」三条语义。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, fireEvent } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 
 const confirmMock = vi.hoisted(() => vi.fn(async () => true));
@@ -18,6 +18,10 @@ const pageState = vi.hoisted(() => ({
   loadAll: true,
   /** 下一次 `readContextHistoryPage` 直接抛错（读不到三态） */
   failNext: false,
+  /** 非 null = 这次分页读"索引不可用/只读到日志尾部"（这不是空会话） */
+  readUnavailableReason: null as string | null,
+  /** true = 读不可用时连日志尾部也没有（日志 pending/failed），页面为空但**不是**空会话 */
+  emptyOnUnavailable: false,
   /** 每次调用的参数（翻页游标断言用） */
   calls: [] as Array<Record<string, unknown>>,
 }));
@@ -28,13 +32,13 @@ vi.mock("../core/ui/native-dialog", () => ({
 }));
 
 const timeline = [
-  { id: "old", role: "user", content: "压缩前的提问", timestamp: 1, status: "done" },
+  { id: "old", role: "user", content: "压缩前的提问", timestamp: 1, status: "done", hidden: 1 },
   { id: "old-a", role: "assistant", content: "压缩前的回答", timestamp: 2, status: "done", reasoning: "旧思考" },
   { id: "compact-1-1", role: "user", content: "[上下文已自动压缩]\n摘要", timestamp: 3, status: "done" },
   { id: "new", role: "user", content: "最近消息", timestamp: 4, status: "done" },
 ] as const;
 
-type AnyRow = { id: string; role: string; content: string; timestamp: number; status: string; reasoning?: string };
+type AnyRow = { id: string; role: string; content: string; timestamp: number; status: string; reasoning?: string; hidden?: number };
 
 vi.mock("../core/storage/context-history", () => ({
   readContextHistoryPage: vi.fn(async (_sid: string, opts: { limit?: number; beforeTimestamp?: number; beforeId?: string } = {}) => {
@@ -50,24 +54,30 @@ vi.mock("../core/storage/context-history", () => ({
       ? rows.filter((m) => Number(m.timestamp) < Number(opts.beforeTimestamp)
         || (Number(m.timestamp) === Number(opts.beforeTimestamp) && m.id < String(opts.beforeId)))
       : rows);
-    const t = before(all);
-    const m = before(modelAll);
+    const unavailable = pageState.readUnavailableReason !== null;
+    const emptyUnavailable = pageState.emptyOnUnavailable && unavailable;
+    const t = emptyUnavailable ? [] : before(all);
+    const m = emptyUnavailable ? [] : before(modelAll);
     const limit = pageState.loadAll ? Number.MAX_SAFE_INTEGER : Math.min(500, Math.max(1, Number(opts.limit ?? 100)));
     return {
       timeline: t.slice(-limit),
       model: m.slice(-limit),
-      timelineTotal: all.length,
-      modelTotal: modelAll.length,
-      timelineHasMore: t.length > limit,
-      modelHasMore: m.length > limit,
+      timelineTotal: emptyUnavailable ? 0 : all.length,
+      modelTotal: emptyUnavailable ? 0 : modelAll.length,
+      timelineHasMore: unavailable || t.length > limit,
+      modelHasMore: unavailable || m.length > limit,
       oldestTimestamp: t.length > 0 ? Number(t[0].timestamp) : null,
+      readUnavailable: unavailable,
+      readUnavailableReason: pageState.readUnavailableReason,
+      logTailCount: unavailable ? t.slice(-limit).length : 0,
+      logTotal: unavailable && !emptyUnavailable ? all.length : null,
     };
   }),
   readContextHistoryCounts: vi.fn(async () => ({ total: timeline.length, visible: timeline.length - 2, hidden: 0 })),
 }));
 
 vi.mock("../core/storage/context-migration", () => ({
-  migrateSessionLegacyHistory: vi.fn(async () => ({ hiddenRows: 0, alreadyDurable: 0, appended: 0, failed: 0, dryRun: false })),
+  migrateSessionLegacyHistory: vi.fn(async () => ({ hiddenRows: 1, alreadyDurable: 0, appended: 1, failed: 0, dryRun: false })),
 }));
 
 vi.mock("../core/storage/context-rollback", () => ({
@@ -84,7 +94,11 @@ afterEach(() => {
   cleanup();
   pageState.loadAll = true;
   pageState.failNext = false;
+  pageState.readUnavailableReason = null;
+  pageState.emptyOnUnavailable = false;
   pageState.calls.length = 0;
+  confirmMock.mockReset();
+  confirmMock.mockResolvedValue(true);
 });
 
 describe("FullHistoryPanel", () => {
@@ -147,6 +161,9 @@ describe("FullHistoryPanel", () => {
 
   it("FH-8: 按游标向上翻页 —— 追加更早的行、不重复、计数来自 total", async () => {
     pageState.loadAll = false;
+    const { migrateSessionLegacyHistory } = await import("../core/storage/context-migration");
+    const migrateMock = vi.mocked(migrateSessionLegacyHistory);
+    migrateMock.mockClear();
     const original = timeline.slice();
     try {
       for (let i = 0; i < 150; i++) {
@@ -157,6 +174,7 @@ describe("FullHistoryPanel", () => {
       expect(await screen.findByText("分页消息 149")).toBeTruthy();
       expect(screen.queryByText("分页消息 0")).toBeNull();
       expect(screen.getByText(/历史 154 条/)).toBeTruthy();
+      expect(migrateMock, "打开面板不许自动回填旧历史").not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByTestId("history-load-older"));
       expect(await screen.findByText("分页消息 0")).toBeTruthy();
@@ -165,6 +183,7 @@ describe("FullHistoryPanel", () => {
       expect(pageState.calls[1]?.beforeId).toBe("page-050");
       // 去重：边界那条只出现一次
       expect(screen.getAllByText("分页消息 50")).toHaveLength(1);
+      expect(migrateMock, "向上翻页也不许自动回填").not.toHaveBeenCalled();
     } finally {
       (timeline as unknown as AnyRow[]).length = 0;
       for (const row of original) (timeline as unknown as AnyRow[]).push(row as AnyRow);
@@ -177,5 +196,68 @@ describe("FullHistoryPanel", () => {
     expect(await screen.findByTestId("history-unavailable")).toBeTruthy();
     expect(screen.getByText(/这不代表历史不存在/)).toBeTruthy();
     expect(screen.queryByText("这个会话还没有历史消息。")).toBeNull();
+  });
+
+  it("FH-10: 回填旧历史只能显式点按钮 —— 先确认成本，确认后才调用迁移", async () => {
+    const { migrateSessionLegacyHistory } = await import("../core/storage/context-migration");
+    const migrateMock = vi.mocked(migrateSessionLegacyHistory);
+    migrateMock.mockClear();
+    render(createElement(FullHistoryPanel, { open: true, sessionId: "s1", onClose: () => {} }));
+    await screen.findByText("压缩前的提问");
+    expect(migrateMock, "打开面板不许自动回填").not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("history-backfill-legacy"));
+    expect(await screen.findByText(/回填完成：1 条/)).toBeTruthy();
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    const prompt = String(confirmMock.mock.calls[0]?.[0] ?? "");
+    expect(prompt, "确认文案必须说明会扫描完整索引").toContain("完整索引");
+    expect(prompt, "确认文案必须说明可能读取整份旧日志").toContain("整份旧日志");
+    expect(migrateMock).toHaveBeenCalledTimes(1);
+    expect(migrateMock).toHaveBeenCalledWith("s1");
+  });
+
+  it("FH-11: 用户取消确认 ⇒ 不调用迁移（不自动、不越权）", async () => {
+    const { migrateSessionLegacyHistory } = await import("../core/storage/context-migration");
+    const migrateMock = vi.mocked(migrateSessionLegacyHistory);
+    migrateMock.mockClear();
+    confirmMock.mockResolvedValueOnce(false);
+    render(createElement(FullHistoryPanel, { open: true, sessionId: "s1", onClose: () => {} }));
+    await screen.findByText("压缩前的提问");
+
+    fireEvent.click(screen.getByTestId("history-backfill-legacy"));
+    await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+    expect(migrateMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/回填完成/)).toBeNull();
+  });
+
+  it("FH-12: 索引不可用/只读到日志尾部时，说「这不代表没有历史」，不冒充空会话、不自动迁移", async () => {
+    pageState.readUnavailableReason =
+      "索引不可用，日志尾部只能显示最近 4 条（日志共 4 条，日志缓存只保留尾部）；可重试或重建索引";
+    const { migrateSessionLegacyHistory } = await import("../core/storage/context-migration");
+    const migrateMock = vi.mocked(migrateSessionLegacyHistory);
+    migrateMock.mockClear();
+    render(createElement(FullHistoryPanel, { open: true, sessionId: "s1", onClose: () => {} }));
+
+    expect(await screen.findByTestId("history-read-unavailable")).toBeTruthy();
+    expect(screen.getByText(/索引不可用，日志尾部只能显示最近 4 条/)).toBeTruthy();
+    expect(screen.getByText(/这不代表历史不存在/)).toBeTruthy();
+    expect(screen.queryByText("这个会话还没有历史消息。")).toBeNull();
+    expect(screen.queryByTestId("history-load-older"), "读不到时不给假的翻页入口").toBeNull();
+    expect(screen.getByText(/模型可见 ≥2 条/)).toBeTruthy();
+    expect(migrateMock, "读不到/partial 不许自动回填").not.toHaveBeenCalled();
+  });
+
+  it("FH-13: 索引空且日志尾部也不可用（页为空）时，绝不说「这个会话还没有历史消息」", async () => {
+    pageState.readUnavailableReason = "索引暂时不可用，权威日志还没有读取；这不代表没有历史（可重试）";
+    pageState.emptyOnUnavailable = true;
+    render(createElement(FullHistoryPanel, { open: true, sessionId: "s1", onClose: () => {} }));
+
+    expect(await screen.findByTestId("history-read-unavailable")).toBeTruthy();
+    expect(screen.getByText(/这不代表历史不存在/)).toBeTruthy();
+    expect(
+      screen.queryByText("这个会话还没有历史消息。"),
+      "空页 + 读不到 ≠ 空会话（这正是审计要治的『读不到当没有』）",
+    ).toBeNull();
+    expect(screen.getByText(/已加载 0 条/)).toBeTruthy();
   });
 });

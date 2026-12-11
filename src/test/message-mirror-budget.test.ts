@@ -143,8 +143,15 @@ describe("消息镜像内存预算 —— 驻留有界 + LRU 逐出", () => {
     expect(t.listCalls.filter((c) => c.session_id === "s1").length).toBeGreaterThan(1);
   });
 
-  it("MEM-3: 单会话超过单会话上限时截断并标记（不回退到'看起来完整'的假象）", async () => {
-    // 单会话上限 maxBatch=5000：这里用 6000 行验证 truncated 标记
+  it("MEM-3: 单会话超过**行数硬上限**时截断并标记（不回退到'看起来完整'的假象）", async () => {
+    /**
+     * 2026-12（剩余 P0）：单会话硬上限从"轮次 × 每页"（≈29.5 万行）改成
+     * **5000 行 / 64MB**（`MIRROR_SESSION_MAX_ROWS/BYTES`）。6000 行 ⇒ 只驻留 5000 行，
+     * 且必须标记截断（读路径据此回退，不会把不完整集合当完整历史）。
+     *
+     * 修前这里断言"6000 行全拉到、不截断"—— 那正是单会话可以无界驻留的形态：
+     * 全局预算永不逐出"正在被读的尾巴"，单个大会话因此可以独自超过 192MB。
+     */
     const t = transportWith({ big: 6000 });
     const port = new RustStoragePort(t as never, () => {}, { messageMirrorBudgetRows: 100_000 });
     setStoragePort(port);
@@ -152,11 +159,25 @@ describe("消息镜像内存预算 —— 驻留有界 + LRU 逐出", () => {
 
     port.messages.ensureLoaded("big");
     await settle();
-    // 单次 list 上限 5000，一次就拿到 5000 行且 has_more → 继续第二轮，
-    // 第二轮拿到剩下的 1000（不足 maxBatch）→ 收敛，不算截断。
     const stats = port.messages.stats();
-    expect(stats.rows, "6000 行应当在 maxRounds 内全部拉到").toBe(6000);
-    expect(stats.truncated, "没有触及轮次上限就不该标记截断").toBe(false);
+    expect(stats.rows, "单会话硬上限是 5000 行：超出的 1000 行**不许**再驻留").toBe(5000);
+    expect(stats.truncated, "达到单会话硬上限必须标记截断").toBe(true);
+    expect(stats.truncatedSessions, "截断必须能说出是哪个会话").toEqual(["big"]);
+    expect(port.messages.list("big"), "镜像只能持有上限内的行（不会给出'看起来完整'的 6000 条）").toHaveLength(5000);
+  });
+
+  it("MEM-5 反向对照: 未达硬上限的会话必须完整加载、不许误标截断", async () => {
+    /** 4999 行 < 5000 ⇒ 一页拉完、完整、不截断（防止上限实现"提前一刀切"） */
+    const t = transportWith({ near: 4999 });
+    const port = new RustStoragePort(t as never, () => {}, { messageMirrorBudgetRows: 100_000 });
+    setStoragePort(port);
+    await port.start();
+
+    port.messages.ensureLoaded("near");
+    await settle();
+    const stats = port.messages.stats();
+    expect(stats.rows, "4999 行在硬上限内，必须全部加载").toBe(4999);
+    expect(stats.truncated, "没超上限就不许标截断（否则读路径会被无谓地整体回退）").toBe(false);
   });
 
   it("MEM-4: 预算内的会话不逐出（逐出只发生在真的超预算时）", async () => {
