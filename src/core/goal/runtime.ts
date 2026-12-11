@@ -80,7 +80,7 @@ const WEAK_MULTI_SIGNALS = [
 ];
 /** 文档类修改：编号清单通常只是“逐条改措辞”，不是多阶段工程任务 */
 const DOC_EDIT_PATTERNS = [
-  /(文档|文章|稿件|稿子|润色|校对|修改意见|措辞|段落|章节|报告|README|说明书)/i,
+  /(文档|文章|稿件|稿子|文稿|材料|论文|教程|手册|润色|校对|修改意见|措辞|段落|章节|报告|README|说明书|document|article|essay|report|readme|manuscript|proofread|copyedit)/i,
 ];
 /** 编号清单落在代码/系统改造上的范围词（用来区分“8 条文档修改”与“3 条代码交付”） */
 const CODE_SCOPE_PATTERNS = [
@@ -110,7 +110,8 @@ export function looksMultiPhaseRequest(text: string): boolean {
   if (value.length === 0) return false;
   if (DISABLE_PATTERNS.some((re) => re.test(value))) return false;
   if (FORCE_PATTERNS.some((re) => re.test(value))) return true;
-  const asksQuestion = QUESTION_PATTERNS.some((re) => re.test(value));
+  const asksQuestion =
+    QUESTION_PATTERNS.some((re) => re.test(value)) || /[吗呢]\s*[。！!]?$/.test(value);
   const asksAction = ACTION_PATTERNS.some((re) => re.test(value));
   // 任意位置的问号也算问答：长问句不以“为什么”开头时，旧规则会漏掉。
   // 只有同时出现“帮我/修改/实现…”这类动作词，才按任务继续判断。
