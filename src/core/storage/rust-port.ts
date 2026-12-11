@@ -300,18 +300,22 @@ function noteCorruptOnce(err: StorageError, where: string): void {
 const IPC_TIMEOUT_MS = 60_000;
 
 /** 给一个 promise 加上界等待；超时抛 `UNAVAILABLE` 且**显式标不可重试**（见上） */
-function withIpcTimeout<T>(p: Promise<T>, label: string): Promise<T> {
+function withIpcTimeout<T>(
+  p: Promise<T>,
+  label: string,
+  timeoutMs = IPC_TIMEOUT_MS,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       reject(
         new StorageError(
           "UNAVAILABLE",
-          `${label} 超过 ${IPC_TIMEOUT_MS / 1000} 秒没有返回（IPC 疑似挂死）`,
-          { retryable: false, detail: { timeoutMs: IPC_TIMEOUT_MS } },
+          `${label} 超过 ${timeoutMs / 1000} 秒没有返回（IPC 疑似挂死）`,
+          { retryable: false, detail: { timeoutMs } },
         ),
       );
-    }, IPC_TIMEOUT_MS);
+    }, timeoutMs);
   });
   // `Promise.race` 已经给原 promise 挂了处理器，所以它之后若再 reject 也不会变成未处理拒绝
   return Promise.race([p, timeout]).finally(() => {
@@ -335,10 +339,15 @@ async function call<T>(
   transport: StorageTransport,
   command: string,
   params?: Record<string, unknown>,
+  timeoutMs = IPC_TIMEOUT_MS,
 ): Promise<T> {
   let reply: unknown;
   try {
-    reply = await withIpcTimeout(transport.invokeCommand<WireReply<T>>(command, params), command);
+    reply = await withIpcTimeout(
+      transport.invokeCommand<WireReply<T>>(command, params),
+      command,
+      timeoutMs,
+    );
   } catch (e) {
     const err = toStorageError(e, `${command} 的 IPC 调用失败`);
     noteCorruptOnce(err, command);
@@ -417,13 +426,14 @@ async function callWithRetry<T>(
   command: string,
   params: Record<string, unknown> | undefined,
   onRetry?: (attempt: number, e: StorageError, delayMs: number) => void,
+  timeoutMs = IPC_TIMEOUT_MS,
 ): Promise<T> {
   if (!RETRYABLE_WRITE_COMMANDS.has(command)) {
-    return call<T>(transport, command, params);
+    return call<T>(transport, command, params, timeoutMs);
   }
   for (let attempt = 0; ; attempt++) {
     try {
-      return await call<T>(transport, command, params);
+      return await call<T>(transport, command, params, timeoutMs);
     } catch (e) {
       /*
        * 不可重试的错误（CONSTRAINT / NOT_FOUND / UNSUPPORTED / OTHER…）**只发一次**。
@@ -765,11 +775,16 @@ class RustDataPort implements StorageDataPort {
   async command<T = Record<string, unknown>>(
     command: string,
     params: Record<string, unknown> = {},
+    opts: { timeoutMs?: number } = {},
   ): Promise<T> {
     this.traceDestructive(command, params);
     // 同上：`command` 与 `execute` 的差别只在返回值的整形，重试规则必须一致
-    const raw = await callWithRetry<T>(this.t, command, params, (attempt, e, delayMs) =>
-      this.onRetry(command, attempt, e, delayMs),
+    const raw = await callWithRetry<T>(
+      this.t,
+      command,
+      params,
+      (attempt, e, delayMs) => this.onRetry(command, attempt, e, delayMs),
+      opts.timeoutMs,
     );
     if (raw === null || raw === undefined) {
       throw new Error(`命令 ${command} 返回了空结果（期望结构化对象）`);

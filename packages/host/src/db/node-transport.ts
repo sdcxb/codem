@@ -27,7 +27,10 @@ export class NodeTransport implements StorageTransport {
   ) {}
 
   async invokeCommand<T>(command: string, params?: Record<string, unknown>): Promise<T> {
-    return (await this.client.invoke(command, params ?? {})) as unknown as T;
+    // 内容库一次性迁移是长命令（5M 实测 6.7 分钟）；Host 的默认 30s 会先超时，
+    // 而 Rust 仍在跑。只对这条命令放宽，其他命令保持原超时。
+    const timeoutMs = command === "content.migrate" ? 20 * 60_000 : undefined;
+    return (await this.client.invoke(command, params ?? {}, timeoutMs)) as unknown as T;
   }
 
   async invokeBatch<T>(commands: Array<{ command: string; params?: Record<string, unknown> }>): Promise<T> {

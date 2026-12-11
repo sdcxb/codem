@@ -675,7 +675,11 @@ export async function repairSearchIndexOnce(
   // （那会把同一批会话扫两次，且可能把“部分失败”写成已修标记）。
   try {
     const data = port.data as unknown as {
-      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+      command: <T>(
+      cmd: string,
+      params?: Record<string, unknown>,
+      opts?: { timeoutMs?: number },
+    ) => Promise<T>;
     };
     const health = await data.command<{ mode?: string }>("search.health", {});
     if (health?.mode === "search") {
@@ -702,7 +706,11 @@ export async function repairSearchIndexOnce(
     // `command` 是 P5 第 6 段加的结构化结果入口（`execute` 会压成 {written}）；
     // 类型上它在 StorageDataPort 里还没声明，所以这里显式标注一次。
     const data = port.data as unknown as {
-      command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+      command: <T>(
+      cmd: string,
+      params?: Record<string, unknown>,
+      opts?: { timeoutMs?: number },
+    ) => Promise<T>;
     };
     const res = await data.command<{ sessions?: number; refreshed?: number }>("fts.rebuild_all", {});
     const sessions = res?.sessions ?? 0;
@@ -735,7 +743,11 @@ export async function ensureContentMigratedOnce(
   if (!hasStoragePort()) return { kind: "skipped", reason: "端口未注册" };
   const port = getStoragePort();
   const data = port.data as unknown as {
-    command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    command: <T>(
+      cmd: string,
+      params?: Record<string, unknown>,
+      opts?: { timeoutMs?: number },
+    ) => Promise<T>;
   };
   try {
     const health = await data.command<{
@@ -752,7 +764,7 @@ export async function ensureContentMigratedOnce(
       migrated?: boolean;
       counts?: Record<string, number>;
       reason?: string;
-    }>("content.migrate", {});
+    }>("content.migrate", {}, { timeoutMs: 20 * 60_000 });
     return { kind: "migrated", counts: res?.counts };
   } catch (e) {
     // 不把主库读路径切走：content_target 没标记时仍读主库。
@@ -782,7 +794,11 @@ export async function repairSearchStoreOnce(
   if (!hasStoragePort()) return { kind: "skipped", reason: "端口未注册" };
   const port = getStoragePort();
   const data = port.data as unknown as {
-    command: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+    command: <T>(
+      cmd: string,
+      params?: Record<string, unknown>,
+      opts?: { timeoutMs?: number },
+    ) => Promise<T>;
   };
 
   let health: {
