@@ -121,7 +121,7 @@
   - 裁剪：**499,500 条在 90s 内完成**（`messages.trim_session` 单语句）
   - 主对话仍按 200 条窗口虚拟化；完整历史走 FullHistory 分页（100 次 PageUp 在窗口尽头是 no-op，不是数据丢失）
 - 5M / 20GB 库（安装版）：
-  - BootSplash 15%→75%→ready **约 81s**（此前 15% 卡死、或 75% 卡 2 分钟）
+  - BootSplash ready **约 40s**（81s→40s；根因是 seam 动态 import 46.8s，已移到 ready 后；旧版曾 15% 卡死/75% 卡 2 分钟）
   - 100 次 PageUp 后 renderer **357MB**，宿主 87MB，无 OOM、无失败横幅
   - 搜索侧车回填改为首屏 ready 后每批 5 会话、批间让出，搜索工具在回填完成前如实说“索引重建中”
 - 500k 库（非单会话）：renderer 416MB → 100 次 PageUp 后 464MB，宿主 87MB
@@ -138,7 +138,7 @@
 - **no-switch DisplayView 仍要分页扫完整时间线来证明“没有 switch”**：内存 O(page)，IPC O(n)。没有可靠的廉价 switch 标记（`context_epochs` 可能陈旧、`segmentSeq` 对 compact epoch 不可靠），所以没有用错捷径；这是性能边界，不是不可读。
 - 批量 trim 的镜像同步已补：resident tail 窗口按 keep 标记并保留 partial；窗口外由下一次加载与引擎对齐。
 - 耐久摘要不一致时仍退回逐批 500-id 标记（慢但正确）；要再快需引擎侧 subset diff，未放宽闸门。
-- 5M 启动约 81s 是 20GB 冷库的物理开销；已消除卡死/假失败横幅，不宣称 <10s。
+- 5M 启动约 40s（20GB 冷库）：已消除卡死/假失败横幅；仍不宣称 <10s。
 - 主对话 200 条窗口是 UI 设计；完整历史走 FullHistory 分页。
 
 

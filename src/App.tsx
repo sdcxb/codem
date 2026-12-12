@@ -2303,8 +2303,13 @@ flushStreamBuffer(); // flush all on unmount
         // for filesystem and shell. Tools can now access these capabilities
         // through the seam registry instead of hard-importing file-api.
         // S0-3: Initialize Capability Seam — register default local providers
-        const { initDefaultSeams } = await import("./core/seam/types");
-        await initDefaultSeams();
+        //
+        // 2026-12：**不能阻塞 BootSplash**。5M/20GB 真机实测这一步的
+        // `await import("./core/seam/types")` 花了 46.8s（启动总 81s 的主因）；
+        // 它只注册 filesystem/shell provider，用户不可能在首屏前就发工具调用。
+        // 放到 ready 之后异步注册；注册失败只影响 seam 工具，不影响消息/设置。
+        // 下面 configureEngine 不依赖这两个 provider。
+        // 原代码：const { initDefaultSeams } = await import(...); await initDefaultSeams();
         // DB is now ready — re-configure engine to read the correct mode/model/provider.
         // The initial configureEngine() in the other useEffect may have run before DB init.
         configureEngine();
@@ -2341,14 +2346,17 @@ flushStreamBuffer(); // flush all on unmount
       }
 
       // Load identity AFTER database is ready
+      performance.mark("boot:identity-start");
       const identity = loadAppIdentity();
       setAppIdentity(identity);
+      performance.measure("boot:identity", "boot:identity-start");
       if (!identity.onboarded || !identity.name) {
         setShowBootstrap(true);
       }
 
       // Start automation engines (file watch + timer triggers)
       try {
+        performance.mark("boot:automation-start");
         const { startAutomationEngines } = await import("./core/automation/automation-manager");
         // 无论启动时有没有触发器都要装配 handler：否则用户运行中新增第一个定时器时，
         // refreshAutomationEngines 只刷新表、没有 handler，触发后不会建会话。
@@ -2372,19 +2380,25 @@ flushStreamBuffer(); // flush all on unmount
         });
       } catch (e) {
         console.warn("[App] Automation engine startup failed:", e);
+      } finally {
+        performance.measure("boot:automation", "boot:automation-start");
       }
 
       // Initialize pet system
       try {
+        performance.mark("boot:pets-start");
         await loadInstalledPetsPets();
         await getPet().init();
+        performance.measure("boot:pets", "boot:pets-start");
       } catch (e) {
         console.warn("[App] Pet system init failed:", e);
       }
 
       // Initialize installed skills from disk
       try {
+        performance.mark("boot:skills-start");
         const loaded = await loadInstalledSkills();
+        performance.measure("boot:skills", "boot:skills-start");
         console.log(`[App] Loaded ${loaded} installed skills from disk`);
       } catch (e) {
         console.warn("[App] Skills loading from disk failed:", e);
@@ -2442,6 +2456,16 @@ flushStreamBuffer(); // flush all on unmount
         }
       };
       setTimeout(() => void runSearchBackfill(), 5_000);
+      /**
+       * Capability seam 注册（filesystem/shell）同样移到首屏之后。
+       * 5M/20GB 真机：这个动态 import 会卡 46.8s，阻塞 BootSplash 到 75% 之后。
+       * 首屏前没有任何工具会用到它；工具真正执行时一定已过 ready。
+       */
+      setTimeout(() => {
+        void import("./core/seam/types")
+          .then((m) => m.initDefaultSeams())
+          .catch((e) => console.warn("[App] Capability seam init failed:", e));
+      }, 1_000);
     })();
   }, []);
 
