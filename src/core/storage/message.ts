@@ -279,7 +279,7 @@ function isUnsupportedTrimSessionError(e: unknown): boolean {
  * `messages` 里确实属于该会话的行，`INSERT…SELECT` 保证了这一点），
  * 于是裁剪的既有闸门一条都不用放宽。
  */
-const DURABLE_MARK_BATCH = 500;
+const DURABLE_MARK_BATCH = 4_000;
 
 /** 索引里某个会话的权威计数快照（`messages.count`，不读正文） */
 export interface IndexedMessageCount {
