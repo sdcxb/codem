@@ -1192,11 +1192,11 @@ setStepTooltipLocked(false);
   /** Scroll a message into view. Same geometry as ScrollbarMarkers.jumpTo:
    *  .messages-container does not scroll — the real scroller is its parent (.chat-body),
    *  so scroll to (elTop − scrollerTop + scrollTop − 12px). */
-  const jumpToMessage = useCallback((messageId: string) => {
+  const jumpToMessage = useCallback((messageId: string): boolean => {
     const container = messagesContainerRef.current;
-    if (!container) return;
+    if (!container) return false;
     const scroller = container.parentElement as HTMLElement | null;
-    if (!scroller) return;
+    if (!scroller) return false;
     /** Unified mode 把连续 assistant 合成一个气泡，气泡的 data-message-id 是**组首** */
     const groupRootId = (id: string): string | null => {
       const idx = messages.findIndex((m) => m.id === id);
@@ -1215,11 +1215,12 @@ setStepTooltipLocked(false);
        * 这时按块下标滚到它的模型位置；下一拍它进入可视区后才会挂载 ——
        * 不做这一步的话，"搜索结果点进去没反应"会被当成找不到。
        */
-      if (!el && rootId && virtualListRef.current?.scrollToBlockId(rootId)) return;
+      if (!el && rootId && virtualListRef.current?.scrollToBlockId(rootId)) return true;
     }
-    if (!el) return;
+    if (!el) return false;
     const target = scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
     scroller.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+    return true;
   }, [messages]);
 
   /* 头部溢出菜单的项（Batch 1B）：每一项都保留迁移前那个按钮的**同一个 handler**，
@@ -2140,6 +2141,7 @@ setStepTooltipLocked(false);
             containerRef={messagesContainerRef}
             pinnedIds={pinnedIds}
             onPinClick={(mid) => { /* jump handled inside markers */ }}
+            onJump={jumpToMessage}
           />
 
           {/* P1: Streaming wait indicator — inside message flow */}

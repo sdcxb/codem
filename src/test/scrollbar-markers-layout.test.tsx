@@ -31,7 +31,7 @@
  * 变异自证：去掉"集合签名"判断（每次都全量量）⇒ SBM-1 红（实测 410 次）。
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { render } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
 import { useRef } from "react";
 import { ScrollbarMarkers } from "../components/ScrollbarMarkers";
 
@@ -40,7 +40,7 @@ const msg = (id: string, role: string, content: string): Msg =>
   ({ id, role, content, timestamp: 1 }) as unknown as Msg;
 
 /** 宿主：`.chat-body`（真滚动体）> `.messages-container`（组件拿到的 containerRef） */
-function Host({ messages }: { messages: Msg[] }) {
+function Host({ messages, onJump }: { messages: Msg[]; onJump?: (id: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   return (
     <div className="chat-body">
@@ -49,7 +49,7 @@ function Host({ messages }: { messages: Msg[] }) {
           <div key={m.id} data-message-id={m.id} style={{ height: 10 }} />
         ))}
       </div>
-      <ScrollbarMarkers messages={messages} containerRef={ref} />
+      <ScrollbarMarkers messages={messages} containerRef={ref} onJump={onJump} />
     </div>
   );
 }
@@ -91,6 +91,30 @@ const flushFrames = async () => {
 };
 
 describe("ScrollbarMarkers：流式期间不许强制布局", () => {
+  it("SBM-5: 父组件无法处理时按标记百分比兜底滚动（目标被虚拟窗口卸掉）", async () => {
+    const calls: number[] = [];
+    const users: Msg[] = Array.from({ length: 3 }, (_, i) => msg(`fallback-${i}`, "user", "问题"));
+    const { container } = render(<Host messages={users} onJump={() => false} />);
+    await flushFrames();
+    const body = container.querySelector(".chat-body") as HTMLElement;
+    (body as unknown as { scrollTo: (o: { top: number }) => void }).scrollTo = (o) => calls.push(o.top);
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots.length).toBeGreaterThan(0);
+    fireEvent.click(dots[dots.length - 1]);
+    expect(calls).toHaveLength(1);
+    expect(Number.isFinite(calls[0])).toBe(true);
+  });
+  it("SBM-4: 点击圆点必须走父组件 onJump（虚拟窗口外的行没有 DOM）", async () => {
+    const seen: string[] = [];
+    const users: Msg[] = Array.from({ length: 3 }, (_, i) => msg(`jump-${i}`, "user", "问题"));
+    render(<Host messages={users} onJump={(id) => seen.push(id)} />);
+    await flushFrames();
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots.length).toBeGreaterThan(0);
+    fireEvent.click(dots[0]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(dots[0].getAttribute("data-message-id"));
+  });
   it("SBM-1: 只有内容变长（id 序列不变）⇒ 不再读布局", async () => {
     const users: Msg[] = Array.from({ length: 20 }, (_, i) => msg(`u${i}`, "user", "问题"));
     const assistant: Msg = msg("a1", "assistant", "回答");

@@ -13,6 +13,11 @@ interface ScrollbarMarkersProps {
   pinnedIds?: Set<string>;
   /** Called when a pinned marker is clicked (jump + optional focus) */
   onPinClick?: (messageId: string) => void;
+  /**
+   * 点击/滚轮跳转的**真实实现**由 ChatPanel 提供：虚拟窗口外的消息没有 DOM，
+   * 组件自己 querySelector 会静默找不到（右侧圆点点了没反应的真机根因）。
+   */
+  onJump?: (messageId: string) => boolean | void;
 }
 
 interface MarkerPosition {
@@ -45,6 +50,7 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
   containerRef,
   pinnedIds,
   onPinClick,
+  onJump,
 }: ScrollbarMarkersProps) {
   const [markers, setMarkers] = useState<MarkerPosition[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -238,19 +244,32 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
     };
   }, [measureNow, railRect]);
 
-  const jumpTo = useCallback((messageId: string) => {
+  const jumpTo = useCallback((messageId: string, topPercent?: number) => {
+    /** 父组件统一处理：DOM 命中 + 虚拟列表 fallback（隐藏行没有 DOM） */
+    const handled = onJump?.(messageId);
+    if (handled === true) return;
     const container = containerRef.current;
     const scroller = scrollElRef.current;
-    if (!container) return;
-    const el = container.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
-    if (!el) return;
-    if (scroller) {
-      const target = scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
-      scroller.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
-    } else {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (container) {
+      const el = container.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
+      if (el) {
+        if (scroller) {
+          const target = scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
+          scroller.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+        } else {
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        return;
+      }
     }
-  }, [containerRef]);
+    /**
+     * 最后兜底：按标记的百分比滚到目标附近，虚拟列表下一拍会把它挂出来。
+     * 有的会话 DOM 索引失效 / 目标正好被虚拟窗口卸掉时，这条保证点击一定有位移。
+     */
+    if (scroller && typeof topPercent === "number" && Number.isFinite(topPercent)) {
+      scroller.scrollTo({ top: Math.max(0, (topPercent / 100) * scroller.scrollHeight - 24), behavior: "smooth" });
+    }
+  }, [containerRef, onJump]);
 
   const handleWheel = useCallback((e: React.WheelEvent) => {
     // Wheel over the rail cycles to the next/previous user marker.
@@ -261,7 +280,7 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
     const activeIdx = userMarkers.findIndex((m) => m.messageId === activeId);
     const delta = e.deltaY > 0 ? 1 : -1;
     const next = userMarkers[(activeIdx + delta + userMarkers.length) % userMarkers.length];
-    jumpTo(next.messageId);
+    jumpTo(next.messageId, next.topPercent);
     setActiveId(next.messageId);
   }, [markers, activeId, jumpTo]);
 
@@ -278,13 +297,14 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
       {markers.map((marker) => (
         <div
           key={marker.messageId}
+          data-message-id={marker.messageId}
           className={`scrollbar-marker ${marker.inViewport ? "in-viewport" : ""} ${
             activeId === marker.messageId && !marker.pinned ? "active" : ""
           } ${marker.pinned ? "pinned" : ""}`}
           style={{ top: `calc(${marker.topPercent}% - 3px)` }}
           onClick={() => {
-            if (marker.pinned) { onPinClick?.(marker.messageId); jumpTo(marker.messageId); }
-            else jumpTo(marker.messageId);
+            if (marker.pinned) { onPinClick?.(marker.messageId); jumpTo(marker.messageId, marker.topPercent); }
+            else jumpTo(marker.messageId, marker.topPercent);
           }}
           onMouseEnter={() => setHoverId(marker.messageId)}
           onMouseLeave={() => setHoverId(null)}

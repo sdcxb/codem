@@ -1,6 +1,6 @@
 [package]
 name = "codem"
-version = "1.18.24"
+version = "1.18.25"
 description = "Codem - AI Coding Assistant"
 authors = ["Codem"]
 license = "MIT"
