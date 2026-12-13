@@ -40,13 +40,13 @@ const msg = (id: string, role: string, content: string): Msg =>
   ({ id, role, content, timestamp: 1 }) as unknown as Msg;
 
 /** 宿主：`.chat-body`（真滚动体）> `.messages-container`（组件拿到的 containerRef） */
-function Host({ messages, onJump }: { messages: Msg[]; onJump?: (id: string) => void }) {
+function Host({ messages, onJump, omitDom }: { messages: Msg[]; onJump?: (id: string) => void; omitDom?: Set<string> }) {
   const ref = useRef<HTMLDivElement>(null);
   return (
     <div className="chat-body">
       <div className="messages-container" ref={ref}>
         {messages.map((m) => (
-          <div key={m.id} data-message-id={m.id} style={{ height: 10 }} />
+          omitDom?.has(m.id) ? null : <div key={m.id} data-message-id={m.id} style={{ height: 10 }} />
         ))}
       </div>
       <ScrollbarMarkers messages={messages} containerRef={ref} onJump={onJump} />
@@ -91,6 +91,16 @@ const flushFrames = async () => {
 };
 
 describe("ScrollbarMarkers：流式期间不许强制布局", () => {
+  it("SBM-6: 历史消息被折叠/未挂 DOM 时，每个 turn 仍有导航点且不再挤在顶部", async () => {
+    const users: Msg[] = Array.from({ length: 6 }, (_, i) => msg(`fold-${i}`, "user", "问题"));
+    const { container } = render(<Host messages={users} omitDom={new Set(users.slice(0, 4).map((m) => m.id))} />);
+    await flushFrames();
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots).toHaveLength(6);
+    const tops = dots.map((d) => d.style.top);
+    expect(new Set(tops).size).toBeGreaterThan(1);
+    expect(container.querySelectorAll(".messages-container [data-message-id]").length).toBe(2);
+  });
   it("SBM-5: 父组件无法处理时按标记百分比兜底滚动（目标被虚拟窗口卸掉）", async () => {
     const calls: number[] = [];
     const users: Msg[] = Array.from({ length: 3 }, (_, i) => msg(`fallback-${i}`, "user", "问题"));

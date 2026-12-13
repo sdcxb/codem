@@ -129,6 +129,8 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
         const el = container.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
         if (!el) continue;
         const rect = el.getBoundingClientRect();
+        // 折叠/display:none 的节点 rect 为 0：交给 fallbackPercent，不能缓存成 0
+        if (rect.height <= 0) continue;
         contentTopCacheRef.current.set(id, rect.top - scrollerRect.top + scrollTop);
         viewportCacheRef.current.set(id, rect.bottom > scrollerRect.top && rect.top < scrollerRect.bottom);
       }
@@ -136,9 +138,26 @@ export const ScrollbarMarkers = memo(function ScrollbarMarkers({
     }
 
     const viewportCache = viewportCacheRef.current;
+    /**
+     * DOM 缺失/折叠（`display:none`、高度 0、虚拟窗口未挂载）时的**稳定位置**：
+     * 用消息在完整数组里的顺序按比例铺开。不能跳过 —— 跳过会让折叠的旧 turn
+     * 从导航里消失，剩下的点又因为 contentTop≈0 全挤到顶部。
+     * 这是 DSH `turnOutline` 的最小等价物：mark 的存在不依赖当前 DOM。
+     */
+    const fallbackIndex = new Map<string, number>();
+    let fallbackCount = 0;
+    for (const m of messages) fallbackIndex.set(m.id, fallbackCount++);
+    for (const pid of pinnedList) {
+      if (!fallbackIndex.has(pid)) fallbackIndex.set(pid, fallbackCount++);
+    }
+    const fallbackPercent = (id: string): number | null => {
+      const idx = fallbackIndex.get(id);
+      if (idx === undefined || fallbackCount <= 0) return null;
+      return ((idx + 0.5) / fallbackCount) * 100;
+    };
     const toPercent = (id: string): number | null => {
       const contentTop = contentTopCacheRef.current.get(id);
-      if (contentTop === undefined) return null;
+      if (contentTop === undefined) return fallbackPercent(id);
       return Math.max(0, Math.min(100, (contentTop / totalHeight) * 100));
     };
 

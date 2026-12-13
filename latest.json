@@ -1,15 +1,15 @@
 {
-  "version": "1.18.25",
-  "notes": "修复右侧消息导航圆点在部分虚拟列表会话点击不跳转",
-  "pub_date": "2026-12-13T13:47:31Z",
+  "version": "1.18.26",
+  "notes": "折叠/虚拟卸载的历史 turn 仍保留右侧导航点",
+  "pub_date": "2026-12-13T14:22:01Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ViOEJCYjE1eE5FTzZ4Qm1Pck5ObTRvaktVRXBGbHBvODV0Q081UUhwa2d5T0x5ZjRpZ1dOem9LaTI1aXJtanl3YmNLNTNlSjhzZHZLRUpnTi9ybWdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTY5NjQ4CWZpbGU6Q29kZW1fMS4xOC4yNV94NjQtc2V0dXAuZXhlClhRdVRDcjZuTlg2WGJDV3J5am56cndQajJia3NDWEtvTGorSGNwTnhRa1lzUW5mb1RFZXc0MU9TQnUyaEpvemIwSEpOM0daWnRkUVpkRURVbE02T0FBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.25/Codem_1.18.25_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1JiTmE5cGZKaG8vQXF6R0g3U241eThHWk1jcUZvWW5UdUNsVWM1S0J3Mno5Q0hmazZmN1ZVNllKcDg3bWFGN0t1aTUxZW9rUm1wTVpTWTlGa1N6bXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTcxNzE4CWZpbGU6Q29kZW1fMS4xOC4yNl94NjQtc2V0dXAuZXhlCk03RXlybFVjMDFyYzhmdmtLcWhjS3JGVEVvTWIwanhtQURSVVNqVjBzemEreTExSmQyNjRsZE5BMmVwTlVBcVd1UXJoRkpvSkdWM3NKSzNzVDNmVkRBPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.26/Codem_1.18.26_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ViOEJCYjE1eE5FTzZ4Qm1Pck5ObTRvaktVRXBGbHBvODV0Q081UUhwa2d5T0x5ZjRpZ1dOem9LaTI1aXJtanl3YmNLNTNlSjhzZHZLRUpnTi9ybWdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTY5NjQ4CWZpbGU6Q29kZW1fMS4xOC4yNV94NjQtc2V0dXAuZXhlClhRdVRDcjZuTlg2WGJDV3J5am56cndQajJia3NDWEtvTGorSGNwTnhRa1lzUW5mb1RFZXc0MU9TQnUyaEpvemIwSEpOM0daWnRkUVpkRURVbE02T0FBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.25/Codem_1.18.25_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1JiTmE5cGZKaG8vQXF6R0g3U241eThHWk1jcUZvWW5UdUNsVWM1S0J3Mno5Q0hmazZmN1ZVNllKcDg3bWFGN0t1aTUxZW9rUm1wTVpTWTlGa1N6bXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTcxNzE4CWZpbGU6Q29kZW1fMS4xOC4yNl94NjQtc2V0dXAuZXhlCk03RXlybFVjMDFyYzhmdmtLcWhjS3JGVEVvTWIwanhtQURSVVNqVjBzemEreTExSmQyNjRsZE5BMmVwTlVBcVd1UXJoRkpvSkdWM3NKSzNzVDNmVkRBPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.26/Codem_1.18.26_x64-setup.exe"
     }
   }
 }
