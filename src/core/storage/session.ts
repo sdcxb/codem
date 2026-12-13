@@ -10,6 +10,7 @@ import { reportPersistFailure } from "./persist-failure";
 import { deleteSessionSpillFiles } from "./spill";
 import { forgetManifests } from "../context/manifest";
 import { forgetThreadNotes } from "../context/thread-notes";
+import { forgetSessionDisplayState, noteNewSessionDisplayState } from "./display-state";
 
 /**
  * `sessions` 域接入端口（P5 第 4 段）。
@@ -681,6 +682,14 @@ export function getSessionState(id: string): SessionReadState {
 
 export function createSession(session: Session): void {
   if (domainWrite(SESSION_TABLE, [sessionToWire(session)], { scope: "session.create", note: "会话未保存" })) {
+    /**
+     * 新会话 ⇒ DisplayView 事实 = `no`（刚建的空会话不可能有 switch marker）。
+     *
+     * 只是一条**缓存预写**：写失败/崩溃 ⇒ 行缺失 ⇒ 读侧按 unknown 扫描一次后自愈，
+     * 绝不会把"未知"当"没有"。分叉**不走**这里：子会话可能复制了源会话前缀，
+     * 必须按 unknown 扫一次（见 `forkSession`）。
+     */
+    noteNewSessionDisplayState(session.id);
     return;
   }
   // 第 17 轮（L4）：旧库回退（`tryGetDatabase()` + 旧 INSERT + persistDatabase）已删。
@@ -885,6 +894,15 @@ export function deleteSession(id: string, opts: { confirmBulk?: boolean } = {}):
      * 覆盖范围：UI 删除（`core/store.ts::deleteSession`）与"删项目"级联
      * （`core/store.ts:144` 的循环）都走这个函数，所以两条路都在。
      */
+    /*
+     * 删除成功后**清掉该会话的显示视图事实缓存**（2026-12 复核）。
+     *
+     * 库里的 `session_display_fact` 行会随外键级联删除，但进程内 `factsCache` 是
+     * 另一份真相：同一个 id 被重建（空库恢复/测试 seed）时，上一份 yes/no 会把
+     * 新会话的读法带偏 —— 这与 `releaseSessionLogCache` 是同一个"删除后残留"问题。
+     * 必须在删除**成功之后**清：删除失败时会话还在，清掉只会制造下一次无谓重扫。
+     */
+    forgetSessionDisplayState(id);
     releaseSessionLogCache(id, "会话已删除");
     /**
      * ★ 第 233 轮审计：**索引侧的两处残留必须一起清**（外键级联管不到它们）。

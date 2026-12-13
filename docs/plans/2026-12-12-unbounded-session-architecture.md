@@ -110,7 +110,7 @@
 | P8 单语句裁剪 | 完成 | `messages.trim_session`：一个写事务、一条 UPDATE、只回计数；100k 行 399ms（debug），500k 实测 90s 内裁 499,500 条 |
 | UI 默认亮色 | 完成 | 暖纸四层、828 阅读列、右栏卡片、16px composer；`light-v2-visual-contract` 25 条、`scan-ui` 0/0 |
 
-### 最终验证
+### 最终验证（2026-12-12，1.18.22）
 
 - 全量：**1057 文件 / 10757 passed / 18 skipped**
 - Rust：**270 passed / 0 failed / 1 ignored**
@@ -126,6 +126,27 @@
   - 搜索侧车回填改为首屏 ready 后每批 5 会话、批间让出，搜索工具在回填完成前如实说“索引重建中”
 - 500k 库（非单会话）：renderer 416MB → 100 次 PageUp 后 464MB，宿主 87MB
 - 亮色截图：`.preview-shot/light-final-root.png`（实机安装版）；5M 截图：`.preview-shot/light-5m-ready2.png`
+
+### 最终验证（2026-12-13，1.18.23 安装版复验）
+
+本版把两项此前已接受、未提交的改动一起收口，并在真机复验：
+
+- **goal1 · 持久化 DisplayView 切换事实**：新增 `display_state` 表与 `display-state.ts` / `display-state-backfill.ts`；读路径不再靠"扫完整时间线"去证明有没有 switch，老库缺行由启动后台回填（每轮 ≤50 会话、按缺行集合天然续跑，失败只留日志）。
+- **goal2 · 静默不可操作的存储错误**：`quiet-log.ts` 给每个失败打稳定指纹与结构化错误码，`persist-alert-gate.ts` 决定"提示 / 只记 JSONL"；49 个 `writeLostError` 调用点把"真的写丢失"与"瞬时可重试"分开。诊断（`<workspace>/.codem/logs/storage-errors.jsonl`）与控制流一条不少，只是不再用"用户没有动作可做"的横幅打断。
+
+数字（2026-12-13 实测）：
+
+- `tsc --noEmit`：**0 错误**
+- 全量 `npx vitest run`：**1060 文件 / 10811 passed / 18 skipped / 0 failed**（186.5s；无已知 load flake 复发，未单跑重试）
+- Rust `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**277 passed / 0 failed / 1 ignored**（15 个测试目标，含新增 `tests/display_state.rs`）
+- NSIS：`Codem_1.18.23_x64-setup.exe`（75,235,159 B）sha256 `5cde2fd98830d01381682747a6cc1ba031991cdb5c09580c33be4520aca36ac3`；签名 key id `1214c3c700876359`；`verify-update-manifest.mjs` 五项全过
+- 安装版 5M 库（`CODEM_DATA_HOME=C:\stress-codem\appdata5m`，库文件 22.1GB / 数据根 42.2GB，CDP 9428）：
+  - 升级后**首次就绪 54.2s**：renderer **477MB** / 宿主 95MB；启动过程完整经过 15% → 75% → 就绪，无卡死
+  - **热启动 6.2s**：renderer **205MB** / 宿主 89MB
+  - 两次都**没有**「操作没有生效 / 数据保存失败 / 超过 60 秒」存储提示（就绪时与收尾各查一次）
+  - 截图：`.preview-shot/final-accepted-5m.png`（安装版、浅色）
+  - ⚠️ 首次 54.2s 比上一版记录的「约 40s」慢。本次**没有**把原因钉死：可能是升级后一次性迁移/回填，也可能是上一次启动在启动屏被强制结束后的恢复；热启动 6.2s 只能说明**稳定态没变慢**，不能反推首次的构成。
+- P2/P3 残留（按验收口径记录，本轮未处理）：**死哨兵（dead sentinels）未清、H8 措辞、H7 未解决**。
 
 ### 仍然保留的边界
 

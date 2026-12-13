@@ -4,7 +4,7 @@
  * 用于保存、加载、删除 Prompt 草稿，支持版本对比
  */
 
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 import { domainDelete, domainReadMany, domainReadOne, domainWrite } from "./domain-store";
 
 // ========== 迁移期分流（P3 第 13 段） ==========
@@ -114,7 +114,7 @@ export function savePromptDraft(
    */
   reportPersistFailure(
     "promptDraft.save",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "草稿未保存（查询索引不可用）",
   );
   return id;
@@ -148,7 +148,7 @@ export function deletePromptDraft(draftId: string): void {
    */
   reportPersistFailure(
     "promptDraft.delete",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "草稿未删除",
   );
 }

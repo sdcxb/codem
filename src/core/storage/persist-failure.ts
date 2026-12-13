@@ -36,6 +36,8 @@
  * （既有调用点行为完全不变）。判据是"横幅上写的必须是真实情况"。
  */
 
+import { StorageError, isStorageFailureScope, noteStorageFailure, storageErrorCode } from "./quiet-log";
+
 export interface PersistFailureEntry {
   area: string;
   count: number;
@@ -71,6 +73,27 @@ export interface PersistFailureDetail {
   kind: "persist" | "action" | "advisory";
   consequence?: string;
   title?: string;
+  /**
+   * **稳定失败指纹**（`code + 归一化 message + scope`，见 `quiet-log.ts`）。
+   *
+   * 界面侧用它做"同一错误只提示一次"的去重键 —— 区域（`area`）太粗
+   * （同一个 `store.saveMessages` 下"磁盘满"和"权限不足"是两件不同的事），
+   * 而消息原文太细（带路径/会话 id，同一种错误永远对不上）。
+   */
+  fingerprint?: string;
+  /** 稳定错误码（`DISK_FULL` / `PERMISSION_DENIED` / `WRITE_LOST` …），诊断/测试用 */
+  code?: string;
+  /**
+   * **是否允许界面弹提示**。
+   *
+   * `false` = 这条错误用户没有可做的动作（镜像未接手 / 写入未被接受 / 瞬时超时），
+   * **只进 JSONL 日志**，不弹横幅。`undefined` / `true` = 照旧提示。
+   *
+   * ⚠️ 这不等于"把错误藏起来"：`getPersistFailures()`、error 日志与
+   * `<workspace>/.codem/logs/storage-errors.jsonl` 一条都不少；控制流也不变
+   * （写失败仍然如实返回给调用方）。
+   */
+  notify?: boolean;
 }
 
 const failures = new Map<string, PersistFailureEntry>();
@@ -117,6 +140,49 @@ function reportFailure(
   const detail: PersistFailureDetail = { area, message, count: entry.count, kind };
   if (options?.consequence) detail.consequence = options.consequence;
   if (options?.title) detail.title = options.title;
+
+  /**
+   * ## 安静落盘 + 通知策略（本波）
+   *
+   * 每个上报**先**过一遍 `quiet-log.ts`：
+   * - 落一行 JSONL（同一 fingerprint 的重复**只累加计数**，一次刷新 1 行）；
+   * - 拿到"要不要允许界面提示"的结论（不可操作的存储失败 ⇒ 只进日志）。
+   *
+   * 为什么放在这里：`reportPersistFailure` / `reportActionFailure` /
+   * `reportWriteNotAccepted` / `reportAdvisory` **全部**经过本函数 —— 放在这里
+   * 才是"一处策略、全仓生效"；放在任何调用点都会漏。
+   *
+   * ⚠️ 循环防护：`quiet-log` 自己**不调用**上报通道（它只写文件），
+   * 所以"日志写失败"不会绕回来再触发一次上报。
+   */
+  let notifyAllowed = true;
+  if (isStorageFailureScope(area)) {
+    /**
+     * P0-5：结构化错误码优先（`StorageError` / Node `err.code`），消息正则只是兜底。
+     * 只靠文本会把真实引擎的 `database or disk is full` / `attempt to write a readonly
+     * database` 错分类，也会把普通解析错误误标成数据库损坏。
+     */
+    const structuredCode = storageErrorCode(error);
+    const quiet = noteStorageFailure({
+      scope: area,
+      message,
+      kind,
+      ...(structuredCode ? { code: structuredCode } : {}),
+    });
+    detail.fingerprint = quiet.fingerprint;
+    detail.code = quiet.code;
+    /**
+     * 提醒（advisory）**永远**允许提示：它是"我们查到了什么"，不是操作失败，
+     * 而且既有判据（MEM-LOAD-QUIET-1）要求这条链路必须走到界面（随后由撤回摘掉）。
+     */
+    notifyAllowed = kind === "advisory" ? true : quiet.notify;
+    detail.notify = notifyAllowed;
+    /**
+     * 可操作失败要给出**下一步**（"检查磁盘空间"这类）。
+     * 只在调用方没自己给 `consequence` 时补 —— 调用方最清楚后果。
+     */
+    if (!detail.consequence && quiet.nextStep) detail.consequence = quiet.nextStep;
+  }
 
   /**
    * 控制台那一行也要**说真话**：`advisory`（发现/提醒）不是失败，
@@ -222,6 +288,28 @@ export function reportPersistFailure(
   options?: PersistFailureOptions,
 ): PersistFailureEntry {
   return reportFailure(area, error, extra, "persist", options);
+}
+
+/**
+ * **一次性写操作未被接手**时的错误（结构化 `WRITE_LOST`，第 QF-3 轮）。
+ *
+ * ## 为什么必须在调用点给结构化码（而不是靠 quiet-log 的文案正则）
+ *
+ * `domainWrite` / `domainDelete` 返回 `false` 的调用点（`goal.create`、`inbox.unarchive`、
+ * `issue.*`、`squad.*` …）原来传的是 `new Error("端口未接手（该域镜像未注册或未就绪）")`。
+ * quiet-log 看到"未就绪/未镜像"这类**通用措辞**会把它归成 `MIRROR_NOT_READY`
+ * （`unactionable` + `suppress`）—— 但这条路**没有排队、也不会重放**，
+ * 语义与 deferred 相反：这是一次**真的写丢失**，必须让用户看见一次。
+ *
+ * 所以"是不是丢失"由**生产者**声明（结构化 code），quiet-log 不猜；
+ * deferred（`写入已排队` / `deferWrite` 成功入队）仍然保持安静。
+ *
+ * @param message 可选覆盖原因句；默认句明确写出"不会重试/本次改动未保存"
+ */
+export function writeLostError(
+  message = "写入未被接受且不会重试（本次改动未保存：端口未注册或该域镜像未接手）",
+): StorageError {
+  return new StorageError("WRITE_LOST", message);
 }
 
 /** 动作失败上报（功能没生效，不涉及落盘） */

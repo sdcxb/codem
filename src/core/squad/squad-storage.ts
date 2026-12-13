@@ -6,7 +6,7 @@
  */
 
 import { domainDelete, domainReadMany, domainReadOne, domainWrite } from "../storage/domain-store";
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 
 // ========== Types ==========
 
@@ -106,7 +106,7 @@ export const SquadStorage = {
      */
     reportPersistFailure(
       "squad.create",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队未保存",
     );
     return created;
@@ -188,7 +188,7 @@ export const SquadStorage = {
      */
     reportPersistFailure(
       "squad.update",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队未更新",
     );
   },
@@ -207,7 +207,7 @@ export const SquadStorage = {
     // 旧库更新已删除（L4）：端口没接手 → 如实上报为"归档状态未更新"
     reportPersistFailure(
       "squad.archive",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队归档状态未更新",
     );
   },
@@ -217,7 +217,7 @@ export const SquadStorage = {
     // 旧库删除已删除（L4）：端口没接手 → 如实上报为"未删除"（不静默当成删成功）
     reportPersistFailure(
       "squad.delete",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队未删除",
     );
   },
@@ -247,7 +247,7 @@ export const SquadStorage = {
       // B 态：端口在、镜像未接手 → 如实上报（绝不静默当成"已恢复"）
       reportPersistFailure(
         "squad.unarchive",
-        new Error("端口未接手（该域镜像未注册或未就绪）"),
+        writeLostError(),
         "团队未取消归档",
       );
       return false;
@@ -280,7 +280,7 @@ export const SquadStorage = {
      */
     reportPersistFailure(
       "squad.addMember",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队成员未添加",
     );
     return created;
@@ -298,7 +298,7 @@ export const SquadStorage = {
     // 旧库删除已删除（L4）：端口没接手 → 如实上报为"未移除"
     reportPersistFailure(
       "squad.removeMember",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "团队成员未移除",
     );
   },
@@ -317,7 +317,7 @@ export const SquadStorage = {
     // 旧库更新已删除（L4）：端口没接手 → 如实上报为"角色未更新"
     reportPersistFailure(
       "squad.updateMemberRole",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "成员角色未更新",
     );
   },

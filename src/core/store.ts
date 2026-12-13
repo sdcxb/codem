@@ -5,6 +5,7 @@ import * as SessionStorage from "./storage/session";
 import * as MessageStorage from "./storage/message";
 import { getProjectExecutionMode, createWorktree, removeWorktree, getWorktreeRoot } from "./environment";
 import { reportPersistFailure, reportActionFailure } from "./storage/persist-failure";
+import { noteStorageFailure } from "./storage/quiet-log";
 import { abortSessionLoop } from "./session-abort-registry";
 import { markSessionDeleted, clearSessionDeleted, isSessionDeleted } from "./storage/session-tombstones";
 
@@ -260,6 +261,20 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       }
     }
     if (persistError) {
+      /**
+       * P0-7：这条事件也必须进 JSONL（它是最严重的丢失形态之一：整段新会话只存在于内存）。
+       * 事件/横幅照旧；日志是"事后可查"的那一份。
+       */
+      try {
+        noteStorageFailure({
+          scope: "session.create",
+          message: `新建会话无法写入数据库：${persistError?.message || String(persistError)}`,
+          kind: "persist",
+          code: "WRITE_LOST",
+        });
+      } catch {
+        /* 日志通道自身失败不能影响上面的可见通道 */
+      }
       try {
         window.dispatchEvent(new CustomEvent("codem:session-persist-failed", {
           detail: { sessionId: session.id, projectId, error: persistError?.message || String(persistError) },

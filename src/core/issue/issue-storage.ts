@@ -2,7 +2,7 @@
  * Issue Storage — DB CRUD for issues + issue_comments tables
  */
 
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import { domainDelete, domainReadMany, domainReadOne, domainWrite } from "../storage/domain-store";
 
 // ========== Types ==========
@@ -133,7 +133,7 @@ export const IssueStorage = {
      */
     reportPersistFailure(
       "issue.create",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "议题未保存",
     );
     return created;
@@ -203,7 +203,7 @@ export const IssueStorage = {
      */
     reportPersistFailure(
       "issue.update",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "议题未更新",
     );
     return 0;
@@ -214,7 +214,7 @@ export const IssueStorage = {
     // **旧库删除已删除**（L4 第 18 轮）：端口没接手时如实上报，绝不静默当成删成功
     reportPersistFailure(
       "issue.delete",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "议题未删除",
     );
   },
@@ -250,7 +250,7 @@ export const IssueStorage = {
      */
     reportPersistFailure(
       "issue.addComment",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "议题评论未保存",
     );
     return created;
@@ -268,7 +268,7 @@ export const IssueStorage = {
     // **旧库删除已删除**（L4 第 18 轮）：端口没接手时如实上报
     reportPersistFailure(
       "issue.deleteComment",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "议题评论未删除",
     );
   },

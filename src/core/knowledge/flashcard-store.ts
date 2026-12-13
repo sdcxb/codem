@@ -15,7 +15,7 @@ import {
   domainReadOne,
   domainWrite,
 } from "../storage/domain-store";
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 
 // ========== Types ==========
 
@@ -124,7 +124,7 @@ export function createFlashcard(input: CreateFlashcardInput): Flashcard {
    */
   reportPersistFailure(
     "flashcard.create",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "闪卡未保存",
   );
   return created;
@@ -214,7 +214,7 @@ export function updateFlashcard(id: string, update: Partial<Pick<Flashcard, 'fro
    */
   reportPersistFailure(
     "flashcard.update",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "卡片未更新",
   );
 }
@@ -224,7 +224,7 @@ export function deleteFlashcard(id: string): void {
   // 旧库删除已删除（L4）：端口没接手 → 如实上报为"未删除"（不静默当成删成功）
   reportPersistFailure(
     "flashcard.delete",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "卡片未删除",
   );
 }
@@ -240,7 +240,7 @@ export function deleteFlashcardsByNotebook(notebookId: string): void {
   // 旧库删除已删除（L4）：端口没接手 → 如实上报为"未删除"
   reportPersistFailure(
     "flashcard.deleteByNotebook",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "卡片未删除",
   );
 }
@@ -329,7 +329,7 @@ export function reviewFlashcard(id: string, rating: ReviewRating): void {
   // 旧库更新已删除（L4）：端口没接手 → 如实上报为"复习进度未保存"（不静默丢弃）
   reportPersistFailure(
     "flashcard.review",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "复习记录未保存",
   );
 }

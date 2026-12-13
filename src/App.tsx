@@ -465,6 +465,9 @@ import { runSetupScript, runCleanupScript } from "./core/environment";
 import { applyStoredUiFont } from "./core/ui-font";
 import { debugLog } from "./core/debug";
 import { composePersistAlertText, reportActionFailure, reportAdvisory, PERSIST_WITHDRAWN_EVENT } from "./core/storage/persist-failure";
+import { scheduleDisplayStateBackfill } from "./core/storage/display-state-backfill";
+import { setQuietStorageLogContext, clearQuietStorageLogContext, resolveQuietStorageLogPath, flushQuietStorageLog } from "./core/storage/quiet-log";
+import { decidePersistAlertPresentation } from "./core/storage/persist-alert-gate";
 import { ensureSecretsHydrated, migrateProviderKeysToSealed, reclaimSealedPlaintextResidue } from "./core/storage/secret-store";
 import { reportCredentialStartupIssues } from "./core/storage/credential-startup-report";
 import { formatRendererCrashDetail, installRendererEvidence, reportRendererCrashIfAny } from "./core/diagnostics/renderer-evidence";
@@ -502,6 +505,8 @@ async function finalizeBeforeQuit(): Promise<void> {
     const { flushAllStreamingMessageUpdates } = await import("./core/storage/message-write-buffer");
     flushAllStreamingMessageUpdates();
     await flushSessionLogWrites();
+    // 存储失败 JSONL 有合并窗口（含静默期）：退出前必须排空，否则最后一批诊断会丢
+    await flushQuietStorageLog();
   } catch {
     // `flushSessionLogWrites` 内部已自行上报失败；此处兜底防御（退出路径不能再抛）
   }
@@ -1105,6 +1110,15 @@ useEffect(() => {
       // 并清理过期的溢出文件（溢出把大文本搬到磁盘，磁盘同样需要保留策略）。
       // 本地库整库常驻内存，表只增不减会让每次保存的导出峰值越来越大（用户报的 out of memory）。
       // 放在启动后台执行：不阻塞首屏，失败也只记日志。
+      /**
+       * DisplayView 事实回填（2026-12）：**独立于下面维护的 24 小时闸**。
+       *
+       * 老库升级后的第一次启动就该把缺行会话补成可证明的三态；如果只挂在
+       * `runDatabaseMaintenance` 里，用户 24 小时内第二次启动就永远等不到回填。
+       * `schedule...` **同步返回**、每轮有界（50 个）、按缺行集合天然续跑，
+       * 单个会话失败只留日志 —— 正确性仍由读路径自己的"unknown 扫一次"兜底。
+       */
+      void scheduleDisplayStateBackfill({ maxSessions: 50 });
       void (async () => {
         try {
           /**
@@ -3048,36 +3062,48 @@ flushStreamBuffer(); // flush all on unmount
      * 现在这些路径统一走 `reportPersistFailure` → 这里变成**一次性可见提示**
      * （同一区域只提示第一次，随后只累计次数，避免磁盘满时刷屏）。
      */
-    const reportedPersistAreas = new Set<string>();
-    const onPersistFail = (ev: Event) => {
+    const reportedPersistAreas = new Map<string, string>();
+    /** 关掉之后已经复发提示过一次的指纹（等 quiet-log 的下一个窗口再放行） */
+    const resurfacedPersistKeys = new Set<string>();
+    const onPersistFail = async (ev: Event) => {
       const detail = (ev as CustomEvent).detail as
-        | { area?: string; message?: string; count?: number; kind?: "persist" | "action" | "advisory"; consequence?: string; title?: string }
+        | { area?: string; message?: string; count?: number; kind?: "persist" | "action" | "advisory"; consequence?: string; title?: string; fingerprint?: string; notify?: boolean }
         | undefined;
       const area = detail?.area || "unknown";
-      if (reportedPersistAreas.has(area)) return; // 同一区域只提示一次
-      reportedPersistAreas.add(area);
+      /** quiet-log 判定：notify === false ⇒ 只进 JSONL（窗口内重复 / 不可操作） */
+      const suppressed = detail?.notify === false;
+      const visibleAreas = new Set(useAppStore.getState().persistAlerts.map((a) => a.area));
+      const decision = decidePersistAlertPresentation({
+        ...(suppressed ? { notify: false } : detail?.notify === true ? { notify: true } : {}),
+        ...(detail?.fingerprint ? { fingerprint: detail.fingerprint } : {}),
+        area,
+        visibleAreas,
+        surfaced: new Set(reportedPersistAreas.keys()),
+        resurfaced: resurfacedPersistKeys,
+      });
       /**
-       * ## 注意： 第 47 轮补（UI/UX 审计 P1）：改走**常驻提示通道**，不再塞进引导队列
+       * ## P0-2：去重不再是"终身一次"
        *
-       * 原来这里是 `addGuidanceMessage(...)`，而那条队列在界面上唯一的渲染点带着
-       * `isSessionStreaming` 前置条件 → **用户空闲时（大多数写失败发生的时刻）
-       * 界面什么都不显示**；而流式期间它又被渲染成一条"待接收引导"，其主按钮会
-       * **中断正在生成的回复**（这条告警从来没进过引导队列，点下去只是打断回答）。
-       *
-       * 现在走 `addPersistAlert`：与流式状态无关、常驻可关闭、同区域累计次数。
-       *
-       * ## 第 48 轮：文案拼装抽到 `composePersistAlertText`（纯函数）
-       *
-       * 原因见该函数的注释：原来这段拼装写在这里，于是"横幅上到底印了什么"
-       * 只能靠真机肉眼核验 —— 而真机核验抓到的正是**后果那句与真实情况矛盾**
-       * （插件开关的介质对账已经把值恢复进 DB 了，横幅却说"重启应用后会丢失"）。
-       * 抽出来之后文案本身可以被用例钉住。
+       * - `renew`：横幅还在 ⇒ 只更新计数（同一错误 100 次不会叠 100 条）；
+       * - `surface`：关掉/撤回之后**下一次复发**允许重新出现一次；
+       * - `drop`：从没提示过且窗口内/不可操作 ⇒ 只留日志。
        */
+      if (decision.decision === "drop") return;
+      if (decision.markResurfaced) resurfacedPersistKeys.add(decision.key);
+      else if (!suppressed) resurfacedPersistKeys.delete(decision.key);
+      reportedPersistAreas.set(decision.key, area);
+      /**
+       * 日志落点可能还没解析出来（首条错误常发生在端口/目录就绪之前）——
+       * 横幅必须显示**最终会写到哪**，而不是"（尚未生成）"。
+       */
+      const logPath = await resolveQuietStorageLogPath();
       useAppStore.getState().addPersistAlert({
         area,
         // 第 88 轮：`advisory` 必须原样透传 —— 原来这里把任何非 action 都折成 persist，
         // 于是"自检发现"在界面上被渲染成"数据保存失败"（失败色的横幅 + 失败语气）。
         kind: detail?.kind === "action" ? "action" : detail?.kind === "advisory" ? "advisory" : "persist",
+        // 日志位置进**折叠详情**：用户能找到，又不占版面（同类错误在日志里只有 1 行聚合）
+        detail: `日志：${logPath ?? "（尚未生成）"}（同类错误只记 1 行聚合，带累计次数）`,
         message: composePersistAlertText({
           area,
           message: detail?.message || "未知原因",
@@ -3110,7 +3136,14 @@ flushStreamBuffer(); // flush all on unmount
     const onPersistWithdrawn = (ev: Event) => {
       const area = ((ev as CustomEvent).detail as { area?: string } | undefined)?.area;
       if (!area) return;
-      reportedPersistAreas.delete(area);
+      // 去重键现在是指纹 ⇒ 按「值里的区域」反查删除（同时兼容旧的无指纹键）
+      for (const [key, keyArea] of reportedPersistAreas) {
+        if (keyArea === area || key === area) {
+          reportedPersistAreas.delete(key);
+          // 撤回 = 上次失败已恢复：之后再发生应当允许重新提示一次
+          resurfacedPersistKeys.delete(key);
+        }
+      }
       useAppStore.getState().withdrawPersistAlert(area);
     };
     let unlistenPersistWithdrawn: (() => void) | undefined;
@@ -3119,12 +3152,15 @@ flushStreamBuffer(); // flush all on unmount
 
     // 第 84 波：会话创建写库失败（store.createSession 上报）——
     // 该会话只存在于内存，重启后整段对话会消失，必须当场提示而不是静默。
-    const onSessionPersistFail = (ev: Event) => {
+    const onSessionPersistFail = async (ev: Event) => {
       const detail = (ev as CustomEvent).detail as { sessionId?: string; error?: string } | undefined;
+      // P0-7：横幅里的日志落点必须是"最终会写到哪"（首条告警常在目录就绪之前）
+      const logPath = await resolveQuietStorageLogPath();
       // 第 47 轮补：同样走常驻提示通道（原来塞进引导队列 → 空闲时不可见）
       useAppStore.getState().addPersistAlert({
         area: "session.create",
         kind: "persist",
+        detail: `日志：${logPath ?? "（尚未生成）"}（同类错误只记 1 行聚合，带累计次数）`,
         message:
           `新建的会话无法写入数据库：${detail?.error || "未知原因"}。` +
           `这段对话目前只存在于内存中，重启应用后会丢失；请先复制重要内容，并检查磁盘空间/数据库文件占用。`,
@@ -3168,9 +3204,11 @@ flushStreamBuffer(); // flush all on unmount
       }
       // 第 47 轮补：这是最严重的一条告警（存储引擎没起来），原来塞进引导队列 →
       // 空闲时**完全不可见**。改走常驻提示通道（与流式状态无关、必须被看到）。
+      const logPath = await resolveQuietStorageLogPath();
       useAppStore.getState().addPersistAlert({
         area: "storage.unavailable",
         kind: "persist",
+        detail: `日志：${logPath ?? "（尚未生成）"}（同类错误只记 1 行聚合，带累计次数）`,
         message:
           `存储引擎未启动，本次写入不会保存（原因：${detail?.reason || "未知"}）。` +
           (rescuePath ? `当前会话已抢救到：${rescuePath}。` : "") +
@@ -3214,6 +3252,20 @@ flushStreamBuffer(); // flush all on unmount
 
   useEffect(() => {
     if (currentSession) {
+      /**
+       * 存储失败日志的落点：**项目里的 `.codem/logs/`**（跟随当前项目/会话）。
+       *
+       * 为什么放在这里：`quiet-log.ts` 是 core 层模块，不能 import React store
+       * （`store.ts` 反过来 import 它 —— 会成环）。所以由界面在"当前会话/项目变化"时
+       * 把上下文注入进去；没有项目时它自己退回 appData。
+       */
+      setQuietStorageLogContext({
+        sessionId: currentSession.id,
+        // 显式给空串（不是省略）：切换项目/回到全局会话必须**作废旧落点**，
+        // 否则日志会继续写进上一个（甚至已关闭的）项目。
+        workspacePath: currentProject?.path || "",
+        projectName: currentProject?.name || "",
+      });
       /**
        * 切走之前把**上一份列表**落库（第 45 轮 P0-I1）。
        *
@@ -3261,6 +3313,12 @@ flushStreamBuffer(); // flush all on unmount
           domainEnsureLoaded("goal_contracts", resumeGoalIfAny);
         })
         .catch(() => undefined);
+    } else {
+      /**
+       * P0-3：项目/会话关闭 ⇒ **清空**日志上下文。
+       * 合并式 set 会让旧工作区一直留着，日志继续写进已经关掉的项目。
+       */
+      clearQuietStorageLogContext();
     }
   }, [currentProject?.id, currentSession?.id]);
 

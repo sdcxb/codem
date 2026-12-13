@@ -117,6 +117,47 @@ pub fn ensure_message_log_durable(conn: &Connection) -> DbResult<()> {
     .map_err(DbError::from)
 }
 
+/// 会话级显示视图事实表（2026-12：DisplayView 的「有没有换过段」不再每次扫时间线）。
+///
+/// ## 契约（审计后的最终形状）
+///
+/// - `session_display_fact(session_id PK, has_switch, verified_through_ts,
+///   verified_through_id, updated_at)`：**缺行 = unknown**（老库天然如此，没有列迁移）；
+///   `has_switch=1` 只能由换段路径写（写 marker **之前**）；`has_switch=0` 必须带
+///   扫描时刻**最新消息**的 `(timestamp,id)` token —— 读侧只信「当前最新 ≤ token」的 no。
+///   token 缺省（NULL）只允许空会话（没有消息就没有 switch）。
+/// - `session_display_epoch(session_id PK, epoch_json, updated_at)`：最新 compact epoch
+///   的元数据缓存（点 5）。只记 switch 三态不够：有 compact 的会话仍要知道最新
+///   marker/cutoff 才能算投影，否则"已知 no"还得扫时间线找 marker。
+///
+/// ## 为什么不是给 `sessions` 加列
+///
+/// 1. 老库行必须保持 **unknown**；给列一个 DEFAULT 0 就是把"未知"写成"没有"，
+///    而把 yes 误判成 no 会**静默丢掉换段前的旧段**（D11 的原始缺陷形态）。
+/// 2. 不重写每一行会话（拆分形态下 `sessions` 是主库热表）。
+///
+/// ## 删除
+///
+/// 两张表都对 `sessions(id)` 外键 `ON DELETE CASCADE`：删会话时状态一起消失；
+/// 扫描途中的会话被删除后，回写会因外键失败而**不会复活**状态行。
+pub fn ensure_session_display_state(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_display_fact (\
+           session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, \
+           has_switch INTEGER NOT NULL, \
+           verified_through_ts INTEGER, \
+           verified_through_id TEXT, \
+           updated_at INTEGER NOT NULL\
+         );\
+         CREATE TABLE IF NOT EXISTS session_display_epoch (\
+           session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, \
+           epoch_json TEXT NOT NULL, \
+           updated_at INTEGER NOT NULL\
+         );",
+    )
+    .map_err(DbError::from)
+}
+
 /// 应用 schema + 迁移（幂等；与渲染侧 `initDatabase()` 的 schema 部分等价）
 ///
 /// `create_session_fts`：
@@ -184,6 +225,9 @@ pub fn apply(conn: &Connection, create_session_fts: bool) -> DbResult<SchemaRepo
      * 索引里仅存的行删掉。回填/追加成功后会逐批补标记。
      */
     ensure_message_log_durable(conn)?;
+
+    // 会话级显示视图事实（2026-12）：独立表 + 缺行 = unknown，老库不需要列迁移
+    ensure_session_display_state(conn)?;
 
     // 迁移：逐条执行，容忍"列已存在"（与渲染侧的 try/catch 等价）
     let migrations: Vec<String> = serde_json::from_str(MIGRATIONS_JSON)

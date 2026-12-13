@@ -26,7 +26,8 @@
  */
 
 import { getStoragePort, hasStoragePort } from "./port";
-import { reportPersistFailure, type PersistFailureOptions } from "./persist-failure";
+import { reportPersistFailure, writeLostError, type PersistFailureOptions } from "./persist-failure";
+import { StorageError } from "./quiet-log";
 import { recordWrite } from "./write-audit";
 import { notifyDomainWrite } from "./domain-write-events";
 
@@ -422,7 +423,8 @@ function sweepDeferQueue(now = Date.now(), onlyTable?: string): number {
     deferredExpired++;
     reportPersistFailure(
       item.scope,
-      new Error(
+      new StorageError(
+        "WRITE_LOST",
         `表 ${item.table} 在 ${DEFER_STALE_MS} ms 内未就绪，本次写放弃（已排队 ${now - item.at} ms）`,
       ),
       item.note,
@@ -475,7 +477,8 @@ function deferWrite(item: Omit<DeferredWrite, "seq" | "at">): boolean {
     deferredDropped++;
     reportPersistFailure(
       item.scope,
-      new Error(
+      new StorageError(
+        "WRITE_LOST",
         `域写队列已满（单表上限 ${DEFER_MAX_PER_TABLE} 条 / 全局上限 ${DEFER_MAX} 条，` +
           `表 ${item.table} 已排队 ${mine} 条），本次写被丢弃：${item.table}`,
       ),
@@ -862,11 +865,7 @@ export function shouldFallbackToLegacy(): boolean {
 
 function writeShouldFallBackToLegacy(scope: string, note: string): boolean {
   if (shouldFallbackToLegacy()) return true;
-  reportPersistFailure(
-    scope,
-    new Error("端口已注册但该域镜像未接手（未就绪 / 未镜像 / 被逐出）"),
-    note,
-  );
+  reportPersistFailure(scope, writeLostError(), note);
   return false;
 }
 
@@ -914,9 +913,27 @@ export function reportWriteNotAccepted(
    */
   options?: PersistFailureOptions,
 ): void {
+  /**
+   * ## P0-1：这里**不是**"稍后会重试"，而是**写丢失**
+   *
+   * 走到这个函数的唯一前提是 `domainWrite` / `domainDelete` 返回了 `false`
+   * （调用方形状：`if (domainWrite(...)) return; reportWriteNotAccepted(...)`）。
+   * 而 `domainWrite` 只在"没接手"时返回 false：
+   * - 端口未注册，或
+   * - 该表镜像没就绪**且不在加载中**（超上限被拒 / 加载失败 / 被逐出）。
+   *
+   * 两种都**不会**再重放 —— 镜像加载中会排队并返回 `true`（那条路不会到这里）。
+   * 所以这条失败必须让用户看见（一次、窗口内去重），并带稳定 `WRITE_LOST` 码；
+   * 旧实现把它归成 `MIRROR_NOT_READY` 并抑制，等于把**真的数据丢失**藏起来。
+   */
   reportPersistFailure(
     scope,
-    new Error("端口已注册但该域镜像未接手（未就绪 / 未镜像 / 被逐出）"),
+    new StorageError(
+      "WRITE_LOST",
+      domainPortRegistered()
+        ? "写入未被接受且不会重试（该域镜像未接手：未就绪 / 已达上限 / 被逐出）"
+        : "写入未被接受且不会重试（本进程没有可用的存储端口，本次改动未保存）",
+    ),
     note,
     options,
   );

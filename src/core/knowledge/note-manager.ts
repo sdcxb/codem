@@ -18,7 +18,7 @@ import {
   getNoteLinks,
 } from './storage';
 import type { Note, NoteLink } from './types';
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import { domainDeleteWhere } from "../storage/domain-store";
 
 /** `note_links` 表名（与 knowledge/storage.ts 里的常量保持一致） */
@@ -249,7 +249,7 @@ function deleteNoteLinksBySource(noteId: string): void {
      */
     reportPersistFailure(
       "noteManager.deleteNoteLinksBySource",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "旧出链未清除，笔记链接可能出现重复",
     );
   } catch (e) {

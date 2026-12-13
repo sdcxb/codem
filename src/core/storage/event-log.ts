@@ -32,7 +32,7 @@
 
 import { isSessionDeleted } from "./session-tombstones";
 import { getStoragePort, hasStoragePort } from "./port";
-import { reportAdvisory, reportPersistFailure } from "./persist-failure";
+import { reportAdvisory, reportPersistFailure, writeLostError } from "./persist-failure";
 
 // ========== 迁移期：事件镜像分流（P3 第 4 段） ==========
 //
@@ -405,7 +405,7 @@ export class EventLog {
      */
     reportPersistFailure(
       "eventLog.append",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "事件未写入（端口侧事件通道不可用）",
     );
     const timestamp = Date.now();
@@ -490,7 +490,7 @@ export class EventLog {
      */
     reportPersistFailure(
       "eventLog.appendBatch",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "批量事件未写入（端口侧事件通道不可用）",
     );
     const timestamp = Date.now();
@@ -793,7 +793,7 @@ export class EventLog {
      */
     reportPersistFailure(
       "eventLog.compact",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "事件压缩未落库（端口侧事件通道不可用）",
     );
     return { removedEvents: 0, snapshotSeq: anchorEvent.seq };
@@ -1046,7 +1046,7 @@ export class EventLog {
      */
     reportPersistFailure(
       "eventLog.deleteAllForSession",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "会话事件未删除",
     );
   }
@@ -1081,7 +1081,7 @@ export class EventLog {
     if (!srcOk || !dstPort) {
       reportPersistFailure(
         "eventLog.forkSession",
-        new Error("端口未接手（该域镜像未注册或未就绪）"),
+        writeLostError(),
         "会话事件未复制（fork 未生效）",
       );
       return 0;

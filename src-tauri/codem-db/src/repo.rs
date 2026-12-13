@@ -4150,6 +4150,328 @@ pub fn sessions_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     Ok(out)
 }
 
+// ========== 会话级显示视图事实（2026-12：三态 has_switch + verified token + epoch 缓存） ==========
+//
+// 契约见 `schema::ensure_session_display_state`：
+// - **缺行 = unknown**；`has_switch=1` 只能由换段路径在写 marker 之前写；
+// - `has_switch=0` 必须带扫描时最新消息的 `(ts,id)` token，读侧只信「当前最新 ≤ token」；
+// - `session_display_epoch` 缓存最新 epoch 元数据（点 5：有 compact 的会话仍要 marker/cutoff）。
+//
+// ## 单调保护（不是优化，是数据安全）
+//
+// 1. `yes` 永不被 `no`/`unknown` 覆盖（并发扫完写 no 晚于换段写 yes 时，yes 必须赢）；
+// 2. token 只增：新的 `(ts,id)` 更旧时不覆盖旧 token（旧 token 覆盖的是更小范围）；
+// 3. epoch 只在「不更旧」时覆盖，且 switch 的 epoch 不能被更晚的 compact 盖掉。
+
+fn display_switch_to_text(v: i64) -> &'static str {
+    if v == 1 { "yes" } else if v == 0 { "no" } else { "unknown" }
+}
+
+/// `has_switch` 参数：只接受三态字符串；缺失/id null = 不改
+fn display_switch_from_param(p: &Value) -> DbResult<Option<i64>> {
+    let Some(raw) = p.get("has_switch") else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let text = raw
+        .as_str()
+        .ok_or_else(|| DbError::invalid("has_switch", "必须是 \"unknown\" / \"no\" / \"yes\""))?;
+    match text {
+        "unknown" => Ok(Some(-1)),
+        "no" => Ok(Some(0)),
+        "yes" => Ok(Some(1)),
+        other => Err(DbError::invalid(
+            "has_switch",
+            &format!("只接受 unknown / no / yes，收到 {other}"),
+        )),
+    }
+}
+
+fn json_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f.floor() as i64))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn epoch_rank(v: &Value) -> (i64, i64) {
+    (json_i64(v.get("createdAt")), json_i64(v.get("seq")))
+}
+
+fn epoch_is_newer(candidate: &Value, current: &Value) -> bool {
+    let (c_created, c_seq) = epoch_rank(candidate);
+    let (o_created, o_seq) = epoch_rank(current);
+    c_created > o_created || (c_created == o_created && c_seq >= o_seq)
+}
+
+/// `(ts,id)` token 的「候选是否不早于当前」。`None` 表示"当前无 token"。
+fn token_is_newer(cand_ts: Option<i64>, cand_id: Option<&str>, cur_ts: Option<i64>, cur_id: Option<&str>) -> bool {
+    let (Some(c_ts), Some(c_id)) = (cand_ts, cand_id) else { return false };
+    match (cur_ts, cur_id) {
+        (Some(o_ts), Some(o_id)) => c_ts > o_ts || (c_ts == o_ts && c_id >= o_id),
+        _ => true,
+    }
+}
+
+fn read_fact(tx: &rusqlite::Connection, session_id: &str) -> DbResult<Option<(i64, Option<i64>, Option<String>)>> {
+    tx.query_row(
+        "SELECT has_switch, verified_through_ts, verified_through_id \
+           FROM session_display_fact WHERE session_id = ?1",
+        params![session_id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?)),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn read_epoch(tx: &rusqlite::Connection, session_id: &str) -> DbResult<Option<Value>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT epoch_json FROM session_display_epoch WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    Ok(raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+}
+
+pub fn display_state_get(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    engine.with_conn(|conn| {
+        let fact = read_fact(conn, &session_id)?;
+        let epoch = read_epoch(conn, &session_id)?;
+        let present = fact.is_some();
+        let (switch, ts, id) = match fact {
+            None => (-1, None, None),
+            Some((v, t, i)) => (v, t, i),
+        };
+        /*
+         * epoch 自证：缓存里的 epoch 是 switch 时，**即便事实表缺失/陈旧也报 yes**。
+         * 方向永远允许偏向「多看到」：宁可读完整时间线，也不静默藏旧段。
+         */
+        let switch = if epoch.as_ref().and_then(|e| e.get("kind")).and_then(|k| k.as_str()) == Some("switch") {
+            1
+        } else {
+            switch
+        };
+        Ok(json!({
+            "session_id": session_id,
+            "present": present,
+            "has_switch": display_switch_to_text(switch),
+            "verified_through_ts": ts,
+            "verified_through_id": id,
+            "latest_epoch": epoch.unwrap_or(Value::Null),
+        }))
+    })
+}
+
+/// 写状态（幂等）。参数：
+/// - `session_id`（必填）
+/// - `has_switch`：`"no"` / `"yes"` / `"unknown"`（可选；`unknown` = 删除事实行）
+/// - `verified_through_ts` / `verified_through_id`（可选；**写 no 时必需**，否则拒绝）
+/// - `latest_epoch`（可选；对象写入 epoch 缓存，`null` 清空，缺省不改）
+pub fn display_state_set(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let requested = display_switch_from_param(p)?;
+    let ts_param = opt_i64(p, "verified_through_ts")?;
+    let id_param = opt_text(p, "verified_through_id")?;
+    let epoch_param = p.get("latest_epoch");
+    let epoch_given = epoch_param.is_some();
+    let epoch_value: Option<Value> = match epoch_param {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(v @ Value::Object(_)) => Some(v.clone()),
+        Some(_) => return Err(DbError::invalid("latest_epoch", "必须是 JSON 对象或 null")),
+    };
+    let now = now_ms();
+    engine.write_tx(|tx| {
+        let fact = read_fact(tx, &session_id)?;
+        let (old_switch, old_ts, old_id) = match &fact {
+            None => (-1, None, None),
+            Some((v, t, i)) => (*v, *t, i.clone()),
+        };
+        let old_epoch = read_epoch(tx, &session_id)?;
+
+        // ① has_switch：显式请求优先，但 yes 不可降级
+        let mut next_switch = match requested {
+            Some(v) => v,
+            None => old_switch,
+        };
+        if old_switch == 1 && next_switch != 1 {
+            next_switch = 1;
+        }
+        if epoch_value
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(|k| k.as_str())
+            == Some("switch")
+        {
+            next_switch = 1;
+        }
+
+        // ② verified token：no 必须带 token（空会话允许 null token）；yes 不关心
+        let mut next_ts = old_ts;
+        let mut next_id = old_id.clone();
+        if let (Some(t), Some(i)) = (ts_param, id_param.as_deref()) {
+            if token_is_newer(Some(t), Some(i), old_ts, old_id.as_deref()) {
+                next_ts = Some(t);
+                next_id = Some(i.to_string());
+            }
+        }
+        if requested == Some(0) || next_switch == 0 {
+            /*
+             * 写 no 的契约：必须带扫描时刻的最新消息 token。空会话（扫描时一条消息都没有）
+             * 用 NULL token 表示「没有消息可被 switch 标记」，读侧只在 total=0 时信它。
+             *
+             * 「非空会话缺 token」必须拒绝：没有 token 的 no 无法在后续读里证明
+             * 「扫描期间没换过段」—— 那正是会静默藏掉旧段的形态（审计点 3）。
+             */
+            if ts_param.is_some() != id_param.is_some() {
+                return Err(DbError::invalid(
+                    "verified_through",
+                    "verified_through_ts 与 verified_through_id 必须同时提供",
+                ));
+            }
+            if requested == Some(0) && ts_param.is_none() {
+                let has_messages: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
+                        params![session_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .map_err(DbError::from)?;
+                if has_messages {
+                    return Err(DbError::invalid(
+                        "verified_through",
+                        "非空会话写 no 必须带 verified_through_ts / verified_through_id（扫描时刻最新消息）",
+                    ));
+                }
+            }
+        }
+
+        // ③ epoch：显式 null 清空；对象只在「不更旧」时覆盖，switch 不被 compact 盖
+        let next_epoch: Option<Value> = match epoch_value {
+            None => old_epoch,
+            Some(Value::Null) => None,
+            Some(candidate) => match old_epoch {
+                None => Some(candidate),
+                Some(current) => {
+                    let cur_switch = current.get("kind").and_then(|k| k.as_str()) == Some("switch");
+                    let cand_switch = candidate.get("kind").and_then(|k| k.as_str()) == Some("switch");
+                    if !cand_switch && cur_switch {
+                        Some(current)
+                    } else if epoch_is_newer(&candidate, &current) {
+                        Some(candidate)
+                    } else {
+                        Some(current)
+                    }
+                }
+            },
+        };
+
+        if next_switch == -1 {
+            // unknown = 删行（缺行 = unknown 是唯一权威表示）
+            tx.execute("DELETE FROM session_display_fact WHERE session_id = ?1", params![session_id])
+                .map_err(DbError::from)?;
+        } else {
+            tx.execute(
+                "INSERT INTO session_display_fact \
+                   (session_id, has_switch, verified_through_ts, verified_through_id, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(session_id) DO UPDATE SET has_switch = excluded.has_switch, \
+                   verified_through_ts = excluded.verified_through_ts, \
+                   verified_through_id = excluded.verified_through_id, updated_at = excluded.updated_at",
+                params![session_id, next_switch, next_ts, next_id, now],
+            )
+            .map_err(DbError::from)?;
+        }
+        let has_epoch = next_epoch.is_some();
+        match next_epoch {
+            Some(epoch) => {
+                tx.execute(
+                    "INSERT INTO session_display_epoch (session_id, epoch_json, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(session_id) DO UPDATE SET epoch_json = excluded.epoch_json, updated_at = excluded.updated_at",
+                    params![session_id, epoch.to_string(), now],
+                )
+                .map_err(DbError::from)?;
+            }
+            None => {
+                tx.execute("DELETE FROM session_display_epoch WHERE session_id = ?1", params![session_id])
+                    .map_err(DbError::from)?;
+            }
+        }
+        Ok(json!({
+            "written": 1,
+            "session_id": session_id,
+            "has_switch": display_switch_to_text(next_switch),
+            "verified_through_ts": next_ts,
+            "verified_through_id": next_id,
+            "has_epoch": has_epoch,
+            "epoch_given": epoch_given,
+        }))
+    })
+}
+
+/// 列出「switch 事实仍未解析」的会话（老库 / 后台回填用）。缺行即 unknown。
+pub fn display_state_list_unknown(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let limit = limit_of(p)?;
+    let offset = offset_of(p)?;
+    engine.with_conn(|conn| {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions s \
+                   LEFT JOIN session_display_fact f ON f.session_id = s.id \
+                  WHERE f.session_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.last_message_at FROM sessions s \
+                   LEFT JOIN session_display_fact f ON f.session_id = s.id \
+                  WHERE f.session_id IS NULL \
+                  ORDER BY s.last_message_at DESC, s.id ASC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params![(limit + 1) as i64, offset as i64], |r| {
+                Ok(json!({
+                    "session_id": r.get::<_, String>(0)?,
+                    "last_message_at": r.get::<_, Option<i64>>(1)?,
+                }))
+            })
+            .map_err(DbError::from)?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r.map_err(DbError::from)?);
+        }
+        let mut out = serde_json::to_value(paged(items, limit, offset))
+            .map_err(|e| DbError::other(e.to_string()))?;
+        if let Value::Object(ref mut map) = out {
+            map.insert("total".to_string(), json!(total));
+            map.insert("offset".to_string(), json!(offset));
+        }
+        Ok(out)
+    })
+}
+
+/// 回到 unknown（重建索引 / 日志与索引可能分叉之后调用）：删两行。
+pub fn display_state_reset(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    engine.write_tx(|tx| {
+        tx.execute("DELETE FROM session_display_fact WHERE session_id = ?1", params![session_id])
+            .map_err(DbError::from)?;
+        tx.execute("DELETE FROM session_display_epoch WHERE session_id = ?1", params![session_id])
+            .map_err(DbError::from)?;
+        Ok(json!({ "reset": 1, "session_id": session_id }))
+    })
+}
 pub fn projects_delete(engine: &Engine, p: &Value) -> DbResult<Value> {
     let id = req_text(p, "id")?;
     if id.is_empty() {

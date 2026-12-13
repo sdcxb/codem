@@ -1,4 +1,4 @@
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 import { domainDelete, domainPort, domainReadMany, domainReadOne, domainWrite } from "./domain-store";
 
 // ========== 迁移期分流（P3 第 11/12 段） ==========
@@ -122,7 +122,7 @@ export function createAccount(account: Account): void {
    */
   reportPersistFailure(
     "account.save",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "账号未保存，重启后会恢复",
   );
 }
@@ -143,7 +143,7 @@ export function updateAccount(id: string, update: Partial<Account>): void {
    */
   reportPersistFailure(
     "account.update",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "账号未更新，重启后会恢复",
   );
 }
@@ -153,7 +153,7 @@ export function deleteAccount(id: string): void {
   // **旧库删除已删除**（L4 第 18 轮）：端口没接手时如实上报，绝不静默当成删成功
   reportPersistFailure(
     "account.delete",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "账号未删除，重启后会恢复",
   );
 }
@@ -182,7 +182,7 @@ export function setActiveAccount(id: string): void {
   }
   reportPersistFailure(
     "account.activate",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "当前账号未切换，重启后会恢复",
   );
 }

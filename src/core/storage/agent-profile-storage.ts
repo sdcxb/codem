@@ -5,7 +5,7 @@
  * Independent from v2_sessions.messages JSON — not affected by compaction.
  */
 
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 import { safeJsonParse } from "../utils/safe-json";
 import { domainDelete, domainReadMany, domainReadOne, domainWrite } from "./domain-store";
 
@@ -69,7 +69,7 @@ export const AgentProfileStorage = {
      */
     reportPersistFailure(
       "agentProfile.create",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "智能体画像未保存",
     );
     return created;
@@ -114,7 +114,7 @@ export const AgentProfileStorage = {
     // B 态：原来静默 return = 调用方以为更新成功（假成功）。L4 收尾后一律如实上报。
     reportPersistFailure(
       "agentProfile.update",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "智能体画像未更新",
     );
   },
@@ -124,7 +124,7 @@ export const AgentProfileStorage = {
     // 删除静默失败 = 数据不一致（画像"看着还在"或"以为删了其实没删"）→ 如实上报
     reportPersistFailure(
       "agentProfile.delete",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "智能体画像未删除",
     );
   },

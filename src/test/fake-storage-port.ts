@@ -2205,6 +2205,140 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
         } as unknown as T;
       }
       /**
+       * 会话级 DisplayView 事实（2026-12）：与 `repo.rs::display_state_*` 逐条对齐。
+       *
+       * - 缺行 = unknown（**不是** no）；
+       * - `has_switch=0` 必须带 `(verified_through_ts, verified_through_id)` token；
+       * - `has_switch=1` 不可降级；epoch 只在"不更旧"时覆盖；
+       * - 写之前会话必须存在（模拟外键：删掉的会话不会被扫描回写复活）。
+       */
+      if (command === "display_state.get") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: display_state.get 缺少 session_id");
+        const fact = table("session_display_fact").find((r) => String(r.session_id) === sid);
+        const epochRow = table("session_display_epoch").find((r) => String(r.session_id) === sid);
+        const epoch = epochRow?.epoch_json ? JSON.parse(String(epochRow.epoch_json)) : null;
+        const switchText = epoch?.kind === "switch"
+          ? "yes"
+          : fact
+            ? Number(fact.has_switch) === 1
+              ? "yes"
+              : Number(fact.has_switch) === 0
+                ? "no"
+                : "unknown"
+            : "unknown";
+        return {
+          session_id: sid,
+          present: Boolean(fact),
+          has_switch: switchText,
+          verified_through_ts: fact?.verified_through_ts ?? null,
+          verified_through_id: fact?.verified_through_id ?? null,
+          latest_epoch: epoch,
+        } as unknown as T;
+      }
+      if (command === "display_state.set") {
+        persist(command, params);
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: display_state.set 缺少 session_id");
+        const sessions = table("sessions");
+        if (!sessions.some((r) => String(r.id) === sid)) {
+          throw new Error(`fake-port: display_state.set 的会话 ${sid} 不存在（外键拒绝）`);
+        }
+        const rawSwitch = params?.has_switch;
+        if (rawSwitch !== undefined && rawSwitch !== null) {
+          if (rawSwitch !== "unknown" && rawSwitch !== "no" && rawSwitch !== "yes") {
+            throw new Error(`fake-port: has_switch 非法值 ${String(rawSwitch)}`);
+          }
+        }
+        const ts = params?.verified_through_ts;
+        const id = params?.verified_through_id;
+        if ((ts === undefined) !== (id === undefined)) {
+          throw new Error("fake-port: verified_through_ts / verified_through_id 必须同时提供");
+        }
+        const facts = table("session_display_fact");
+        const idx = facts.findIndex((r) => String(r.session_id) === sid);
+        const old = idx >= 0 ? facts[idx] : null;
+        const oldSwitch = old ? Number(old.has_switch) : -1;
+        let nextSwitch = rawSwitch === "yes" ? 1 : rawSwitch === "no" ? 0 : rawSwitch === "unknown" ? -1 : oldSwitch;
+        if (oldSwitch === 1 && nextSwitch !== 1) nextSwitch = 1;
+        const epochs = table("session_display_epoch");
+        const eidx = epochs.findIndex((r) => String(r.session_id) === sid);
+        let oldEpoch: Record<string, unknown> | null = null;
+        try {
+          oldEpoch = eidx >= 0 ? JSON.parse(String(epochs[eidx].epoch_json)) as Record<string, unknown> : null;
+        } catch {
+          oldEpoch = null;
+        }
+        const hasEpochParam = Object.prototype.hasOwnProperty.call(params ?? {}, "latest_epoch");
+        let epochValue: Record<string, unknown> | null = oldEpoch;
+        if (hasEpochParam) {
+          const raw = params?.latest_epoch;
+          if (raw === null) epochValue = null;
+          else if (raw && typeof raw === "object") epochValue = raw as Record<string, unknown>;
+          else throw new Error("fake-port: latest_epoch 必须是对象或 null");
+        }
+        if (epochValue?.kind === "switch") nextSwitch = 1;
+        if (nextSwitch === -1) {
+          if (idx >= 0) facts.splice(idx, 1);
+        } else {
+          const next = {
+            session_id: sid,
+            has_switch: nextSwitch,
+            verified_through_ts: ts ?? old?.verified_through_ts ?? null,
+            verified_through_id: id ?? old?.verified_through_id ?? null,
+            updated_at: Date.now(),
+          };
+          if (idx >= 0) facts[idx] = next; else facts.push(next);
+        }
+        /* epoch 只在"不更旧"时覆盖；switch 不被 compact 盖掉 */
+        if (hasEpochParam) {
+          let keepEpoch = epochValue;
+          if (epochValue && oldEpoch) {
+            const oldSwitchEpoch = oldEpoch.kind === "switch";
+            const newSwitchEpoch = epochValue.kind === "switch";
+            const rank = (e: Record<string, unknown>) => [Number(e.createdAt ?? 0), Number(e.seq ?? 0)] as const;
+            const [nc, ns] = rank(epochValue);
+            const [oc, os] = rank(oldEpoch);
+            if (!newSwitchEpoch && oldSwitchEpoch) keepEpoch = oldEpoch;
+            else if (!(nc > oc || (nc === oc && ns >= os))) keepEpoch = oldEpoch;
+          }
+          if (keepEpoch) {
+            const row = { session_id: sid, epoch_json: JSON.stringify(keepEpoch), updated_at: Date.now() };
+            if (eidx >= 0) epochs[eidx] = row; else epochs.push(row);
+          } else if (eidx >= 0) {
+            epochs.splice(eidx, 1);
+          }
+        }
+        return {
+          written: 1,
+          session_id: sid,
+          has_switch: nextSwitch === 1 ? "yes" : nextSwitch === 0 ? "no" : "unknown",
+        } as unknown as T;
+      }
+      if (command === "display_state.reset") {
+        persist(command, params);
+        const sid = String(params?.session_id ?? "");
+        const facts = table("session_display_fact");
+        const fi = facts.findIndex((r) => String(r.session_id) === sid);
+        if (fi >= 0) facts.splice(fi, 1);
+        const epochs = table("session_display_epoch");
+        const ei = epochs.findIndex((r) => String(r.session_id) === sid);
+        if (ei >= 0) epochs.splice(ei, 1);
+        return { reset: 1, session_id: sid } as unknown as T;
+      }
+      if (command === "display_state.list_unknown") {
+        const limit = Number(params?.limit ?? 100);
+        const offset = Number(params?.offset ?? 0);
+        const facts = table("session_display_fact");
+        const rows = table("sessions")
+          .filter((s) => !facts.some((f) => String(f.session_id) === String(s.id)))
+          .sort((a, b) => Number(b.last_message_at ?? 0) - Number(a.last_message_at ?? 0) || String(a.id).localeCompare(String(b.id)))
+          .slice(offset, offset + limit + 1)
+          .map((s) => ({ session_id: String(s.id), last_message_at: s.last_message_at ?? null }));
+        const hasMore = rows.length > limit;
+        return { items: rows.slice(0, limit), has_more: hasMore, total: rows.length, offset } as unknown as T;
+      }
+      /**
        * `sessions.upsert`（真引擎 `repo::sessions_upsert`，`bootstrap.ts` 的必需命令之一）。
        *
        * 为什么补它（R3）：索引重建改成**逐会话流式**之后，会话行缺失（空库恢复）

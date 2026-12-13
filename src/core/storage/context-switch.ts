@@ -31,6 +31,7 @@ import {
 } from "../context/context-view";
 import { buildSwitchHandoff, extractPathsFrom } from "../context/segment-switch";
 import { buildThreadNotesDigest, latestThreadNoteId } from "../context/thread-notes";
+import { markSessionSwitchFact } from "./display-state";
 
 export interface SegmentSwitchResult {
   switched: boolean;
@@ -181,6 +182,30 @@ export async function performSegmentSwitch(
     notesRef: latestThreadNoteId(sessionId),
   });
   if (!metadata) return { switched: false, reason: "epoch metadata rejected" };
+
+  /**
+   * ## 先写「换过段 = yes」，再写 marker（2026-12）
+   *
+   * 两次持久化不可能原子。如果先写 marker 再写 yes，崩溃窗口是：
+   * marker 已落盘、yes 没落盘，而库里原本是 `no` ⇒ 下次读按模型投影 ⇒ **旧段静默消失**。
+   * 反过来先写 yes 的窗口是：yes 已落盘、marker 没落盘 ⇒ 读完整时间线（多看到、不丢段）。
+   * 两个方向代价不对称，所以 yes 必须先落。
+   *
+   * - `unsupported`（旧引擎没有 display_state 命令）：读侧同样是 unknown ⇒ 扫描兜底，
+   *   不会误判成 no，**允许继续换段**；
+   * - `failed`：放弃写 marker（没有 marker 的 yes 只是"多看到"，写 marker 却可能留下
+   *   无法证明的 no）—— 让调用方重试，而不是制造一个可能丢段的窗口。
+   */
+  const switchEpoch = readContextEpochOf({
+    id: epochId,
+    metadata,
+  } as unknown as ContextEpochMessageLike);
+  if (switchEpoch) {
+    const state = await markSessionSwitchFact(sessionId, switchEpoch);
+    if (state === "failed") {
+      return { switched: false, reason: "display state write failed" };
+    }
+  }
 
   createMessage(
     { id: epochId, role: "user", content: handoff, timestamp: now - 1, status: "done", metadata },

@@ -100,6 +100,12 @@ pub const COMMANDS: &[&str] = &[
     "sessions.upsert",
     "sessions.list",
     "sessions.delete",
+    // 2026-12：会话级 DisplayView 事实（三态 has_switch + 最新 epoch 缓存）。
+    // 读路径据此避免「没有换段也要扫完整条时间线」；缺行/`unknown` 必须走一次扫描并回写。
+    "display_state.get",
+    "display_state.set",
+    "display_state.list_unknown",
+    "display_state.reset",
     "projects.upsert",
     "projects.list",
     "projects.delete",
@@ -281,6 +287,10 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "sessions.upsert" => repo::sessions_upsert(engine, params),
         "sessions.list" => repo::sessions_list(engine, params),
         "sessions.delete" => repo::sessions_delete(engine, params),
+        "display_state.get" => repo::display_state_get(engine, params),
+        "display_state.set" => repo::display_state_set(engine, params),
+        "display_state.list_unknown" => repo::display_state_list_unknown(engine, params),
+        "display_state.reset" => repo::display_state_reset(engine, params),
         "projects.upsert" => repo::projects_upsert(engine, params),
         "audit.recent" => audit_recent(engine, params),
         "audit.summary" => audit_summary(engine, params),

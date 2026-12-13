@@ -1,4 +1,4 @@
-import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, readSessionLogTail, forEachSessionMessageBatch, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, planBulkTrimMirrorMarks, type JsonlMessageRecord } from "./session-jsonl";
+import { appendSessionMessage, appendSessionDelta, consumeDeltaWriteFailure, appendMessageTombstone, readSessionMessages, readSessionLogTail, countSessionLogLiveMessages, flushSessionLogWrites, forEachSessionMessageBatch, hiddenFlagOf, trimmedFlagOf, isCompressedHidden, planBulkTrimMirrorMarks, isSessionLogVersionError, type JsonlMessageRecord } from "./session-jsonl";
 import {
   getCachedExternalContent,
   warmExternalContent,
@@ -28,6 +28,15 @@ import {
   type ContextEpoch,
   type ContextEpochMessageLike,
 } from "../context/context-view";
+import {
+  fetchPersistedSessionFacts,
+  noteSessionEpochWritten,
+  resetSessionDisplayFacts,
+  resolveSessionDisplayFacts,
+  tokenCovers,
+  listUnknownDisplaySessions,
+  type DisplayToken,
+} from "./display-state";
 
 /** `attachments` 表名（P5 第 2 段：外置附件预热也走端口） */
 const ATTACHMENT_TABLE = "attachments";
@@ -2084,8 +2093,14 @@ export interface DisplayViewPage extends MessagePage {
 /** 显示视图形态（内部）：决定分页走时间线还是模型投影 */
 interface DisplayViewShape {
   view: "timeline" | "model";
-  /** 显示视图元素数（时间线行数 / 投影后条数） */
-  total: number;
+  /**
+   * 显示视图元素数（时间线行数 / 投影后条数）。
+   *
+   * `null` = **本调用不需要**（懒算）：`listDisplayMessagesPage` 只读一页时，引擎那页
+   * 自带 `total`，不必为"总数"额外先探一页；需要 total 的调用方（分叉/下标换算）
+   * 自己走 `displayViewTotal` 补一次有界探测。这样"已知 no 的手机读"才是真的 1 页。
+   */
+  total: number | null;
   /** 模型投影的最新 epoch marker；null = 没有 epoch 或 cutoff fail-open */
   marker: Message | null;
   /** 模型投影的 cutoff 消息坐标（marker 存在时才有效） */
@@ -2097,6 +2112,20 @@ interface DisplayViewShape {
 
 /** 视图扫描的页大小 = 引擎硬上限；扫描只保留边界与 marker，不保留消息数组 */
 const DISPLAY_VIEW_SCAN_LIMIT = MAX_MESSAGE_PAGE_LIMIT;
+
+/**
+ * 已知 no + 缓存 epoch 时，量投影尾部**最多**读多少行（审计点 5）。
+ *
+ * 这条路径不需要再扫**时间线**（0 页），但它仍要从最新可见行往回找到 cutoff
+ * 才能算投影长度 —— 这是 **O(尾部)** 而不是 O(会话)。两道上界：
+ * 1. `epoch.keptCount`（写 epoch 时就知道保留了多少条）+ excluded + 2；
+ * 2. 旧数据没有 keptCount 时用这个硬上界；超过即 **fail-open 到完整可见集合**
+ *    （宁可多看到，也不拿错误的 cutoff 裁视图）。
+ *
+ * 所以对外**不能**宣称"有 epoch 的会话也是 0 页可见行扫描"：时间线扫描是 0 页，
+ * 可见行扫描是 `ceil(尾部/500)` 页且被上面两道界夹住（见 DF-EPOCH-BOUND 判据）。
+ */
+const DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS = 100_000;
 
 function messagePosCompare(
   a: { timestamp?: number; id?: string },
@@ -2118,33 +2147,113 @@ function pageCursorOf(message: { timestamp?: number; id?: string }): {
 }
 
 /**
- * 读出会话的 **DisplayView 形态**（有界分页，不物化整会话）。
+ * **索引-only 的 negative 结论与权威日志对账**（审计点：false-no 的窄窗口）。
  *
- * - 时间线逐页倒序扫描，遇到任意 `kind="switch"` epoch 即判定「完整时间线」；
- * - 没有 switch 时按 `createdAt / seq / 位置` 选出最新 epoch（与
- *   `listTimelineMessages` + `hasSwitchEpoch` 的语义同一份口径）；
- * - 最新 epoch 存在时再分页扫可见行，量出 cutoff 之后还有多少条（模型投影的尾部）；
- *   cutoff 找不到 = `applyContextCutoff` 的 fail-open ⇒ 投影就是完整可见行。
+ * 扫描读的是索引。若索引落后于日志（例如 marker 已追加进 JSONL、索引写失败），
+ * 单看索引会得出"没有 switch"——这个结论**不能落库**，否则按模型投影读会静默藏掉旧段。
+ *
+ * ## 为什么只读尾部 64 条不够（2026-12 复核的残余缺口）
+ *
+ * 只看尾部只能发现**刚写进日志、索引还没跟上**的 marker。一个**更早**的 switch marker
+ * （在尾部窗口之外）如果没进索引，尾部扫描既看不到 marker、最新 id 也可能完全一致 ⇒
+ * 旧实现会落 no ⇒ 静默丢段。所以 negative 结论变成"可落库"还必须有**全历史覆盖证明**：
+ *
+ * 1. 权威日志**可读且非空**（读不到 / 没有日志能力的主机沿用旧行为：索引是唯一可用源）；
+ * 2. 尾部最新 id 与索引最新 id 一致（否则索引已明显落后）；
+ * 3. 日志**活记录总数**与索引总行数一致（总数是"全历史被索引覆盖"的廉价充分证据；
+ *    不一致 ⇒ 索引可能漏了某条旧记录，含旧 marker ⇒ unknown，不落库）。
+ *
+ * 第 3 条意味着大会话首次解析要多扫一遍日志（只算 id / 不保留正文）；这是**一次**
+ * 的代价 —— 结论落库后不再重复。正确性 > 省一次扫描：宁可 unknown 重扫，也不落假 no。
  */
-async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewShape> {
+async function authoritativeDisplayDivergence(
+  sessionId: string,
+  indexNewest: DisplayToken | null,
+  indexTotal: number | null,
+): Promise<{ kind: "agree" } | { kind: "diverged" } | { kind: "switch"; epoch: ContextEpoch }> {
+  try {
+    await flushSessionLogWrites(sessionId);
+    /*
+     * 取日志路径本身失败 = 这个宿主**没有日志能力**（端口-only / 单测环境），索引是
+     * 唯一数据源 —— 沿用旧行为（agree）；否则会把这些会话永久钉在 unknown、
+     * 每次读都重扫。日志存在但**读失败**则是另一回事：不能证明覆盖 ⇒ 见下。
+     */
+    let tail: Awaited<ReturnType<typeof readSessionLogTail>>;
+    try {
+      tail = await readSessionLogTail(sessionId, { maxMessages: 64 });
+    } catch (e) {
+      if (isSessionLogVersionError(e)) return { kind: "diverged" };
+      return { kind: "agree" };
+    }
+    if (!tail.readable) return { kind: "diverged" }; // 存在但读不出：不能证明覆盖
+    const records = tail.messages;
+    for (const record of records) {
+      const epoch = readContextEpochOf(record as unknown as ContextEpochMessageLike);
+      if (epoch?.kind === "switch") return { kind: "switch", epoch };
+    }
+    if (records.length === 0) return { kind: "agree" }; // 空日志：没有可与索引对账的权威内容
+    const last = records[records.length - 1] as { id?: unknown };
+    const logNewestId = typeof last.id === "string" ? last.id : "";
+    if (!logNewestId) return { kind: "diverged" }; // 日志有内容但读不出版本坐标 ⇒ 无法证明
+    if (!indexNewest) return { kind: "diverged" }; // 日志有内容、索引一条都没有
+    if (logNewestId !== indexNewest.id) return { kind: "diverged" }; // 索引落后于日志
+
+    /*
+     * 全历史覆盖证明（见函数头）。索引总数拿不到 ⇒ 无法证明 ⇒ 不落 negative。
+     */
+    if (indexTotal === null || !Number.isFinite(indexTotal)) return { kind: "diverged" };
+    let logCount = tail.totalCount;
+    if (logCount === null) {
+      const full = await countSessionLogLiveMessages(sessionId);
+      if (!full.readable) return { kind: "diverged" };
+      logCount = full.count;
+    }
+    if (logCount !== Math.max(0, Math.floor(indexTotal))) return { kind: "diverged" };
+    return { kind: "agree" };
+  } catch {
+    /* 对账过程本身读失败：无法证明全历史覆盖 ⇒ 安全方向是 unknown（绝不落 no） */
+    return { kind: "diverged" };
+  }
+}
+
+/**
+ * 只在 `unknown` 时走一次的**时间线扫描**（有界分页，不物化整会话）。
+ *
+ * - 任意 `kind="switch"` ⇒ `{hasSwitch:"yes"}`；
+ * - 否则按 `createdAt / seq / 位置` 选最新 epoch（与 `listTimelineMessages` +
+ *   `hasSwitchEpoch` 同一份口径），并把它的**元数据**交回（供落库缓存）；
+ * - 结论为 no 时再与权威日志尾部对账：日志里有 switch ⇒ yes；索引明显落后 ⇒
+ *   `unverifiable`（调用方不落库）。
+ */
+async function scanTimelineForDisplayFacts(sessionId: string): Promise<{
+  hasSwitch: "no" | "yes";
+  latestEpoch: ContextEpoch | null;
+  newest: DisplayToken | null;
+  unverifiable?: boolean;
+}> {
   let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
-  let timelineTotal = 0;
-  let hasSwitch = false;
   let indexFromEnd = 0;
-  let best: { epoch: ContextEpoch; marker: Message; indexFromEnd: number } | null = null;
+  let best: { epoch: ContextEpoch; indexFromEnd: number } | null = null;
+  /** 扫描时**最新一条**消息的坐标（页内升序 ⇒ 第一页最后一行） */
+  let newest: DisplayToken | null = null;
+  /** 索引侧总行数（含 hidden/trimmed；与日志活记录总数对账用） */
+  let indexTotal: number | null = null;
 
   for (;;) {
     const page = await listTimelinePage(sessionId, { limit: DISPLAY_VIEW_SCAN_LIMIT, ...cursor });
-    if (!cursor) timelineTotal = page.total;
     const items = page.items;
+    if (!cursor && items.length > 0) {
+      const last = items[items.length - 1];
+      newest = { timestamp: Number(last.timestamp ?? 0), id: String(last.id) };
+      indexTotal = Number.isFinite(page.total) ? Number(page.total) : null;
+    }
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const message = items[i];
       const epoch = readContextEpochOf(message as unknown as ContextEpochMessageLike);
       indexFromEnd += 1;
       if (!epoch) continue;
       if (epoch.kind === "switch") {
-        hasSwitch = true;
-        break;
+        return { hasSwitch: "yes", latestEpoch: epoch, newest };
       }
       const newer =
         !best ||
@@ -2153,17 +2262,143 @@ async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewSh
         (epoch.createdAt === best.epoch.createdAt &&
           epoch.seq === best.epoch.seq &&
           indexFromEnd < best.indexFromEnd);
-      if (newer) best = { epoch, marker: message, indexFromEnd };
+      if (newer) best = { epoch, indexFromEnd };
     }
-    if (hasSwitch) break;
     if (!page.hasMore || items.length === 0) break;
     cursor = pageCursorOf(items[0]);
   }
+  /**
+   * 索引扫描的 negative 结论必须与权威日志对账后才允许落库（见上）。
+   * `switch` ⇒ 权威日志里就有换段 marker，按 yes 落库（正向证据）；
+   * `diverged` ⇒ 索引落后，返回 `unverifiable`，由调用方保持 unknown、不写库。
+   */
+  const verdict = await authoritativeDisplayDivergence(sessionId, newest, indexTotal);
+  if (verdict.kind === "switch") return { hasSwitch: "yes", latestEpoch: verdict.epoch, newest };
+  return {
+    hasSwitch: "no",
+    latestEpoch: best?.epoch ?? null,
+    newest,
+    unverifiable: verdict.kind === "diverged",
+  };
+}
 
-  if (hasSwitch) {
+/**
+ * 把缓存里的最新 epoch 变回 **marker 消息**（视图要渲染它的正文）。
+ *
+ * 先问镜像（O(1)）；取不到就在**可见行**里找 —— 但**必须有界**（2026-12 复核）：
+ *
+ * - 正常形态 marker 就在投影尾部（`keptCount + excluded + 2` 行内，与下面量 cutoff
+ *   的预算同一口径）；镜像 miss / marker 被隐藏 / 被裁剪时，旧实现会从最新一路翻到
+ *   会话开头（500k 会话 = 1000 页）—— 而且**每一次**已知 no + 有 epoch 的读都重来一遍。
+ * - 现在预算内找不到、且**还没翻到最老一页** ⇒ 返回 `unverifiable`：调用方 fail-open
+ *   到完整时间线（宁可多看到，也不拿一个找不到的 cutoff 裁视图），不落 no、不做全扫。
+ * - 预算内翻到头都没有 ⇒ `missing`（marker 确实不在可见集合里），沿用旧的
+ *   "没有可用 epoch" 处理（模型视图 = 完整可见集合，同样不裁视图）。
+ */
+type EpochMarkerLookup =
+  | { kind: "found"; message: Message }
+  | { kind: "missing" }
+  | { kind: "unverifiable" };
+
+async function materializeEpochMarker(sessionId: string, epoch: ContextEpoch): Promise<EpochMarkerLookup> {
+  const mirrored = getMessage(epoch.epochId);
+  if (mirrored) return { kind: "found", message: mirrored };
+  const rowBudget =
+    epoch.keptCount > 0
+      ? Math.min(
+          DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS,
+          epoch.keptCount + epoch.excludedMessageIds.length + 2,
+        )
+      : DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS;
+  let cursor: { beforeTimestamp: number; beforeId: string } | undefined;
+  let seen = 0;
+  for (;;) {
+    const page = await listMessagesPage(sessionId, { limit: DISPLAY_VIEW_SCAN_LIMIT, ...cursor });
+    const found = page.items.find((m) => m.id === epoch.epochId);
+    if (found) return { kind: "found", message: found };
+    seen += page.items.length;
+    if (!page.hasMore || page.items.length === 0) return { kind: "missing" };
+    /*
+     * 预算用尽但还有更老的行：marker 可能被隐藏/裁剪（可见分页永远读不到它）或真的
+     * 不在尾部 —— 两种都不能用"全扫"回答。交给调用方 fail-open 到时间线。
+     */
+    if (seen >= rowBudget) return { kind: "unverifiable" };
+    cursor = pageCursorOf(page.items[0]);
+  }
+}
+
+/** 懒算 DisplayView 总长（只有 `shape.total === null` 的调用方才会真的多读一页） */
+async function displayViewTotal(sessionId: string, shape: DisplayViewShape): Promise<number> {
+  if (shape.total !== null) return shape.total;
+  const probe =
+    shape.view === "timeline"
+      ? await listTimelinePage(sessionId, { limit: 1 })
+      : await listMessagesPage(sessionId, { limit: 1 });
+  return probe.total;
+}
+
+/**
+ * 读出会话的 **DisplayView 形态**（有界分页，不物化整会话）。
+ *
+ * ## 2026-12 根因修复：先问**持久化的会话事实**，只有 unknown 才扫时间线
+ *
+ * 旧实现每次都分页扫完整条时间线证明"没有 switch"（20k 条 = 40 页；500k 条 = 1000 页）。
+ * 现在三态（`display-state.ts`）：
+ * - `yes` ⇒ 直接按完整时间线（旧段全保留）；
+ * - `no`  ⇒ **0 页时间线扫描**；有 epoch 缓存时仍按有界可见行扫描算投影尾部
+ *   （见 `DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS`：`ceil(尾部/500)` 页，不宣称 0 页）；
+ * - `unknown`（老库/还没算过）⇒ 这里扫描**一次**，结果落库；并发读由单飞共享。
+ *
+ * 正确性不依赖落库成功：写失败只会让下次再扫一次，不会把 yes 变成 no。
+ */
+async function resolveDisplayViewShape(
+  sessionId: string,
+  opts: { needTotal?: boolean; __retry?: number } = {},
+): Promise<DisplayViewShape> {
+  const needTotal = opts.needTotal !== false;
+  const retry = opts.__retry ?? 0;
+  const facts = await resolveSessionDisplayFacts(sessionId, () =>
+    scanTimelineForDisplayFacts(sessionId),
+  );
+
+  /*
+   * **验证 no 的 token**（审计点 3）：扫描之后可能又发生了换段，而 marker 一旦写入
+   * 就会成为最新消息 ⇒ 当前最新 > token。只在需要 total 的路径做这次 1 页探测；
+   * `listDisplayMessagesPage` 的首屏由它自己用刚读的那一页验证（见那里），
+   * 从而"已知 no 的手机读"仍然只有 1 页。
+   *
+   * token 失效 ⇒ 事实回到 unknown 并重新解析（最多一次）。第二次仍失效说明
+   * 扫描期间持续有写入：直接按**时间线**读（超集，绝不隐藏旧段）。
+   */
+  if (facts.hasSwitch === "no" && needTotal) {
+    const probe = await listMessagesPage(sessionId, { limit: 1 });
+    const newest = probe.items.length > 0
+      ? { timestamp: Number(probe.items[probe.items.length - 1].timestamp ?? 0), id: probe.items[probe.items.length - 1].id }
+      : null;
+    if (!tokenCovers(facts.verifiedThrough, newest)) {
+      if (retry === 0) {
+        resetSessionDisplayFacts(sessionId);
+        return resolveDisplayViewShape(sessionId, { ...opts, __retry: 1 });
+      }
+      return {
+        view: "timeline",
+        total: needTotal ? (await listTimelinePage(sessionId, { limit: 1 })).total : null,
+        marker: null,
+        cutoffTimestamp: 0,
+        cutoffId: "",
+        excludedIds: new Set(),
+      };
+    }
+  }
+
+  if (facts.hasSwitch === "yes") {
+    /*
+     * 已知 yes：时间线视图。total 只在调用方真的需要时才探一页 ——
+     * `listDisplayMessagesPage` 的那一页自带 total，不必为形态多读一次。
+     */
     return {
       view: "timeline",
-      total: timelineTotal,
+      total: needTotal ? (await listTimelinePage(sessionId, { limit: 1 })).total : null,
       marker: null,
       cutoffTimestamp: 0,
       cutoffId: "",
@@ -2171,24 +2406,58 @@ async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewSh
     };
   }
 
+  let best: { epoch: ContextEpoch; marker: Message } | null = null;
+  if (facts.latestEpoch) {
+    const lookup = await materializeEpochMarker(sessionId, facts.latestEpoch);
+    if (lookup.kind === "found") {
+      best = { epoch: facts.latestEpoch, marker: lookup.message };
+    } else if (lookup.kind === "unverifiable") {
+      /*
+       * marker 在预算内找不到、又没翻到头（隐藏/裁剪/镜像 miss 的大会话）：
+       * 不拿悬空 cutoff 裁视图，也不做全扫 —— fail-open 到完整时间线（超集，不丢段）。
+       */
+      return {
+        view: "timeline",
+        total: needTotal ? (await listTimelinePage(sessionId, { limit: 1 })).total : null,
+        marker: null,
+        cutoffTimestamp: 0,
+        cutoffId: "",
+        excludedIds: new Set(),
+      };
+    }
+  }
+
   const noEpochShape: DisplayViewShape = {
     view: "model",
-    total: 0,
+    total: null,
     marker: null,
     cutoffTimestamp: 0,
     cutoffId: "",
     excludedIds: new Set(),
   };
   if (!best) {
-    const probe = await listMessagesPage(sessionId, { limit: 1 });
-    return { ...noEpochShape, total: probe.total };
+    const total = needTotal ? (await listMessagesPage(sessionId, { limit: 1 })).total : null;
+    return { ...noEpochShape, total };
   }
 
   /**
    * 量出模型投影的尾部：从最新往回数到 cutoff（含），同时数出投影要排除的 id。
    *
    * 只数不存：这一步的驻留是「一页可见行 + 三个计数」，与会话长度无关。
+   * `best.epoch` 来自持久化缓存时同样成立（epoch 元数据就是投影依据）。
+   *
+   * **上界**（审计点 5）：正常情况下 keptCount 就是 cutoff 之后保留的条数，
+   * 所以数到那里必然已经见到 cutoff；旧数据没有 keptCount 时用硬上界。
+   * 超过上界仍未见到 cutoff ⇒ 不再继续扫，直接 fail-open 到完整可见集合
+   * （绝不拿一个猜出来的 cutoff 裁视图）。
    */
+  const tailRowBudget =
+    best.epoch.keptCount > 0
+      ? Math.min(
+          DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS,
+          best.epoch.keptCount + best.epoch.excludedMessageIds.length + 2,
+        )
+      : DISPLAY_VIEW_EPOCH_SCAN_MAX_ROWS;
   let visibleCursor: { beforeTimestamp: number; beforeId: string } | undefined;
   let visibleTotal = 0;
   let tailCount = 0;
@@ -2210,6 +2479,7 @@ async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewSh
       }
     }
     if (cutoffMessage) break;
+    if (tailCount >= tailRowBudget) break;
     if (!page.hasMore || items.length === 0) break;
     visibleCursor = pageCursorOf(items[0]);
   }
@@ -2227,6 +2497,67 @@ async function resolveDisplayViewShape(sessionId: string): Promise<DisplayViewSh
     cutoffId: cutoffMessage.id,
     excludedIds: new Set(best.epoch.excludedMessageIds),
   };
+}
+
+/**
+ * **后台回填**：把老库（缺状态行）的会话逐个解析一次 DisplayView 事实。
+ *
+ * ## 为什么它只是优化（正确性不依赖它）
+ *
+ * `listDisplayMessagesPage` 首读 unknown 时会自己扫描 + 落库；回填只是把这些
+ * 「第一次」提前到后台，让用户点开老会话时不再扫。**没跑过回填也绝不算 no**。
+ *
+ * ## 为什么是有界/可续跑
+ *
+ * 每个会话一次有界时间线扫描（≤500/页，不物化数组）。`display_state.list_unknown`
+ * 只返回"还没解析"的会话，解析成功的行落库后自然从该列表消失 ⇒ 天然可续跑，
+ * 不需要额外的游标表。每轮只处理 `maxSessions` 个（调用方按空闲窗口决定），
+ * 单个失败只留日志、不阻塞其它会话。
+ */
+export async function backfillDisplayViewFacts(
+  options: { maxSessions?: number } = {},
+): Promise<{ supported: boolean; scanned: number; failed: number; unresolved: number }> {
+  const maxSessions = Math.max(1, Math.floor(Number(options.maxSessions) || 100));
+  /**
+   * `scanned` 只统计**真的留下了可证明事实**的会话。
+   *
+   * 旧实现把 `resolveSessionDisplayFacts` 返回的每一个会话都算 `scanned` —— 包括
+   * `unverifiable`（索引/日志对不上，故意不落库）和**落库失败**（写命令失败）的会话。
+   * 它们仍留在 `display_state.list_unknown` 里，下一轮还会被返回：计数器却宣称"扫过了"，
+   * 调度方看到 `scanned` 满额就以为这一片已经处理完。现在这类会话计入 `unresolved`，
+   * 并且用独立的 `attempts` 预算兜住 —— 否则它们会在一轮里被反复重试到死循环。
+   */
+  let scanned = 0;
+  let failed = 0;
+  let unresolved = 0;
+  let attempts = 0;
+  for (;;) {
+    const page = await listUnknownDisplaySessions(Math.min(50, maxSessions - attempts));
+    if (!page.supported) return { supported: false, scanned, failed, unresolved };
+    if (page.sessionIds.length === 0) break;
+    for (const sessionId of page.sessionIds) {
+      if (attempts >= maxSessions) return { supported: true, scanned, failed, unresolved };
+      attempts += 1;
+      try {
+        const facts = await resolveSessionDisplayFacts(sessionId, () =>
+          scanTimelineForDisplayFacts(sessionId),
+        );
+        /*
+         * 落库是 fire-and-forget：`resolve` 返回已知事实 ≠ 行真的写进去了。回填的
+         * 唯一产物就是"这一行"，所以必须回读一次确认；读不到/仍是 unknown ⇒ unresolved，
+         * 下一轮会再试（它还在 list_unknown 里，这正是续跑机制）。
+         */
+        const persisted = facts.hasSwitch === "unknown" ? null : await fetchPersistedSessionFacts(sessionId);
+        if (persisted && persisted.hasSwitch !== "unknown") scanned += 1;
+        else unresolved += 1;
+      } catch (e) {
+        failed += 1;
+        console.warn(`[DisplayState] 回填会话 ${sessionId} 失败（下次再试，不影响读）：`, e);
+      }
+    }
+    if (attempts >= maxSessions) break;
+  }
+  return { supported: true, scanned, failed, unresolved };
 }
 
 /**
@@ -2251,7 +2582,7 @@ async function readProjectedModelPage(
   }
   /* 游标就是 marker：视图没有更早的元素 */
   if (cursor && cursor.beforeId === marker.id) {
-    return { items: [], hasMore: false, oldestTimestamp: null, total: shape.total };
+    return { items: [], hasMore: false, oldestTimestamp: null, total: shape.total ?? 0 };
   }
   const cutoffPos = { timestamp: shape.cutoffTimestamp, id: shape.cutoffId };
   /**
@@ -2269,7 +2600,7 @@ async function readProjectedModelPage(
       items: [marker],
       hasMore: false,
       oldestTimestamp: Number(marker.timestamp ?? 0),
-      total: shape.total,
+      total: shape.total ?? 0,
     };
   }
 
@@ -2325,7 +2656,7 @@ async function readProjectedModelPage(
     /* 到起点后仍未发出 marker（本页被 cutoff 一条填满）⇒ 更早的方向还有 */
     hasMore: reachedStart ? !markerIncluded : true,
     oldestTimestamp: newestFirst.length > 0 ? Number(newestFirst[0].timestamp ?? 0) : null,
-    total: shape.total,
+    total: shape.total ?? 0,
   };
 }
 
@@ -2361,7 +2692,33 @@ export async function listDisplayMessagesPage(
   if (opts.beforeId !== undefined && opts.beforeTimestamp === undefined) {
     throw new MessagePageError("contract", "分页游标必须同时给 beforeTimestamp 与 beforeId");
   }
-  const shape = await resolveDisplayViewShape(sessionId);
+
+  /*
+   * **已知 no 的快路（0 次时间线扫描，且只有 1 页消息读）**：审计后的契约要求 no 带
+   * 扫描时最新消息的 token；这里用**本次要读的那一页**来验证：
+   * - 首屏（无游标）：页内最后一行就是会话最新消息；比 token 新 ⇒ 扫描后换过段，
+   *   事实失效，清掉后走完整解析；
+   * - 有游标：页最新 ≠ 会话最新，无法验证 ⇒ 不走快路（交给带探测的完整解析）。
+   * 有 epoch 缓存时不走快路（投影要 marker/cutoff，下面按形状算）。
+   */
+  if (opts.beforeTimestamp === undefined) {
+    const quick = await fetchPersistedSessionFacts(sessionId);
+    if (quick && quick.hasSwitch === "no" && !quick.latestEpoch) {
+      const page = await listMessagesPage(sessionId, opts);
+      const newest = page.items.length > 0
+        ? {
+            timestamp: Number(page.items[page.items.length - 1].timestamp ?? 0),
+            id: page.items[page.items.length - 1].id,
+          }
+        : null;
+      if (tokenCovers(quick.verifiedThrough, newest)) {
+        return { ...page, view: "model" };
+      }
+      resetSessionDisplayFacts(sessionId);
+    }
+  }
+
+  const shape = await resolveDisplayViewShape(sessionId, { needTotal: false });
   const page = await readDisplayViewPageWithShape(sessionId, shape, opts);
   return { ...page, view: shape.view };
 }
@@ -2420,8 +2777,8 @@ export async function forEachDisplayMessageAscending(
     throw new MessagePageError("contract", "forEachDisplayMessageAscending 需要非空 sessionId");
   }
   const pageLimit = pageLimitOf(options.pageLimit === undefined ? MAX_MESSAGE_PAGE_LIMIT : options.pageLimit);
-  const shape = await resolveDisplayViewShape(sessionId);
-  const total = shape.total;
+  const shape = await resolveDisplayViewShape(sessionId, { needTotal: true });
+  const total = shape.total ?? 0;
   const rawMax = options.maxIndex === undefined ? total : Math.floor(Number(options.maxIndex));
   const target = Math.max(0, Math.min(Number.isFinite(rawMax) ? rawMax : total, total));
   const result: DisplayViewAscendingResult = { total, visited: 0, pages: 0, stopped: false };
@@ -2520,9 +2877,10 @@ export async function findDisplayViewIndices(
   ids: readonly string[],
 ): Promise<{ total: number; indices: Map<string, number> }> {
   const wanted = new Set(ids.filter((id) => typeof id === "string" && id.length > 0));
-  const shape = await resolveDisplayViewShape(sessionId);
+  const shape = await resolveDisplayViewShape(sessionId, { needTotal: true });
+  const total = await displayViewTotal(sessionId, shape);
   const indices = new Map<string, number>();
-  if (shape.total === 0 || wanted.size === 0) return { total: shape.total, indices };
+  if (total === 0 || wanted.size === 0) return { total, indices };
   let positionFromEnd = 0;
   let opts: DisplayViewPageOptions = { limit: DISPLAY_VIEW_SCAN_LIMIT };
   for (;;) {
@@ -2531,7 +2889,7 @@ export async function findDisplayViewIndices(
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const message = items[i];
       if (wanted.has(message.id) && !indices.has(message.id)) {
-        indices.set(message.id, shape.total - 1 - positionFromEnd);
+        indices.set(message.id, total - 1 - positionFromEnd);
       }
       positionFromEnd += 1;
     }
@@ -2539,7 +2897,7 @@ export async function findDisplayViewIndices(
     if (!page.hasMore || items.length === 0) break;
     opts = { limit: DISPLAY_VIEW_SCAN_LIMIT, ...pageCursorOf(items[0]) };
   }
-  return { total: shape.total, indices };
+  return { total, indices };
 }
 
 /**
@@ -2551,8 +2909,9 @@ export async function countDisplayViewAtOrAfter(
   sessionId: string,
   timestamp: number,
 ): Promise<{ total: number; count: number }> {
-  const shape = await resolveDisplayViewShape(sessionId);
-  if (shape.total === 0) return { total: 0, count: 0 };
+  const shape = await resolveDisplayViewShape(sessionId, { needTotal: true });
+  const total = await displayViewTotal(sessionId, shape);
+  if (total === 0) return { total: 0, count: 0 };
   let count = 0;
   let opts: DisplayViewPageOptions = { limit: DISPLAY_VIEW_SCAN_LIMIT };
   for (;;) {
@@ -2570,7 +2929,7 @@ export async function countDisplayViewAtOrAfter(
     if (done || !page.hasMore || items.length === 0) break;
     opts = { limit: DISPLAY_VIEW_SCAN_LIMIT, ...pageCursorOf(items[0]) };
   }
-  return { total: shape.total, count };
+  return { total, count };
 }
 
 /**
@@ -3358,6 +3717,12 @@ export async function rebuildSessionIndexFromLog(
   );
   out.readable = stream.readable;
   out.error = stream.error ?? firstError;
+  /*
+   * **重建之后一律回到 unknown**（审计点 4）：索引刚从权威日志重建，重建前的
+   * `has_switch=no` + token 可能来自"索引里少了 marker"的那份分叉数据 —— 继续信任它
+   * 会按投影读并隐藏旧段。yes 是正向证据，reset 只是让它下次重扫一次（安全的方向）。
+   */
+  resetSessionDisplayFacts(sessionId);
   out.totalCount = stream.totalCount;
   out.skippedLines = stream.skippedLines;
   out.tornTailLines = stream.tornTailLines;
@@ -4280,6 +4645,21 @@ export function createMessage(message: Message, sessionId: string): void {
     // 旧实现用 `noteDatabaseError(e)` 分类"是否致命"再决定报不报；分类机制随旧引擎删除，
     // 现在一律如实上报（索引失败永远只影响索引，不影响已落盘的权威日志）。
     reportPersistFailure("message.createMessage.index", e, "消息已写入权威日志，但查询索引更新失败（索引可由日志重建）");
+  }
+
+  /*
+   * ③ 显示视图事实的旁路更新（2026-12）：这条消息带 epoch 时，把「最新 epoch」
+   *    （switch 还顺带 yes）写进 `session_display_fact`。
+   *
+   * 为什么放在**写入之后**：这条路径只做"让下次读少扫一遍"的缓存更新，失败方向是
+   * unknown（下次扫一次），不影响正确性。switch 的 yes 另有一条更强保证 ——
+   * `performSegmentSwitch` 在写 marker **之前**先 await 写 yes（见 context-switch.ts）。
+   */
+  try {
+    const epoch = readContextEpochOf(message as unknown as ContextEpochMessageLike);
+    if (epoch) noteSessionEpochWritten(sessionId, epoch);
+  } catch (e) {
+    console.warn("[MessageStorage] 显示视图 epoch 缓存更新失败（不影响消息本身）:", e);
   }
 }
 

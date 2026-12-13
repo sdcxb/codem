@@ -2,7 +2,7 @@
  * Inbox Storage — DB CRUD for inbox table
  */
 
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import {
   domainDelete,
   domainDeleteWhere,
@@ -110,7 +110,7 @@ export const InboxStorage = {
       // 如实上报"清理没做"，**不要**掉进下面那句"通知未保存"（那会把一次成功的写入说成失败）。
       reportPersistFailure(
         "inbox.sweep",
-        new Error("端口未接手（该域镜像未注册或未就绪）"),
+        writeLostError(),
         "过期通知未清理",
       );
       return created;
@@ -124,7 +124,7 @@ export const InboxStorage = {
      */
     reportPersistFailure(
       "inbox.create",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "通知未保存",
     );
     return created;
@@ -196,7 +196,7 @@ export const InboxStorage = {
     // **旧库更新已删除**（L4 第 18 轮）：端口没接手时如实上报，绝不静默当成标记成功
     reportPersistFailure(
       "inbox.markRead",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "通知已读状态未更新",
     );
   },
@@ -227,7 +227,7 @@ export const InboxStorage = {
     // **旧库更新已删除**（L4 第 18 轮）：端口没接手时如实上报
     reportPersistFailure(
       "inbox.markAllRead",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "通知已读状态未更新",
     );
   },
@@ -246,7 +246,7 @@ export const InboxStorage = {
     // **旧库更新已删除**（L4 第 18 轮）：端口没接手时如实上报
     reportPersistFailure(
       "inbox.archive",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "通知归档状态未更新",
     );
   },
@@ -256,7 +256,7 @@ export const InboxStorage = {
     // **旧库删除已删除**（L4 第 18 轮）：端口没接手时如实上报，绝不静默当成删成功
     reportPersistFailure(
       "inbox.delete",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "通知未删除",
     );
   },
@@ -278,7 +278,7 @@ export const InboxStorage = {
       // B 态：端口在、镜像未接手 → 如实上报（不静默当成"已恢复"）
       reportPersistFailure(
         "inbox.unarchive",
-        new Error("端口未接手（该域镜像未注册或未就绪）"),
+        writeLostError(),
         "通知未取消归档",
       );
       return false;
@@ -321,7 +321,7 @@ export const InboxStorage = {
     // **旧库删除已删除**（L4 第 18 轮）：端口没接手时如实上报
     reportPersistFailure(
       "inbox.deleteOlderThan",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "过期通知未清理",
     );
   },

@@ -45,7 +45,7 @@
  * 现在改成显式的 `getByIdAsync()` ✓：读不到就是读不到，调用方自己说清是哪一种 ✓。
  */
 
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 import { domainDelete, domainWrite } from "./domain-store";
 import { getStoragePort } from "./port";
 import type { ChangedFileView, TurnChangesView } from "../../../packages/protocol/src/index";
@@ -455,7 +455,7 @@ export const FileChangeStorage = {
      */
     reportPersistFailure(
       "fileChange.create",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "文件变更记录未保存",
     );
   },
@@ -589,7 +589,7 @@ export const FileChangeStorage = {
      */
     reportPersistFailure(
       "fileChange.updateStatus",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "文件变更状态未更新（记录在，但这次写没被接手）",
     );
     return 0;
@@ -612,7 +612,7 @@ export const FileChangeStorage = {
     // 端口没接手 → 未执行任何删除，如实上报（绝不静默当成已删除）
     reportPersistFailure(
       "fileChange.deleteBySession",
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       "文件变更记录未删除",
     );
   },

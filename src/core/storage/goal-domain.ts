@@ -16,7 +16,7 @@
  * 静默丢失等于把长任务变成一次性表演。
  */
 
-import { reportPersistFailure } from "./persist-failure";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 import { domainReadMany, domainWrite } from "./domain-store";
 
 /** 五张目标表（与 `schema.sql` / `tables.json` 一一对应） */
@@ -55,7 +55,7 @@ export function writeGoalRows(table: GoalDomainTable, rows: Array<Record<string,
   if (!ok) {
     reportPersistFailure(
       AREA[table],
-      new Error("端口未接手（该域镜像未注册或未就绪）"),
+      writeLostError(),
       `目标模式写入未落库（${table}）—— 重启后该目标状态可能丢失`,
     );
   }

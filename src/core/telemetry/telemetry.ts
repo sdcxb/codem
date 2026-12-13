@@ -13,6 +13,7 @@ import { storageUnavailable } from "../storage/health";
 import { reportPersistFailure } from "../storage/persist-failure";
 import { domainDeleteWhere, domainPort, domainWrite } from "../storage/domain-store";
 import { StorageError, getStoragePort, hasStoragePort } from "../storage/port";
+import { StorageError as QuietStorageError } from "../storage/quiet-log";
 
 // ========== Types ==========
 
@@ -707,7 +708,10 @@ class TelemetryCollector {
            */
           reportPersistFailure(
             "telemetry.flush",
-            new Error("端口未接手（该域镜像未注册或未就绪）"),
+            new QuietStorageError(
+              "DEFERRED",
+              "遥测写入未接手（这一批仍在内存缓冲里等待重试，不是用户数据丢失）",
+            ),
             `${rows.length} 条遥测事件未写入（保留在内存等待重试）`,
           );
           // 与 `trackShard` 的"可重试失败"同一语义：这批留在缓冲里，本轮如实记为待重试

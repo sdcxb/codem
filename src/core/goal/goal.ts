@@ -8,7 +8,7 @@
  * - 支持子目标和依赖关系
  */
 
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import { domainReadMany, domainReadOne, domainWrite } from "../storage/domain-store";
 
 // ========== Types ==========
@@ -89,7 +89,7 @@ export function createGoal(goal: Omit<Goal, "id" | "createdAt" | "updatedAt">): 
    */
   reportPersistFailure(
     "goal.create",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "目标未保存",
   );
   return created;
@@ -162,7 +162,7 @@ export function updateGoal(id: string, update: Partial<Goal>): void {
    */
   reportPersistFailure(
     "goal.update",
-    new Error("端口未接手（该域镜像未注册或未就绪）"),
+    writeLostError(),
     "目标未更新",
   );
 }

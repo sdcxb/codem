@@ -23,6 +23,7 @@
  */
 
 import { hasStoragePort } from "./port";
+import { noteStorageFailure } from "./quiet-log";
 
 /** 本进程当前**没有任何可用存储**（端口未注册）→ 写入路径应退让并如实上报。 */
 export function storageUnavailable(): boolean {
@@ -59,6 +60,30 @@ export function notifyStorageUnavailable(reason: string, detail?: unknown): void
   unavailableNotified = true;
   const payload = { reason, detail: detail === undefined ? undefined : String(detail) };
   console.error("[Storage] 存储不可用：", reason, payload.detail ?? "");
+  /**
+   * P0-7：存储不可用**也必须进 JSONL**。
+   *
+   * 它是最严重的一条（写入已经不可能成功），却原来只走窗口事件 + 常驻横幅：
+   * 用户关掉横幅、或界面还没接上监听器时，事后没有任何可查记录。
+   * 事件与横幅照旧；这里补的是"日志一条不少"。
+   *
+   * ⚠️ 第 QF-3 轮：quiet-log 把 `STORAGE_UNAVAILABLE` 归成 `unactionable`（启动早期的
+   * "端口未就绪"确实没有任何用户动作可做），但**这条**是终态（引擎没起来），
+   * 与"稍后会就绪"不是同一件事。所以它**刻意**绕过 `reportFailure` 的通知策略：
+   * 本函数自己的 `unavailableNotified` 闩锁保证横幅**只弹一次**（第 18 轮语义），
+   * 这个一次性的强提示是设计，不是"不可操作却弹横幅"的缺陷。
+   * 判据：`storage-quiet-log.test.ts::SQL-22`（JSONL 一行 + 事件一次）。
+   */
+  try {
+    noteStorageFailure({
+      scope: "storage.unavailable",
+      message: `${reason}${payload.detail ? `：${payload.detail}` : ""}`,
+      kind: "persist",
+      code: "STORAGE_UNAVAILABLE",
+    });
+  } catch {
+    /* 日志通道自身失败不能影响"通知存储不可用"这件更重要的事 */
+  }
   try {
     window.dispatchEvent(new CustomEvent(STORAGE_UNAVAILABLE_EVENT, { detail: payload }));
   } catch {
@@ -67,7 +92,7 @@ export function notifyStorageUnavailable(reason: string, detail?: unknown): void
 }
 
 /** 测试隔离：复位"已通知"闩锁 */
-function resetStorageUnavailableNotified(): void {
+export function resetStorageUnavailableNotifiedForTest(): void {
   unavailableNotified = false;
 }
 
