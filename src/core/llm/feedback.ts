@@ -20,7 +20,7 @@
 import { getEventLog } from "../storage/event-log";
 import { forEachEventPage } from "../storage/event-page-reader";
 import { domainDelete, domainPortRegistered, domainReadMany, domainReadOne, domainWrite } from "../storage/domain-store";
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 
 // ========== Types ==========
 
@@ -513,9 +513,21 @@ export function deleteMessageFeedback(
      * 文案区分两态，理由见函数注释上方。
      */
     const registered = domainPortRegistered();
+    /**
+     * ★ P2-1：这里是**一次真的写丢失**，不是"稍后重试"。
+     *
+     * `delete` 没有排队、也没有重放路径；旧文案（「域镜像未就绪」/「端口未注册」）
+     * 会被 quiet-log 归成可重试的 `MIRROR_NOT_READY` / `STORAGE_UNAVAILABLE` 并**静默**，
+     * 于是"取消赞没落库、重启后赞又回来"这件事用户完全看不见。
+     * 必须给结构化 `WRITE_LOST`（actionable、retryable=false）。
+     */
     reportPersistFailure(
       "feedback.delete",
-      new Error(registered ? "反馈域镜像未就绪" : "本进程没有可用存储（端口未注册）"),
+      writeLostError(
+        registered
+          ? "反馈域镜像未就绪（本次删除未执行且不会重试）"
+          : "本进程没有可用存储（端口未注册；本次删除未执行且不会重试）",
+      ),
       registered
         ? `消息 ${messageId} 的反馈未删除（镜像未就绪，**不能**当作"本来就没有"）`
         : `消息 ${messageId} 的反馈未删除（没有可用存储，**不能**当作"本来就没有"）`,

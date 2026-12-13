@@ -1,6 +1,6 @@
 import type { Session } from "../llm/session";
-import { domainDelete, domainReadMany, domainWrite } from "./domain-store";
-import { reportPersistFailure } from "./persist-failure";
+import { domainReadMany, domainWrite } from "./domain-store";
+import { reportPersistFailure, writeLostError } from "./persist-failure";
 
 // ========== 迁移期分流（P3 第 12 段） ==========
 //
@@ -69,13 +69,17 @@ export function saveV2Session(session: Session): void {
    * 只剩 B 态：端口在但镜像没就绪 → **不能**写旧库（读写分裂），如实上报。
    * 原实现的旧库写入在 try **之外** —— 那时会直接抛出去，
    * 而 saveV2Session 的调用方多在流式回调里，抛出会打断整轮对话。
+   *
+   * P2-1：这里必须给结构化 `WRITE_LOST`。这条写**没有排队、也不会重放**，
+   * 而旧文案「端口未接手（镜像未就绪）」会被 quiet-log 归成可重试的
+   * `MIRROR_NOT_READY` 并抑制 —— 那等于把一次真的写丢失藏起来。
    */
-  reportPersistFailure("v2Session.save", new Error("会话域端口未接手（镜像未就绪）"), "v2 会话未保存");
+  reportPersistFailure("v2Session.save", writeLostError(), "v2 会话未保存");
 }
 
-function deleteV2Session(id: string): void {
-  if (domainDelete(TABLE, { id }, { scope: "v2Session.delete", note: "会话未删除" })) return;
-  // 第 17 轮（L4）：旧库回退已删；删除必须如实上报（静默失败会让墓碑缺失 → 下次从日志重建时"复活"）
-  reportPersistFailure("v2Session.delete", new Error("会话域端口未接手（镜像未就绪）"), "v2 会话未删除");
-}
+/*
+ * P2-1：`deleteV2Session` 已删 —— 模块私有、全仓零调用（`SessionManager` 的删除段
+ * 早已移除，见 `core/llm/session.ts` 文件头），保留它只会多一个「读得到但永远不会执行」
+ * 的旧文案出口。删除路径如将来需要，应按 `reportWriteNotAccepted` 的形状重写。
+ */
 

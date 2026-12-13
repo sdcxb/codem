@@ -11,13 +11,18 @@
  * 7. 回填：有界、可续跑、不阻塞调用方；正确性不依赖它。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "fs";
+import { join } from "path";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { setStoragePort } from "../core/storage/port";
 import {
   backfillDisplayViewFacts,
   createMessage,
+  DEFAULT_MESSAGE_PAGE_LIMIT,
   listDisplayMessagesPage,
   listTimelineMessages,
+  MAX_MESSAGE_PAGE_LIMIT,
+  pageLimitOf,
   rebuildSessionIndexFromLog,
 } from "../core/storage/message";
 import { performSegmentSwitch } from "../core/storage/context-switch";
@@ -503,7 +508,118 @@ describe("DisplayView 事实加固", () => {
     expect(await scheduled.done).toEqual({ supported: true, scanned: 0, failed: 0 });
   }, 30_000);
 
-  it("H8 500k 合成分页（synthetic：command 层伪页，不是 500k 真实行）：known ≤2/≤1 页、页大小请求值 ≤500", async () => {
+  /**
+   * H7b（P2-3）：`unresolved` 不是装饰字段 —— 落库失败的会话必须**计入它**、
+   * **留在 list_unknown**（下一轮还能被返回），而且 `attempts` 预算必须兜住重试
+   * （不能对同一个永远写不进去的会话无限自旋）。条件恢复后的下一轮必须真的清掉它。
+   *
+   * 注入方式：`display_state.set` 对目标会话抛错（等价于引擎侧写失败）。
+   * 第二轮的缓存重置：`resolveSessionDisplayFacts` 在内存里已经记住了扫描结论，
+   * 同一进程不会为"已 known"的会话重复落库 —— 所以第二轮用生产侧的
+   * `resetSessionDisplayFacts()`（重建索引/续跑用的正规入口）把该会话打回 unknown。
+   */
+  it("H7b 回填：display_state.set 失败 ⇒ unresolved>0、仍在 list_unknown、重试有界；恢复后下一轮清空", async () => {
+    const U = "bf-unresolved-1";
+    /*
+     * 专用端口 + 一条**索引里的 switch marker**：扫描结论是 yes（正向证据），
+     * 不依赖权威日志对账 —— 否则前面用 `installFakeFs` 的用例会把 `__TAURI__` 留在全局，
+     * 本用例的"空会话 no"会变成 unverifiable（顺序相关、判据不稳）。
+     */
+    port = createFakeStoragePort({
+      seed: {
+        sessions: [
+          { id: U, project_id: PROJECT, title: U, created_at: 0, last_message_at: 1, message_count: 1 },
+        ],
+        messages: [
+          {
+            ...msg("u1", 1),
+            session_id: U,
+            metadata: buildContextEpochMetadata({
+              epochId: "bf-unresolved-switch-1",
+              cutoffMessageId: "u1",
+              createdAt: 1,
+              removedCount: 0,
+              keptCount: 1,
+              trigger: "switch",
+              kind: "switch",
+              segmentSeq: 1,
+            }),
+          },
+        ],
+      },
+    });
+    setStoragePort(port);
+
+    const original = port.data.command.bind(port.data);
+    let failSet = true;
+    vi.spyOn(port.data, "command").mockImplementation((async (cmd: string, params?: Record<string, unknown>) => {
+      if (failSet && cmd === "display_state.set" && String(params?.session_id) === U) {
+        throw new Error("injected: display_state.set failed");
+      }
+      return original(cmd, params);
+    }) as never);
+
+    const first = await backfillDisplayViewFacts({ maxSessions: 4 });
+    expect(first.supported).toBe(true);
+    expect(first.scanned, "落库失败不许算成 scanned（否则调度方以为这一片处理完了）").toBe(0);
+    expect(first.unresolved, "落库失败必须计入 unresolved").toBeGreaterThan(0);
+    expect(first.unresolved, "attempts 预算有界：不会对同一个写不进去的会话无限自旋").toBeLessThanOrEqual(4);
+    expect(first.failed, "写失败不是『扫描抛错』，不许混进 failed").toBe(0);
+
+    const stillUnknown = await port.data.command<{ total: number }>("display_state.list_unknown", {
+      limit: 10,
+      offset: 0,
+    });
+    expect(stillUnknown.total, "写失败的会话必须留在缺行列表（这就是可续跑）").toBe(1);
+
+    // 条件恢复 + 把该会话打回 unknown（生产续跑入口）⇒ 下一轮必须成功清空
+    failSet = false;
+    resetSessionDisplayFacts(U);
+    await __awaitPendingDisplayStateWrites();
+    const second = await backfillDisplayViewFacts({ maxSessions: 4 });
+    expect(second.supported).toBe(true);
+    expect(second.unresolved, "恢复后的下一轮不许再把可写会话记成 unresolved").toBe(0);
+    expect(second.scanned, "成功后必须算 scanned").toBe(1);
+    const cleared = await port.data.command<{ total: number }>("display_state.list_unknown", {
+      limit: 10,
+      offset: 0,
+    });
+    expect(cleared.total, "落库成功后从缺行列表消失（天然续跑）").toBe(0);
+  }, 30_000);
+
+  /**
+   * H8-LIMIT（P2-2）：把"原始 limit 的夹取"从**命令层观察**里拆出来。
+   *
+   * H8 以前在 `data.command` 里记录页大小，却写成"请求的原始 limit" —— 实际记录的是
+   * `pageLimitOf` 夹取**之后**的值（断言恒真）。这里直接单测纯函数：
+   * 原始 501 / 100000 ⇒ 500；并钉住"扫描页大小常量 === 引擎硬上限 === 500"。
+   * H8 只保留它真正能观察到的断言：**到达 command 层的页大小 ≤500**。
+   */
+  it("H8-LIMIT：原始 501/100000 由 pageLimitOf 夹到 500；扫描页大小 === MAX_MESSAGE_PAGE_LIMIT === 500", () => {
+    expect(MAX_MESSAGE_PAGE_LIMIT, "引擎硬上限").toBe(500);
+    /*
+     * `DISPLAY_VIEW_SCAN_LIMIT` 是模块私有（别名导出会撞 knip duplicates 棘轮），
+     * 所以相等关系从源码钉：它必须是 `MAX_MESSAGE_PAGE_LIMIT` 的别名，且后者 = 500。
+     * H8/H8b 的页数断言从行为侧复核同一个数（500k/500=1000 页、20k/500=40 页）。
+     */
+    const messageSource = readFileSync(join(__dirname, "..", "core", "storage", "message.ts"), "utf8");
+    expect(messageSource, "扫描页大小必须是 MAX_MESSAGE_PAGE_LIMIT 的别名（不许各写一个数）").toMatch(
+      /const DISPLAY_VIEW_SCAN_LIMIT = MAX_MESSAGE_PAGE_LIMIT;/,
+    );
+    expect(MAX_MESSAGE_PAGE_LIMIT).toBe(500);
+
+    expect(pageLimitOf(501), "原始 501 必须夹到 500（不是透传）").toBe(500);
+    expect(pageLimitOf(100_000), "原始 100000 必须夹到 500").toBe(500);
+    expect(pageLimitOf(MAX_MESSAGE_PAGE_LIMIT + 1)).toBe(500);
+    expect(pageLimitOf(1), "合法小值原样保留").toBe(1);
+    expect(pageLimitOf(MAX_MESSAGE_PAGE_LIMIT), "边界值原样保留").toBe(500);
+    expect(pageLimitOf(undefined), "缺省值仍是默认页大小").toBe(DEFAULT_MESSAGE_PAGE_LIMIT);
+    // 非法值仍然显式报错（夹取不是"什么都收"）
+    expect(() => pageLimitOf(0)).toThrow(/limit/);
+    expect(() => pageLimitOf(Number.NaN)).toThrow(/limit/);
+  });
+
+  it("H8 500k 合成分页（synthetic：command 层伪页，不是 500k 真实行）：known ≤2/≤1 页、command 层页大小 ≤500", async () => {
     const G = "sess-hardening-500k";
     const TOTAL = 500_000;
     port = createFakeStoragePort({
@@ -515,23 +631,24 @@ describe("DisplayView 事实加固", () => {
     /*
      * ⚠️ 这是**合成的分页替身**（命令层直接按时间戳算一页），不是 500k 真实行：
      * 假端口 `messages.page` 每次调用都要对全表 filter+sort ⇒ 500k×1000 页会拖死用例。
-     * 它仍然是有价值的边界判据，但如果被测代码请求了 >500 的页大小，旧实现在这里
-     * 用 `Math.min(500, …)` **替被测代码兜底**，断言恒真。现在记录**请求的原始 limit**
-     * 并在断言前检查（不夹取），捕获"页大小契约被破坏"。
-     * 真实行数的有界性由 H8b（20k 真实 fake-port）守。
+     *
+     * 诚实边界：这里记录的是**到达 command 层**的页大小 —— 它已经被被测代码的
+     * `pageLimitOf` 夹取过了，所以只能断言"command 层 ≤500"，**不能**声称观察到了
+     * 调用方传的原始 limit（旧注释就是在这里说了假话）。原始 501/100000 ⇒ 500 的
+     * 夹取由 H8-LIMIT 直接单测纯函数证明。真实行数的有界性由 H8b（20k 真实 fake-port）守。
      */
     const original = port.data.command.bind(port.data);
     let pageCalls = 0;
-    const requestedLimits: number[] = [];
+    const commandLimits: number[] = [];
     vi.spyOn(port.data, "command").mockImplementation((async (cmd: string, params?: Record<string, unknown>) => {
       if (cmd === "messages.page" && String(params?.session_id) === G) {
         pageCalls += 1;
-        const requested = Number(params?.limit ?? 500);
-        requestedLimits.push(requested);
-        if (!Number.isFinite(requested) || requested < 1) throw new Error("messages.page limit 非法");
+        const commandLimit = Number(params?.limit ?? 500);
+        commandLimits.push(commandLimit);
+        if (!Number.isFinite(commandLimit) || commandLimit < 1) throw new Error("messages.page limit 非法");
         const before = params?.before_timestamp === undefined ? TOTAL + 1 : Number(params.before_timestamp);
         const end = Math.min(TOTAL, before - 1);
-        const start = Math.max(1, end - requested + 1);
+        const start = Math.max(1, end - commandLimit + 1);
         const items: Array<Record<string, unknown>> = [];
         for (let t = start; t <= end; t += 1) {
           items.push({ id: `g${t}`, session_id: G, role: "user", content: "x", timestamp: t, status: "done" });
@@ -568,12 +685,16 @@ describe("DisplayView 事实加固", () => {
     await port.data.command("display_state.reset", { session_id: G });
     __resetSessionDisplayStateForTests();
     pageCalls = 0;
-    requestedLimits.length = 0;
+    commandLimits.length = 0;
     const first = await listDisplayMessagesPage(G, { limit: 500 });
     expect(first.view).toBe("model");
     expect(pageCalls, "未知扫描必须有界（500k/500=1000 页 + 探测）").toBeLessThanOrEqual(1002);
     expect(pageCalls).toBeGreaterThanOrEqual(1000);
-    expect(requestedLimits.every((l) => l <= 500), `请求的页大小必须 ≤500（实际 ${requestedLimits.slice(0, 5)}…）`).toBe(true);
+    expect(
+      commandLimits.every((l) => l <= MAX_MESSAGE_PAGE_LIMIT),
+      `到达 command 层的页大小必须 ≤${MAX_MESSAGE_PAGE_LIMIT}（实际 ${commandLimits.slice(0, 5)}…）`,
+    ).toBe(true);
+    expect(commandLimits, "扫描必须真的以 500 为页大小（不是更小的值磨蹭）").toContain(MAX_MESSAGE_PAGE_LIMIT);
     await __awaitPendingDisplayStateWrites();
     pageCalls = 0;
     const second = await listDisplayMessagesPage(G, { limit: 500 });

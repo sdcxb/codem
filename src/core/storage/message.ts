@@ -12,10 +12,11 @@ import { isSessionDeleted } from "./session-tombstones";
 import { getEventLog, isSessionEventsReadable, whenSessionEventsLoaded } from "./event-log";
 import { forEachEventPage } from "./event-page-reader";
 import { getStoragePort, hasStoragePort, StorageError } from "./port";
+import { StorageError as QuietStorageError } from "./quiet-log";
 import type { SessionEventType } from "./event-types";
 import type { Message, ToolCall, MessageAttachment, RetrievedSource } from "../../store";
 import { safeJsonParse } from "../utils/safe-json";
-import { reportPersistFailure, reportActionFailure } from "./persist-failure";
+import { reportPersistFailure, reportActionFailure, writeLostError } from "./persist-failure";
 import {
   domainReadMany,
   domainReadOne,
@@ -983,9 +984,23 @@ export async function trimIndexedMessages(
    * 而调用方（启动维护）看到的是"索引裁剪 0 条" —— **与"确实没什么可裁"完全一样**。
    */
   if (sessionsMirror === undefined) {
+    /**
+     * ★ P2-1：维护**幂等且会重跑**，所以这次跳过是 DEFERRED（retryable=true），
+     * **不是**写丢失：没有用户数据被丢掉，下次启动维护（`runDatabaseMaintenance`
+     * → `bridge.trimIndexedMessages`，默认 `keepIndexedMessages > 0`）会重新执行。
+     *
+     * 但必须给**结构化**码：旧文案「sessions 域镜像未就绪」靠正则会被归成
+     * `MIRROR_NOT_READY`（可重试）——分类碰巧对了，可它区分不出"真的排队会重放"
+     * 与"这次写丢了"，SQL-34 也不允许写路径靠文案撞对。这里显式声明 DEFERRED，
+     * 并在消息里写明重跑路径（扫描器只对带"排队/重放/下次维护"证据、且不含
+     * "不会/不再/手动重试"的 DEFERRED 免登记）。
+     */
     reportPersistFailure(
       "message.trimIndexedMessages",
-      new Error("sessions 域镜像未就绪"),
+      new QuietStorageError(
+        "DEFERRED",
+        "sessions 域镜像未就绪（本次索引裁剪跳过；裁剪幂等，下次启动维护会重跑）",
+      ),
       "本次索引裁剪整体跳过（未就绪不等于没有会话；下次维护会重试）",
     );
     return out;
@@ -1701,7 +1716,15 @@ interface MessagePageWire {
   total?: unknown;
 }
 
-function pageLimitOf(limit: number | undefined): number {
+/**
+ * 纯函数：把调用方给的原始 `limit` 夹到 [`1`, `MAX_MESSAGE_PAGE_LIMIT`]。
+ *
+ * **导出给判据直接单测原始值的夹取**（H8 的教训）：以前只能在 `data.command` 里
+ * 记录**夹取之后**的页大小，却把用例描述写成"请求的原始 limit ≤500" —— 观察层与
+ * 断言层不一致。这里把夹取本身做成可直接调用的纯函数，原始 501 / 100000 ⇒ 500
+ * 由单测直接证明，命令层只负责断言"到达引擎的页大小 ≤500"。
+ */
+export function pageLimitOf(limit: number | undefined): number {
   if (limit === undefined) return DEFAULT_MESSAGE_PAGE_LIMIT;
   const n = Math.floor(Number(limit));
   if (!Number.isFinite(n) || n <= 0) {
@@ -2110,7 +2133,13 @@ interface DisplayViewShape {
   excludedIds: Set<string>;
 }
 
-/** 视图扫描的页大小 = 引擎硬上限；扫描只保留边界与 marker，不保留消息数组 */
+/**
+ * 视图扫描的页大小 = 引擎硬上限；扫描只保留边界与 marker，不保留消息数组。
+ *
+ * 不导出：`= MAX_MESSAGE_PAGE_LIMIT` 这种**别名导出**会被 knip 的 duplicates 棘轮
+ * 记成"同一导出两个名字"（实测 9→10）。相等关系由 H8-LIMIT 从**源码 + 运行时常量**
+ * 两侧钉住（`MAX_MESSAGE_PAGE_LIMIT === 500` 且本行必须是那个别名）。
+ */
 const DISPLAY_VIEW_SCAN_LIMIT = MAX_MESSAGE_PAGE_LIMIT;
 
 /**
@@ -6975,9 +7004,19 @@ export function deleteMessagesByIds(ids: string[], knownSessionId?: string): num
      * 实际索引里一条都没变"的假成功。权威日志那一步（下面的墓碑）仍然照写：
      * 日志才是权威，索引可在下次打开时按日志重建。
      */
+    /**
+     * ★ P2-1：索引侧的隐藏**没有落地、也不会重试**（权威日志墓碑照写，但读路径
+     * 仍会从索引里看到这些行）⇒ 结构化 `WRITE_LOST`。
+     * 旧文案「没有可用的存储端口」会被 quiet-log 归成可重试的 `STORAGE_UNAVAILABLE`
+     * 并静默 —— 那等于把"压缩说移除了 N 条、实际还在"的假成功藏起来。
+     */
     reportPersistFailure(
       "message.deleteMessagesByIds",
-      new Error(port ? "端口已注册但没有 messages 能力" : "没有可用的存储端口"),
+      writeLostError(
+        port
+          ? "端口已注册但没有 messages 能力（查询索引里的隐藏未应用，且不会重试）"
+          : "没有可用的存储端口（查询索引里的隐藏未应用，且不会重试）",
+      ),
       "消息未在查询索引里隐藏（本次只写了权威日志的墓碑）",
     );
   }
@@ -7103,9 +7142,17 @@ function sessionIdsForMessages(ids: string[], knownSessionId?: string): Map<stri
     }
     /* 查不到归属**且调用方也没给会话** ⇒ 如实说出去（老实现这里静默 continue） */
     if (unresolved > 0 && !knownSessionId) {
+      /**
+       * ★ P2-1：这些 id 的**墓碑不会写入**（`bySession` 里没有它们），下次从日志
+       * 重建时消息会复活 —— 这是一次真的写丢失，不是"稍后重试"。
+       * 旧文案「镜像里查不到会话归属」被 quiet-log 归成 MIRROR_NOT_READY 并静默。
+       * 调用方仍能从 `getLastDeleteReport().unresolved` 读到同一个失败（不清零、不猜）。
+       */
       reportPersistFailure(
         "message.sessionIdsForMessages",
-        new Error("镜像里查不到会话归属（会话可能已被逐出）"),
+        writeLostError(
+          "镜像里查不到会话归属（会话可能已被逐出；本次这些消息的墓碑未写入，且不会重试）",
+        ),
         `本次 ${unresolved} / ${ids.length} 条消息未能判定归属：权威日志的墓碑不会写入 —— ` +
           "这些消息在下次从日志重建时会复活（调用方应传 knownSessionId）",
       );
@@ -7120,12 +7167,21 @@ function sessionIdsForMessages(ids: string[], knownSessionId?: string): Map<stri
    * 现在把"没写墓碑"真的说出去：`sessionIdsForMessages` 自己上报一次（通道用既有的
    * `reportPersistFailure`，语义正是"这次没生效"）。给**每个 id** 都报一次会刷屏，
    * 所以按"本次调用"报一条，带上条数与例子 —— 出问题时至少要能看出"哪一批没写墓碑"。
+   *
+   * ★ P2-1：这一支**没有端口能力可等**（连 `messages` 都没有），所以它不是
+   * "镜像未就绪、稍后会重试"，而是一次**真的写丢失**：墓碑不会写、也不会重放。
+   * 必须用结构化 `writeLostError`（WRITE_LOST），不能退回可重试的
+   * MIRROR_NOT_READY 文案被 quiet-log 静默；调用方同样拿不到归属（`unresolved`
+   * 由 `deleteMessagesByIds` 如实回报）。
    */
   reportPersistFailure(
     "message.sessionIdsForMessages",
-    new Error("端口已注册但没有 messages 能力（无法判定消息归属）"),
+    writeLostError(
+      "端口已注册但没有 messages 能力（会话归属无法查询，墓碑未写入且不会重试）",
+    ),
     `本次 ${ids.length} 条消息未能按会话分组（例：${ids.slice(0, 3).join(",") || "无"}）：` +
-      "权威日志的墓碑不会写入 —— 这些消息在下次从日志重建时会复活",
+      "调用方同样拿不到会话归属，权威日志的墓碑不会写入 —— " +
+      "这些消息在下次从日志重建时会复活",
   );
   return out;
 }

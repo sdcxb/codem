@@ -834,42 +834,6 @@ export function shouldFallbackToLegacy(): boolean {
 }
 
 /**
- * **写/删失败后的统一收尾**（B0-2，第 44 轮）。
- *
- * ## 它把"端口未接手"的两种态收敛成一步
- *
- * 每个写/删点原来是这个形状：
- * ```ts
- * if (domainWrite(...)) return;      // 端口接手
- * const db = getDatabase();          // ← 端口没接手：这里在 B 态下会抛
- * db.run(...); persistDatabase();
- * ```
- * 加上两态判据后要写三行；而这个形状在 22 个文件里要重复 180 多次 ——
- * 重复 180 次的东西，一定会有人写漏其中一种态。
- *
- * 所以收进一个函数：
- * - 返回 `true` → **调用方该走旧库**（A 态：端口未注册，旧库是唯一数据源）；
- * - 返回 `false` → B 态（端口在 rust，只是镜像没就绪）：已**如实上报**，调用方直接 return。
- *
- * 用法（写与删都一样）：
- * ```ts
- * if (domainWrite(T, rows, opts)) return;
- * if (!writeShouldFallBackToLegacy(opts.scope, opts.note)) return;
- * ...旧库写入...
- * ```
- *
- * @param scope 上报用的作用域（与其余 persist-failure 一致）
- * @param note 上报的说明（要说清"什么没写成"）
- * @returns 是否应当回退旧库
- */
-
-function writeShouldFallBackToLegacy(scope: string, note: string): boolean {
-  if (shouldFallbackToLegacy()) return true;
-  reportPersistFailure(scope, writeLostError(), note);
-  return false;
-}
-
-/**
  * **端口已注册但该域镜像未接手** → 如实上报，**不回退旧库**（第 17 轮，L4 收尾）。
  *
  * ## 为什么需要它（而不是直接 `return;`）
@@ -877,7 +841,7 @@ function writeShouldFallBackToLegacy(scope: string, note: string): boolean {
  * 删 A 态（旧库回退）时，写路径的形态是：
  * ```ts
  * if (domainWrite(T, rows, { scope, note })) return created;
- * if (!writeShouldFallBackToLegacy(scope, note)) return created;  // ← 里面**已经在上报**
+ * if (!shouldFallbackToLegacy()) return created;                 // 旧门控：B 态已上报
  * const db = getDatabase(); …旧 SQL…                              // ← 要删的是这一段
  * ```
  * 天真删法是连门控一起删、直接 `return created;` —— 那会把
@@ -894,8 +858,9 @@ function writeShouldFallBackToLegacy(scope: string, note: string): boolean {
  * 读路径不需要它：那里门控的返回值（`[]` / `null` / `0`）本身就是诚实的空结果，
  * 直接 `return X;` 即可。
  *
- * 全部站点换完之后，`shouldFallbackToLegacy()` 与 `writeShouldFallBackToLegacy()`
- * 就只剩"回滚开关已退役"这一个答案了 —— 那是 L4 真正结束的标志。
+ * 全部站点换完之后，`shouldFallbackToLegacy()` 就只剩"回滚开关已退役"这一个答案了
+ * —— 那是 L4 真正结束的标志。P3-1：旧的写侧门控 `writeShouldFallBackToLegacy`
+ * 已**整段删除**（零调用；保留它只会给将来留一个"以为有回退、其实没有"的误导出口）。
  */
 export function reportWriteNotAccepted(
   scope: string,

@@ -19,12 +19,14 @@
  * 6. **落盘通道健壮**：追加失败不覆盖已有文件、不永久关闭、不递归上报、flushedCount 只在成功后推进。
  *
  * 变异自证：把 `reportWriteNotAccepted` 改回 `new Error("端口…未接手")` ⇒ SQL-13 红；
- * 把 flush 改回"每次刷新都写" ⇒ SQL-15 的行数从 1 变多。
+ * 把 flush 改回"每次刷新都写" ⇒ SQL-15 的行数从 1 变多；
+ * 把任一次性写丢失哨兵改回 `new Error("端口未接手…")` ⇒ SQL-34 红（类扫描，不靠两条字面量）。
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync, readdirSync } from "fs";
-import { join } from "path";
+import { join, relative } from "path";
+import ts from "typescript";
 
 const fileWrites = vi.hoisted(() => [] as Array<{ path: string; content: string }>);
 const fsState = vi.hoisted(() => ({
@@ -760,25 +762,564 @@ describe("SQL：一次性写丢失必须可见（QF-3）", () => {
     expect(allLines().map((l) => l.scope).sort()).toEqual(["settings.setSetting", "store.saveMessages"]);
   });
 
-  it("SQL-34：一次性写丢失的调用点必须给结构化 WRITE_LOST（禁止再传通用『端口未接手』文本）", () => {
-    const src = join(__dirname, "..");
-    const offenders: string[] = [];
-    for (const file of walkTs(src)) {
-      if (file.endsWith(join("storage", "persist-failure.ts"))) continue; // 文档里保留旧写法作为解释
-      const text = readFileSync(file, "utf8");
-      if (/new Error\("端口未接手（该域镜像未注册或未就绪）"\)/.test(text)) offenders.push(file);
-      if (/new Error\("端口已注册但该域镜像未接手/.test(text)) offenders.push(file);
-    }
-    expect(offenders, `这些调用点还会把写丢失交给文案分类（会被误判成可重试）：${offenders.join(", ")}`).toEqual([]);
+  /**
+   * SQL-34（P2-1 加强）：**类扫描**，不是两条字面量。
+   *
+   * 现场：上一版只钉 `new Error("端口未接手（该域镜像未注册或未就绪）")` 与
+   * `new Error("端口已注册但该域镜像未接手…")` 两条**逐字**文本 —— 换个域名的
+   * 通用哨兵（`v2Session.save`、`flashcard.review`、`noteVersion.*`、`telemetry.clearAll`）
+   * 照样漏过去，而它们都会被 quiet-log 归成可重试的 `MIRROR_NOT_READY` 并抑制。
+   *
+   * 现在扫 src 下全部 .ts / .tsx（含 `core/llm/tools` 等非 storage 路径）里
+   * `new Error/StorageError(...)` 与 `report*(...)` 的**字符串实参/字符串分支**：
+   * 含 `端口未接手 | 端口已注册但…镜像未接手 | 未被接受` 的，只有三种下场：
+   * 1. 结构化 `new StorageError("WRITE_LOST", …)`（自动合法）；
+   * 2. 调用 `writeLostError(...)`（不是 NewExpression，天然不在打击面）；
+   * 3. 在 `tools/audit/storage-quiet-log-allowlist.json` 逐条登记且**理由成立**。
+   *
+   * 白名单反向断言：每条登记都必须**仍然命中**（陈旧条目 ⇒ 红），否则它会慢慢变成筐。
+   */
+  it("SQL-34：quiet-log 抑制类扫描（src/**/*.ts(x)）—— 写路径只许 WRITE_LOST / 真排队 DEFERRED / 白名单", () => {
+    const hits = scanQuietWriteSentinels();
+    const allowlist = JSON.parse(
+      readFileSync(join(__dirname, "..", "..", "tools", "audit", "storage-quiet-log-allowlist.json"), "utf8"),
+    ) as {
+      entries: Array<{
+        file: string;
+        phrase: string;
+        reasonKind: string;
+        reason: string;
+        evidence: { line: number; function: string; snippet: string };
+      }>;
+    };
+    const allowed = new Set(allowlist.entries.map((e) => `${e.file}|${e.phrase}`));
+    const keyOf = (h: QuietSentinelHit) => `${h.file}|${h.phrase}`;
 
+    const offenders = hits
+      .filter((h) => !h.structuredWriteLost && !allowed.has(keyOf(h)))
+      .map((h) => `${h.file}:${h.line} [${h.phrase}] ${h.text}`);
+    expect(
+      offenders,
+      `这些消息会被 quiet-log 归成可重试/不可操作并**抑制**，一次性写丢失必须改用 writeLostError()，` +
+        `真排队必须给带重试证据的 StorageError("DEFERRED", …)（否则登记白名单并写清真实理由）：\n${offenders.join("\n")}`,
+    ).toEqual([]);
+
+    // 反向对照：扫描器必须真的在扫（否则"零违规"可能是恒真）
+    expect(hits.length, "类扫描一条都没命中 ⇒ AST/分类器失效（假绿）").toBeGreaterThan(0);
+    expect(
+      hits.map(keyOf),
+      "已知读路径/显式抛出命中必须仍在扫描结果里（证明抑制类分片都在打击面内）",
+    ).toEqual(expect.arrayContaining(["src/core/session/executor.ts|port-not-taken"]));
+    expect(
+      hits.map(keyOf),
+      "读路径的 MIRROR_NOT_READY 必须被分类扫到（只钉三条字面量会漏掉它）",
+    ).toEqual(expect.arrayContaining(["src/core/llm/tools/show-todo.ts|mirror-not-ready"]));
+
+    // 白名单不许有陈旧条目：登记了却扫不到 ⇒ 删掉它，别把筐越攒越大
+    const used = new Set(hits.map(keyOf));
+    const stale = allowlist.entries.filter((e) => !used.has(`${e.file}|${e.phrase}`)).map((e) => `${e.file}|${e.phrase}`);
+    expect(stale, `白名单条目已不再命中（陈旧登记）：${stale.join(", ")}`).toEqual([]);
+
+    const ROOT = join(__dirname, "..", "..");
+    const REASON_KINDS = new Set([
+      "non-write",
+      "loud-throw",
+      "test-only",
+      "deferred",
+      "non-sentinel",
+      /** 非用户数据（遥测等）：写不进去不影响用户，抑制是刻意的；必须写清为什么不是用户数据 */
+      "non-user-data",
+    ]);
+    for (const entry of allowlist.entries) {
+      expect(entry.reason.trim().length, `白名单 ${entry.file} 必须写明理由`).toBeGreaterThan(20);
+      expect([...REASON_KINDS], `白名单 ${entry.file} 的分类`).toContain(entry.reasonKind);
+      /**
+       * 理由必须**可验证**：不能只写"这里不会发生"。
+       * 引用的函数必须仍在文件里、引用的代码片段必须仍在该行上 —— 否则半年后没人能确认
+       * 这条登记还对得上任何一行（白名单会慢慢变成筐）。
+       */
+      expect(entry.evidence, `白名单 ${entry.file} 必须给出 line/function/snippet 证据`).toBeTruthy();
+      const abs = join(ROOT, entry.file);
+      const fileText = readFileSync(abs, "utf8");
+      const fn = escapeRegExp(entry.evidence.function);
+      expect(
+        fileText,
+        `白名单 ${entry.file} 的理由引用的函数 ${entry.evidence.function} 已不存在`,
+      ).toMatch(new RegExp(`(?:function|const|let|var|class)\\s+${fn}\\b|\\b${fn}\\s*\\(`));
+      const anchored = hits.some((h) => {
+        if (h.file !== entry.file || h.phrase !== entry.phrase || h.line !== entry.evidence.line) return false;
+        /**
+         * snippet 允许落在命中行附近 ±3 行：report 调用的消息常常在下一行的
+         * `new Error(...)` 里，但这条登记锚定的仍是**同一个调用**。
+         */
+        const around = linesAround(abs, entry.evidence.line, 3);
+        return around.includes(entry.evidence.snippet);
+      });
+      expect(
+        anchored,
+        `白名单 ${entry.file} 的理由与代码对不上（line=${entry.evidence.line} / snippet=${entry.evidence.snippet}）`,
+      ).toBe(true);
+      /**
+       * 这条纪律是任务里点名的假理由形态：report 通道对**存储 scope** 一律经过
+       * `quiet-log.noteStorageFailure`，所以"不经过 quiet-log"这句话只对**真正的
+       * throw（且没被 catch 后上报）**才可能成立，静态上无法证明 —— 直接禁止出现。
+       * 要说不抑制，就只能落到 `GENERIC`（分类器 suppress=false）或写丢失。
+       */
+      expect(
+        entry.reason,
+        `白名单 ${entry.file} 的理由不许声称 report 通道"不经过 quiet-log"（存储 scope 会经过）`,
+      ).not.toMatch(/不(?:经|走)过?\s*quiet-log|不进入\s*quiet-log/i);
+    }
+
+    // 本轮真正转换过的站点：一律结构化（源级断言，防止只改测试不改生产）
     for (const rel of [
+      ["core", "storage", "v2-session.ts"],
+      ["core", "llm", "tools", "show-todo.ts"],
+      ["core", "knowledge", "flashcard-store.ts"],
+      ["core", "knowledge", "storage.ts"],
+      ["core", "telemetry", "telemetry.ts"],
+      // QF-3 起的四个一次性写丢失站点（这条断言原来就在，不能因为换扫描器而丢）
       ["core", "goal", "goal.ts"],
       ["core", "inbox", "inbox-storage.ts"],
       ["core", "issue", "issue-storage.ts"],
       ["core", "squad", "squad-storage.ts"],
+      // P2-1 本轮补的抑制类写丢失站点
+      ["core", "llm", "feedback.ts"],
+      ["core", "storage", "message.ts"],
+      ["store.ts"],
+      ["core", "environment", "file-change-tracker.ts"],
     ]) {
-      const text = readFileSync(join(src, ...rel), "utf8");
-      expect(text, `${rel.join("/")} 必须用 writeLostError()`).toContain("writeLostError()");
+      const text = readFileSync(join(__dirname, "..", ...rel), "utf8");
+      expect(text, `${rel.join("/")} 的写路径必须用 writeLostError()`).toContain("writeLostError(");
+    }
+    const trimSrc = readFileSync(join(__dirname, "..", "core", "storage", "message.ts"), "utf8");
+    expect(
+      trimSrc,
+      "trimIndexedMessages 的镜像未就绪必须是显式 DEFERRED（消息里带重跑证据）",
+    ).toMatch(/new (?:Quiet)?StorageError\(\s*"DEFERRED",\s*"sessions 域镜像未就绪（本次索引裁剪跳过；裁剪幂等，下次启动维护会重跑）"/);
+  });
+
+  /**
+   * SQL-34b：**变异自证**。
+   *
+   * 只断言"现在没有违规"不够 —— 要证明把一行改回旧写法，扫描会**真的变红**。
+   * 这里在内存里变异 `store.saveMessages` 的源码（不写盘），再喂给同一个扫描器。
+   */
+  it("SQL-34b：变异自证——还原任一转换站点的旧静默哨兵 ⇒ 扫描必红", () => {
+    // ① storage-unavailable 类：store.saveMessages
+    const storeAbs = join(__dirname, "..", "store.ts");
+    const storeSrc = readFileSync(storeAbs, "utf8");
+    const LOST = 'writeLostError("本进程没有可用存储（端口未注册；本次消息未保存且不会重试）")';
+    expect(storeSrc, "变异前提：转换后的 writeLostError 必须还在").toContain(LOST);
+    const storeMutated = storeSrc.replace(LOST, 'new Error("本进程没有可用存储（端口未注册）")');
+    expect(storeMutated).not.toBe(storeSrc);
+    const storeHits = scanQuietWriteSentinels(new Map([[storeAbs, storeMutated]]));
+    expect(
+      storeHits.filter((h) => h.file === "src/store.ts" && h.phrase === "storage-unavailable").length,
+      "还原成旧哨兵后扫描器必须命中（否则 SQL-34 是假绿）",
+    ).toBeGreaterThan(0);
+
+    // ② mirror-not-ready 类：message.sessionIdsForMessages（墓碑不写的那条）
+    const msgAbs = join(__dirname, "..", "core", "storage", "message.ts");
+    const msgSrc = readFileSync(msgAbs, "utf8");
+    const msgMutated = msgSrc.replace(
+      /writeLostError\(\s*"镜像里查不到会话归属[^"]*",?\s*\)/,
+      'new Error("镜像里查不到会话归属（会话可能已被逐出）")',
+    );
+    expect(msgMutated, "变异前提：墓碑未写的那条 writeLostError 必须还在").not.toBe(msgSrc);
+    const msgHits = scanQuietWriteSentinels(new Map([[msgAbs, msgMutated]]));
+    expect(
+      msgHits.filter((h) => h.file === "src/core/storage/message.ts" && h.phrase === "mirror-not-ready").length,
+      "MIRROR_NOT_READY 类也必须能被变异打红（只测 storage-unavailable 会漏）",
+    ).toBeGreaterThan(0);
+  });
+
+  /**
+   * SQL-34d：DEFERRED 的免登记资格只能来自**真的会自动重跑**。
+   *
+   * 旧正则收 `重试` / `稍后` / `下次`，于是 `StorageError("DEFERRED", "…不会重试")`、
+   * `"请稍后手动重试"` 都被自动合法化 —— 把一次性写丢失说成排队。这里在内存里
+   * 变异 `trimIndexedMessages` 的 DEFERRED 文案，喂给同一个扫描器，断言它必须红。
+   */
+  it("SQL-34d：DEFERRED 带否定/手动重试文案 ⇒ SQL-34 必红（不许自动合法化）", () => {
+    const msgAbs = join(__dirname, "..", "core", "storage", "message.ts");
+    const msgSrc = readFileSync(msgAbs, "utf8");
+    const GENUINE = '"sessions 域镜像未就绪（本次索引裁剪跳过；裁剪幂等，下次启动维护会重跑）"';
+    expect(msgSrc, "变异前提：真 DEFERRED 的源码锚点必须还在").toContain(GENUINE);
+
+    const redVariants = [
+      '"sessions 域镜像未就绪（不会重试）"',
+      '"sessions 域镜像未就绪（请稍后手动重试）"',
+      '"sessions 域镜像未就绪（写入已排队，但不会重试）"',
+    ];
+    for (const variant of redVariants) {
+      const mutated = msgSrc.replace(GENUINE, variant);
+      expect(mutated, `变异必须生效：${variant}`).not.toBe(msgSrc);
+      const hits = scanQuietWriteSentinels(new Map([[msgAbs, mutated]]));
+      expect(
+        hits.filter((h) => h.file === "src/core/storage/message.ts" && h.phrase === "deferred").length,
+        `声明 DEFERRED 却没有自动重跑证据（${variant}）⇒ SQL-34 必须红`,
+      ).toBeGreaterThan(0);
+    }
+  }, 30_000);
+
+  /** SQL-34e：真排队/下次维护仍然免登记（别把闸门焊死成"一律红"） */
+  it("SQL-34e：DEFERRED 带已排队/下次启动维护证据 ⇒ 免登记（保持安静）", () => {
+    const msgAbs = join(__dirname, "..", "core", "storage", "message.ts");
+    const msgSrc = readFileSync(msgAbs, "utf8");
+    const GENUINE = '"sessions 域镜像未就绪（本次索引裁剪跳过；裁剪幂等，下次启动维护会重跑）"';
+    expect(msgSrc, "变异前提：真 DEFERRED 的源码锚点必须还在").toContain(GENUINE);
+
+    const allowedVariants = [
+      '"sessions 域镜像未就绪（写入已排队）"',
+      '"sessions 域镜像未就绪（裁剪幂等，下次启动维护会重跑）"',
+    ];
+    for (const variant of allowedVariants) {
+      const mutated = msgSrc.replace(GENUINE, variant);
+      expect(mutated, `变异必须生效：${variant}`).not.toBe(msgSrc);
+      const hits = scanQuietWriteSentinels(new Map([[msgAbs, mutated]]));
+      expect(
+        hits.filter((h) => h.file === "src/core/storage/message.ts" && h.phrase === "deferred"),
+        `带明确重跑证据的 DEFERRED 应免登记（${variant}）`,
+      ).toEqual([]);
+    }
+  }, 30_000);
+
+  /**
+   * SQL-34c：白名单里的读路径必须真的是读路径 —— 失败分支**之前**没有写调用。
+   *
+   * `notebook.refreshCounts` / `maintenance.invariantAudit` 是任务点名要保留安静的
+   * 只读站点；这里不是靠理由文字自证，而是把函数体从函数头切到上报行，断言中间
+   * 没有 `domainWrite` / `domainDelete` / 消息写入调用。
+   */
+  it("SQL-34c：读路径白名单（refreshCounts / invariantAudit）在失败分支之前没有写动作", () => {
+    const root = join(__dirname, "..", "..");
+    const allowSrc = readFileSync(join(root, "tools", "audit", "storage-quiet-log-allowlist.json"), "utf8");
+    const allow = JSON.parse(allowSrc) as {
+      entries: Array<{ file: string; phrase: string; reasonKind: string; evidence: { line: number; function: string } }>;
+    };
+    const cases = [
+      { file: "src/core/knowledge/storage.ts", fn: "refreshNotebookCounts", phrase: "mirror-not-ready" },
+      { file: "src/core/storage/maintenance.ts", fn: "auditInvariantsForSessions", phrase: "mirror-not-ready" },
+    ];
+    for (const c of cases) {
+      const entry = allow.entries.find((e) => e.file === c.file && e.phrase === c.phrase);
+      expect(entry, `${c.file} 必须逐条登记（读路径允许安静，但要可审查）`).toBeTruthy();
+      expect(entry!.reasonKind, `${c.file} 的读路径理由必须是 non-write`).toBe("non-write");
+      const text = readFileSync(join(root, c.file), "utf8");
+      const lines = text.split(/\r?\n/);
+      const fnStart = text.search(new RegExp(`(?:function|const|let|var|class)\\s+${c.fn}\\b`));
+      expect(fnStart, `${c.file} 里找不到函数 ${c.fn}`).toBeGreaterThanOrEqual(0);
+      const hitLineStart = lines.slice(0, entry!.evidence.line - 1).join("\n").length + 1;
+      const branch = text.slice(fnStart, Math.max(fnStart, hitLineStart));
+      expect(
+        branch,
+        `${c.file} 的上报在写动作之前吗？（读路径白名单必须验证它是读）`,
+      ).not.toMatch(/domainWrite\s*\(|domainDelete\s*\(|writeMessageIndex\s*\(|appendMessage\s*\(/);
     }
   });
+
+  it("SQL-35：v2Session.save 即使没有生产调用方，单元调用也必须是 WRITE_LOST；死的 delete 已删", async () => {
+    setStoragePort(null); // 端口未注册 = domainWrite 未接手（一次性写，不会重试）
+    const details = captureDetails();
+    const { saveV2Session } = await import("../core/storage/v2-session");
+    saveV2Session({
+      id: "v2-1",
+      projectId: "p1",
+      title: "会话",
+      messages: [],
+      totalUsage: { promptTokens: 0, completionTokens: 0, cost: 0 },
+      createdAt: 1,
+      updatedAt: 2,
+    } as never);
+    await flushQuietStorageLog();
+
+    const lost = details.filter((d) => d.area === "v2Session.save");
+    expect(lost, "v2 会话未保存必须让用户看见一次").toHaveLength(1);
+    expect(lost[0].code, "必须是结构化 WRITE_LOST（不许退化成 MIRROR_NOT_READY/GENERIC）").toBe("WRITE_LOST");
+    expect(lost[0].notify, "写丢失不许静默").not.toBe(false);
+    expect(lastLine()).toMatchObject({ scope: "v2Session.save", code: "WRITE_LOST", retryable: false });
+
+    // 删除路径：模块私有、零调用 ⇒ 整段删除（instead of 留一条永远不执行的旧哨兵）
+    const src = readFileSync(join(__dirname, "..", "core", "storage", "v2-session.ts"), "utf8");
+    expect(src, "deleteV2Session 必须不存在（不是只有注释/无人调用）").not.toMatch(/\bfunction\s+deleteV2Session\b/);
+    expect(src, "删除路径的旧哨兵也不许残留").not.toContain("v2Session.delete");
+    expect(src, "不许再出现『会话域端口未接手』的通用文案").not.toMatch(/new Error\(\s*["'`]会话域端口未接手/);
+    setStoragePort(null);
+  });
 });
+
+/* ======================================================================
+ * SQL-34 的 AST 类扫描器（P2-1：不再钉三条字面量，而是扫 quiet-log 的**抑制类**）
+ * ====================================================================== */
+
+interface QuietSentinelHit {
+  file: string;
+  line: number;
+  /** 命中的短语分类（与白名单对齐） */
+  phrase: string;
+  /** 已经在 `new StorageError("WRITE_LOST", …)` 里显式声明丢失 ⇒ 合法 */
+  structuredWriteLost: boolean;
+  /** 命中形态：report 调用 / 显式 throw / 其它（赋值、返回对象等） */
+  kind: "report" | "throw" | "other";
+  /** 该行原文（白名单的 snippet 锚点要逐字对上它） */
+  lineText: string;
+  /** 供失败信息展示的调用形态 */
+  text: string;
+}
+
+/**
+ * 旧的三条"写丢失哨兵"短语。
+ *
+ * ⚠️ 它们只用于 `new Error(...)`（显式 throw / 兜底串）：report 调用已改由
+ * `classifyStorageFailure` 做**整类**判定（见 `scanQuietWriteSentinels`）。
+ * 保留它们是为了让"显式抛出的写丢失哨兵"仍然有扫描面（executor / fork）。
+ */
+const QUIET_SENTINEL_PHRASES: Array<{ id: string; re: RegExp }> = [
+  { id: "port-not-taken", re: /端口未接手/ },
+  { id: "mirror-not-taken", re: /端口已注册但.*镜像未接手/ },
+  { id: "write-not-accepted", re: /未被接受/ },
+];
+
+/** 真正会进 quiet-log 的上报通道（advisory 永远允许提示，不在抑制面里） */
+const REPORT_FAILURE_CALLS = new Set(["reportPersistFailure", "reportActionFailure", "reportWriteNotAccepted"]);
+
+/**
+ * 声明 DEFERRED 时，消息里必须有"确实会重跑"的证据（否则只是把丢失说成排队）。
+ *
+ * ⚠️ 刻意**不**收 `重试` / `稍后` / `下次` / `queued` / `deferred` / `retry` 这些泛词：
+ * 它们既能描述"稍后自动重放"，也能描述"请稍后手动重试" —— 后者恰恰是**没人会替你重试**。
+ * 否定词一旦出现（`不会` / `不再` / `无需` / `手动重试` / `放弃`），即使同时写了
+ * `已排队` 也不放行（"已排队但不会重试"仍然是丢失）。
+ */
+const DEFERRED_EVIDENCE_RE = /已排队|写入已排队|重放|重跑|下次启动|下次维护|retry scheduled/i;
+const DEFERRED_NEGATION_RE = /不会|不再|无需|手动重试|放弃/;
+
+/** 是否真的是"会自动重跑"的 DEFERRED（否定/手动重试一律不认） */
+function isGenuineDeferredEvidence(messageTexts: string[]): boolean {
+  const text = messageTexts.join(" ");
+  return DEFERRED_EVIDENCE_RE.test(text) && !DEFERRED_NEGATION_RE.test(text);
+}
+
+/** 生产代码（`src/**`，去掉 `src/test/**` 与 `*.test.ts(x)`；含 .tsx） */
+function productionSources(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "test" || entry.name === "node_modules") continue;
+      productionSources(abs, out);
+    } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+      out.push(abs);
+    }
+  }
+  return out;
+}
+
+/** 一个节点下所有字符串/模板字面量的文本（AST 不含注释，所以文档里的旧写法不会误报） */
+function literalTexts(node: ts.Node): string[] {
+  const out: string[] = [];
+  const walk = (n: ts.Node): void => {
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) out.push(n.text);
+    else if (ts.isTemplateExpression(n)) {
+      out.push(n.head.text);
+      for (const span of n.templateSpans) out.push(span.literal.text);
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return out;
+}
+
+/** 转义正则元字符（白名单里的函数名） */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 命中行附近 ±radius 行的源码（白名单 snippet 校验用） */
+function linesAround(abs: string, line: number, radius: number): string {
+  const lines = readFileSync(abs, "utf8").split(/\r?\n/);
+  return lines.slice(Math.max(0, line - 1 - radius), line + radius).join("\n");
+}
+
+/** 该节点是否位于某个报告调用的"错误/发现消息"实参里（避免与 report 扫描重复计数） */
+function insideReportMessage(node: ts.Node, sf: ts.SourceFile): boolean {
+  let cur: ts.Node | undefined = node;
+  for (;;) {
+    const parent = cur.parent;
+    if (!parent) return false;
+    if (ts.isCallExpression(parent) && REPORT_FAILURE_CALLS.has(parent.expression.getText(sf))) {
+      return parent.arguments[1] === cur;
+    }
+    if (ts.isFunctionLike(parent) || ts.isStatement(parent) || ts.isSourceFile(parent)) return false;
+    cur = parent;
+  }
+}
+
+/** 命中形态：显式 `throw`（响亮失败）还是别的 */
+function hitKind(node: ts.Node): "throw" | "other" {
+  let cur: ts.Node | undefined = node.parent;
+  for (;;) {
+    if (!cur) return "other";
+    if (ts.isThrowStatement(cur)) return "throw";
+    if (ts.isFunctionLike(cur) || ts.isStatement(cur) || ts.isSourceFile(cur)) return "other";
+    cur = cur.parent;
+  }
+}
+
+/**
+ * 识别 `new StorageError("CODE", "message")`（含 `StorageError` 的别名，如
+ * `telemetry.ts` 的 `QuietStorageError`）。
+ *
+ * 这是"是不是写丢失/是不是真排队"的**生产者声明**：声明为 WRITE_LOST 直接合法；
+ * 声明为 DEFERRED 还必须带**重跑证据**（否则扫描器不认 —— "stays quiet only if
+ * genuinely queued"）。声明为 MIRROR_NOT_READY / STORAGE_UNAVAILABLE / TRANSIENT
+ * 等于自称可重试，同样是抑制类，必须走白名单审查。
+ */
+function structuredStorageCode(
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+): { code: string; messageTexts: string[] } | null {
+  if (!ts.isNewExpression(expr)) return null;
+  const ctor = expr.expression.getText(sf);
+  if (!/StorageError$/.test(ctor)) return null;
+  const args = expr.arguments ?? [];
+  const codeArg = args[0];
+  if (!codeArg || !ts.isStringLiteral(codeArg)) return null;
+  return { code: codeArg.text, messageTexts: args.slice(1).flatMap((a) => literalTexts(a)) };
+}
+
+/**
+ * 扫描生产代码里的 **quiet-log 抑制类**：
+ *
+ * 1. `new Error(...)` / `new StorageError(...)` 里的旧三条写丢失哨兵（显式 throw 也要能被看见，
+ *    实际是否可见由白名单理由说明）—— 原来的打击面，不缩小；
+ * 2. `reportPersistFailure` / `reportActionFailure` / `reportWriteNotAccepted` 的**消息实参**：
+ *    只要 `classifyStorageFailure` 判成 `suppress=true`（MIRROR_NOT_READY /
+ *    STORAGE_UNAVAILABLE / TRANSIENT / unactionable），就是**抑制类**；
+ *    - 结构化 `WRITE_LOST` ⇒ 自动合法；
+ *    - 结构化 `DEFERRED` 且消息带重跑证据 ⇒ 自动合法；
+ *    - 其余一律违规（除非白名单逐条登记）。
+ *
+ * 为什么只扫 report 调用的消息：抑制只发生在 `reportFailure` 内部（`isStorageFailureScope`），
+ * 一个从不被上报的 `new Error(...)` 再像写丢失也不会被静默。显式 throw 的哨兵由第 1 条守着。
+ *
+ * @param overrides 测试用：绝对路径 → 替换后的源码（变异自证时不必写盘）
+ */
+function scanQuietWriteSentinels(overrides?: ReadonlyMap<string, string>): QuietSentinelHit[] {
+  const root = join(__dirname, "..");
+  const hits: QuietSentinelHit[] = [];
+  for (const abs of productionSources(root)) {
+    const text = overrides?.get(abs) ?? readFileSync(abs, "utf8");
+    // 便宜的前置过滤：一个关键词都没有就不可能命中抑制类（中英词表都覆盖，
+    // 否则 `new Error("write lost / queued / storage unavailable")` 这类英文消息会被漏扫）
+    if (
+      !/端口|镜像|未就绪|排队|超时|存储|写入|丢|quiet-log|mirror|storage|write|deferred|queued|retry|busy|locked|disk|space|permission|readonly|corrupt|timeout|timed out/i.test(
+        text,
+      )
+    ) {
+      continue;
+    }
+    const sf = ts.createSourceFile(
+      abs,
+      text,
+      ts.ScriptTarget.ES2021,
+      true,
+      abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
+    const file = relative(join(__dirname, "..", ".."), abs).replace(/\\/g, "/");
+    const lines = text.split(/\r?\n/);
+    const record = (
+      node: ts.Node,
+      phrase: string,
+      structuredWriteLost: boolean,
+      kind: QuietSentinelHit["kind"],
+      textOfCall: string,
+    ): void => {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      hits.push({
+        file,
+        line,
+        phrase,
+        structuredWriteLost,
+        kind,
+        lineText: (lines[line - 1] ?? "").trim(),
+        text: textOfCall.length > 120 ? `${textOfCall.slice(0, 117)}…` : textOfCall,
+      });
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isNewExpression(node)) {
+        const ctor = node.expression.getText(sf);
+        if (ctor === "Error" || /StorageError$/.test(ctor)) {
+          const args = node.arguments ?? [];
+          const texts = args.flatMap((a) => literalTexts(a));
+          const first = args[0];
+          const structured =
+            /StorageError$/.test(ctor) && first !== undefined && ts.isStringLiteral(first) && first.text === "WRITE_LOST";
+          // report 消息实参里的 new Error 由下面的 report 扫描统一判定，避免同一站点重复记账
+          if (!insideReportMessage(node, sf)) {
+            for (const phrase of QUIET_SENTINEL_PHRASES) {
+              if (texts.some((t) => phrase.re.test(t))) {
+                record(node, phrase.id, structured, hitKind(node), `new ${ctor}(${texts.join(" | ")})`);
+              }
+            }
+          }
+        }
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf);
+        if (REPORT_FAILURE_CALLS.has(callee)) {
+          const areaArg = node.arguments[0];
+          const areaTexts = areaArg ? literalTexts(areaArg) : [];
+          /**
+           * 只对**存储 scope** 的 report 判定抑制（`quiet-log` 的入口条件）。
+           * `area` 不是字面量时保守纳入（它的值可能来自存储域）；字面量且非存储面 ⇒ 跳过，
+           * 例如 `reportActionFailure("app.forkSession", …)` 根本不会进 quiet-log。
+           */
+          const area = areaTexts.length > 0 ? areaTexts.join("") : null;
+          if (area !== null && !isStorageFailureScope(area)) {
+            ts.forEachChild(node, visit);
+            return;
+          }
+          const msgArg = node.arguments[1];
+          if (msgArg !== undefined) {
+            const literalMsg = literalTexts(msgArg);
+            const structured = structuredStorageCode(msgArg, sf);
+            let suppressionCode: string | null = null;
+            if (structured) {
+              if (structured.code === "WRITE_LOST") {
+                // 生产者显式声明丢失 ⇒ 合法（不管消息文本长什么样）
+              } else if (structured.code === "DEFERRED" && isGenuineDeferredEvidence(structured.messageTexts)) {
+                // 真排队：有重跑证据 ⇒ 合法（保持安静是 deferred 的语义）
+              } else if (["MIRROR_NOT_READY", "STORAGE_UNAVAILABLE", "TRANSIENT", "DEFERRED"].includes(structured.code)) {
+                suppressionCode = structured.code;
+              } else {
+                const c = classifyStorageFailure(structured.messageTexts.join(" "), structured.code);
+                if (c.suppress) suppressionCode = c.code;
+              }
+            } else {
+              for (const t of literalMsg) {
+                const c = classifyStorageFailure(t);
+                if (c.suppress) {
+                  suppressionCode = c.code;
+                  break;
+                }
+              }
+            }
+            if (suppressionCode) {
+              const phrase = suppressionCode.toLowerCase().replace(/_/g, "-");
+              record(
+                node,
+                phrase,
+                false,
+                "report",
+                `${callee}(…${(structured?.messageTexts ?? literalMsg).join(" | ")}…)`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+}

@@ -25,7 +25,7 @@ import { FileChangeStorage, type ChangedFile } from "../storage/file-change-stor
 import { psQuote } from "../utils/ps-command";
 import { GIT_BATCH_SENTINEL, parseGitBatchOutput, runGitBatchCommands, runGitCommand } from "../command-api";
 import { getStoragePort, hasStoragePort } from "../storage/port";
-import { reportActionFailure, reportPersistFailure } from "../storage/persist-failure";
+import { reportActionFailure, reportPersistFailure, writeLostError } from "../storage/persist-failure";
 
 const MAX_PATCH_BYTES = 500_000;
 const MAX_FILES_LIST_BYTES = 2_000_000;
@@ -670,9 +670,14 @@ export class FileChangeTracker {
        */
       if (!hasStoragePort()) {
         // 第 100 轮分诊：**回滚这个动作没执行**（读不到记录），不是"写盘失败" ⇒ action。
+        /**
+         * ★ P2-1：但这次**不会重试**（没有端口，也没有排队/重放）—— 用户点"回滚"，
+         * 什么都没发生。旧文案「端口未注册（本进程没有可用存储）」会被 quiet-log
+         * 归成 STORAGE_UNAVAILABLE 并静默 ⇒ 必须给结构化 WRITE_LOST。
+         */
         reportActionFailure(
           "fileChange.revert",
-          new Error("端口未注册（本进程没有可用存储）"),
+          writeLostError("端口未注册（本进程没有可用存储；回滚未执行且不会重试）"),
           `回滚未执行：读不到变更记录 ${artifactId}，请稍后重试`,
         );
       } else if (readError) {

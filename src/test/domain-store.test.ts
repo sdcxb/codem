@@ -13,6 +13,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync } from "fs";
+import { join } from "path";
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import {
@@ -79,6 +81,22 @@ describe("两态判据：端口未注册（A） vs 端口在但镜像未就绪�
     setStoragePort(port);
     expect(shouldFallbackToLegacy(), "镜像没就绪 ≠ 该回退：回退会写进另一个数据源").toBe(false);
     expect(domainPort(TABLE), "未就绪 → 端口层面确实不可用").toBeNull();
+  });
+
+  it("P3-1：死门控 writeShouldFallBackToLegacy 已整段删除（零调用；源码断言）", () => {
+    /*
+     * 这条门控在 A 态已不存在的今天恒为 false（端口在 ⇒ 上报后 return；
+     * 端口不在 ⇒ 旧库也不存在）。它没有任何调用方，留着只会让下一个人
+     * 以为"写路径还有回退"。删除是唯一不会误导的处置 —— 这里从源码侧钉住。
+     */
+    const src = readFileSync(join(__dirname, "..", "core", "storage", "domain-store.ts"), "utf8");
+    expect(src, "不许再定义/保留这条死门控").not.toMatch(/\bfunction\s+writeShouldFallBackToLegacy\b/);
+    expect(src, "不许再有调用形态（注释里只允许不带括号的历史说明）").not.toMatch(/\bwriteShouldFallBackToLegacy\s*\(/);
+    // 反向对照：同族的读门控仍在（不是把两态判据一起删了）
+    expect(src, "shouldFallbackToLegacy 必须还在（A/B 两态判据不能顺手删）").toMatch(
+      /\bfunction\s+shouldFallbackToLegacy\s*\(/,
+    );
+    expect(shouldFallbackToLegacy, "读门控仍可调用").toBeTypeOf("function");
   });
 });
 

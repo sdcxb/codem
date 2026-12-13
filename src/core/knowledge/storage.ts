@@ -21,7 +21,7 @@ import {
   reportWriteNotAccepted,
 } from "../storage/domain-store";
 import { getStoragePort, hasStoragePort } from "../storage/port";
-import { reportActionFailure, reportAdvisory, reportPersistFailure } from "../storage/persist-failure";
+import { reportActionFailure, reportAdvisory, reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import type {
   Notebook,
   NotebookSource,
@@ -1857,11 +1857,13 @@ export function saveNoteVersion(noteId: string, versionNote?: string): void {
   if (!note) {
     reportPersistFailure(
       "noteVersion.save",
-      new Error(
-        domainPortRegistered()
-          ? "端口已注册但 notes 镜像未接手（未就绪 / 未镜像）"
-          : `notes 里没有 id=${noteId}`,
-      ),
+      /*
+       * P2-1：镜像未接手 = 这次版本写入**没有落地、也不会重试** ⇒ 结构化 WRITE_LOST；
+       * 旧文案会被 quiet-log 归成 MIRROR_NOT_READY 并抑制，自动版本历史就静默断档了。
+       */
+      domainPortRegistered()
+        ? writeLostError("端口已注册但 notes 镜像未接手（本次版本未保存且不会重试）")
+        : new Error(`notes 里没有 id=${noteId}`),
       domainPortRegistered()
         ? `笔记 ${noteId} 的版本未保存 —— 本次读不到该笔记（**不是**"笔记不存在"），稍后会再试`
         : `笔记 ${noteId} 的版本未保存：该笔记不存在（可能已被删除）`,
@@ -1913,11 +1915,13 @@ export function restoreNoteVersion(versionId: string): void {
   if (!version) {
     reportPersistFailure(
       "noteVersion.restore",
-      new Error(
-        domainPortRegistered()
-          ? "端口已注册但 note_versions 镜像未接手（未就绪 / 未镜像）"
-          : `note_versions 里没有 id=${versionId}`,
-      ),
+      /*
+       * P2-1：同 `saveNoteVersion` —— "恢复此版本"这次**什么都没写**、也不会重试，
+       * 必须给结构化 WRITE_LOST（旧文案会被 quiet-log 抑制）。
+       */
+      domainPortRegistered()
+        ? writeLostError("端口已注册但 note_versions 镜像未接手（本次恢复未执行且不会重试）")
+        : new Error(`note_versions 里没有 id=${versionId}`),
       domainPortRegistered()
         ? `恢复未执行：本次读不到版本 ${versionId}（**不是**"该版本不存在"），稍后会再试`
         : `恢复未执行：版本 ${versionId} 不存在（可能已被清理）`,

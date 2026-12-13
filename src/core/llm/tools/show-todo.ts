@@ -8,7 +8,7 @@
 import type { ToolDef, ToolExecuteResult, ToolContext } from "../tools";
 import type { TodoItem } from "../agentic-loop";
 import { domainReadMany, domainReadOne, domainWrite, reportWriteNotAccepted } from "../../storage/domain-store";
-import { reportActionFailure, reportPersistFailure } from "../../storage/persist-failure";
+import { reportActionFailure, reportPersistFailure, writeLostError } from "../../storage/persist-failure";
 
 /**
  * `todo_lists` 表与行转换（P5 第 2 段：接入域端口）
@@ -306,10 +306,13 @@ export function updateTodoStatus(todoId: string, itemId: string, status: TodoIte
 
   // 两态：B 态不碰旧库（该域由端口负责，镜像未就绪时本次变更不落地）——
   // 但**必须如实上报**，否则就是"勾选静默无效"（C-5 的现场）。
-  // 第 100 轮分诊：用户的勾选**没生效** ⇒ action（不是"写盘失败"：这里连目标行都没读到）。
+  // P2-1：这是**写**路径（勾选要写回数据库，而这次写不会排队、也不会重放）
+  // ⇒ 必须给结构化 WRITE_LOST；旧文案「端口已注册但…镜像未接手」会被 quiet-log
+  // 归成可重试的 MIRROR_NOT_READY 并抑制。通道仍用 action：读不到目标行不是"写盘失败"，
+  // 用户可见的后果句保持原样。
   reportActionFailure(
     "todo.updateStatus",
-    new Error("端口已注册但 todo_lists 镜像未接手（未就绪 / 未镜像）"),
+    writeLostError("端口已注册但 todo_lists 镜像未接手（本次勾选不会重试）"),
     `勾选未生效：本次读不到待办列表 ${todoId}，请稍后重试`,
   );
   return;

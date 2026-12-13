@@ -1,0 +1,82 @@
+{
+  "$comment": [
+    "SQL-34 的显式白名单（P2-1：从三条字面量升级为 quiet-log 的**抑制类**）。",
+    "扫描面：生产代码里所有 reportPersistFailure / reportActionFailure / reportWriteNotAccepted 的",
+    "消息实参 —— 只要 classifyStorageFailure 判成 suppress=true（MIRROR_NOT_READY /",
+    "STORAGE_UNAVAILABLE / TRANSIENT / unactionable），以及 new Error 里的旧三条写丢失哨兵。",
+    "合法写法（不用登记）：writeLostError(...)、new StorageError(\"WRITE_LOST\", ...)，",
+    "以及带重跑证据（已排队/重放/重试/下次…）的 new StorageError(\"DEFERRED\", ...)。",
+    "白名单只登记**确实不该提示**的站点；entries 必须逐条给出 line + function + snippet 证据，",
+    "测试会验证：函数仍存在、该行原文仍包含 snippet、条目仍被扫描命中（陈旧条目变红）。",
+    "reason 必须说真话：禁止声称 report 通道『不经过 quiet-log』（存储 scope 一律经过）；",
+    "reasonKind 只能是 non-write / loud-throw / test-only / deferred / non-sentinel / non-user-data。"
+  ],
+  "entries": [
+    {
+      "file": "src/core/llm/tools/show-todo.ts",
+      "phrase": "mirror-not-ready",
+      "reasonKind": "non-write",
+      "reason": "`loadTodoList` 是**只读**路径：这里只是读不到待办列表（返回 null，调用方会提示稍后重试），没有任何写动作，抑制不掩盖写丢失。写路径 `updateTodoStatus` 已用 writeLostError()。",
+      "evidence": {
+        "line": 196,
+        "function": "loadTodoList",
+        "snippet": "端口已注册但 todo_lists 镜像未接手（未就绪 / 未镜像）"
+      }
+    },
+    {
+      "file": "src/core/knowledge/storage.ts",
+      "phrase": "mirror-not-ready",
+      "reasonKind": "non-write",
+      "reason": "`refreshNotebookCounts` 的失败分支在**计数读不到**时整体跳过写回（旧值保留，不写 0）；上报发生在任何 domainWrite 之前，没有写动作失败被藏起来。",
+      "evidence": {
+        "line": 994,
+        "function": "refreshNotebookCounts",
+        "snippet": "计数读不到（该域镜像未接手或按需读不可用）"
+      }
+    },
+    {
+      "file": "src/core/storage/maintenance.ts",
+      "phrase": "mirror-not-ready",
+      "reasonKind": "non-write",
+      "reason": "`auditInvariantsForSessions` 的这条上报是**自检读侧镜像没就绪**（这些会话本次没被检查、不计入缺口数），自检本身不写数据；「读不到」不等于「没有缺口」已由 title/consequence 说清。",
+      "evidence": {
+        "line": 1894,
+        "function": "auditInvariantsForSessions",
+        "snippet": "new Error(`会话读侧镜像未就绪 ${out.unreadableSessions} 个会话`)"
+      }
+    },
+    {
+      "file": "src/core/telemetry/telemetry.ts",
+      "phrase": "storage-unavailable",
+      "reasonKind": "non-user-data",
+      "reason": "`Telemetry.flush` 写的是**遥测事件**（不是用户数据）：端口整进程未注册时事件保留在内存里并停止重试，丢失的是诊断样本，不影响会话/消息/设置；这条一次性上报已由 console.warn + quiet-log 记日志，抑制横幅是刻意的。",
+      "evidence": {
+        "line": 577,
+        "function": "flush",
+        "snippet": "本进程没有可用存储（端口未注册）"
+      }
+    },
+    {
+      "file": "src/core/session/executor.ts",
+      "phrase": "port-not-taken",
+      "reasonKind": "loud-throw",
+      "reason": "`executeSessionTurn` 里是**显式 throw**（seq=0 = 事件未落库），随后被同一个 try 的 catch 捕获并走 `reportPersistFailure`；该消息不匹配任何抑制正则，quiet-log 归为 GENERIC（notify=true）—— 是可见失败，不是被安静吞掉。",
+      "evidence": {
+        "line": 768,
+        "function": "executeSessionTurn",
+        "snippet": "事件未落库（seq=0，端口未接手）"
+      }
+    },
+    {
+      "file": "src/core/store.ts",
+      "phrase": "write-not-accepted",
+      "reasonKind": "loud-throw",
+      "reason": "`forkSession` 在会话行没落地时**显式 throw**（调用方拿到异常、分叉当场失败），不是 report 哨兵；这个字符串只用来让 UI 显示原因，不会被 quiet-log 抑制。",
+      "evidence": {
+        "line": 399,
+        "function": "forkSession",
+        "snippet": "分叉失败：源会话不存在或写入未被接受"
+      }
+    }
+  ]
+}

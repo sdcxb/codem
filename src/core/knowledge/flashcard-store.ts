@@ -268,11 +268,15 @@ export function reviewFlashcard(id: string, rating: ReviewRating): void {
   if (!card) {
     reportPersistFailure(
       "flashcard.review",
-      new Error(
-        domainPortRegistered()
-          ? "端口已注册但 flashcards 镜像未接手（未就绪 / 未镜像）"
-          : `flashcards 里没有 id=${id}`,
-      ),
+      /*
+       * P2-1：端口在但镜像未接手 = 这次复习进度**没有写进去、也不会重试**，
+       * 必须给结构化 WRITE_LOST。旧文案会被 quiet-log 归成可重试的
+       * MIRROR_NOT_READY 并抑制（这条写丢失就静默了）。
+       * 卡片确实不存在仍是业务失败（GENERIC），两者不能混。
+       */
+      domainPortRegistered()
+        ? writeLostError("端口已注册但 flashcards 镜像未接手（本次复习进度未保存且不会重试）")
+        : new Error(`flashcards 里没有 id=${id}`),
       domainPortRegistered()
         ? `复习进度未保存：本次读不到卡片 ${id}（**不是**"卡片不存在"），请稍后重试`
         : `复习进度未保存：卡片 ${id} 不存在（可能已被删除）`,

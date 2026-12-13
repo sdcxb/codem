@@ -92,6 +92,11 @@ describe("致命状态下的调用点行为（不刷屏、不重试、可上报�
     const { useAppStore } = await import("../store");
     const persist = await import("../core/storage/persist-failure");
     persist.resetPersistFailures();
+    /** 界面真实收到的 detail（P2-1：写丢失必须可见，不能只靠全局横幅兜底） */
+    const details: Array<{ area: string; code?: string; notify?: boolean; message: string }> = [];
+    window.addEventListener("codem:persist-failed", ((ev: Event) => {
+      details.push((ev as CustomEvent).detail);
+    }) as EventListener);
 
     setStoragePort(null); // = storageUnavailable()
     useAppStore.getState().saveMessages("sess-1");
@@ -101,6 +106,17 @@ describe("致命状态下的调用点行为（不刷屏、不重试、可上报�
     expect(failures).toHaveLength(1);
     expect(failures[0].count).toBe(1);
     expect(failures[0].lastMessage).toMatch(/没有可用存储/);
+
+    /**
+     * ★ P2-1：这条是**真的写丢失**（本次运行内后续 saveMessages 直接返回、不会重试）。
+     * 旧文案会被 quiet-log 归成可重试的 STORAGE_UNAVAILABLE 并静默 ——
+     * 转换后必须是结构化 WRITE_LOST 且 notify != false。
+     */
+    const lost = details.filter((d) => d.area === "store.saveMessages");
+    expect(lost, "第一次失败必须让界面看到一次").toHaveLength(1);
+    expect(lost[0].code, "不许退化成 STORAGE_UNAVAILABLE（那会被 quiet-log 抑制）").toBe("WRITE_LOST");
+    expect(lost[0].notify, "写丢失不许静默").not.toBe(false);
+    expect(lost[0].message, "文案必须说清不会重试").toContain("不会重试");
     warn.mockRestore();
   });
 

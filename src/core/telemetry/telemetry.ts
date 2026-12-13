@@ -10,7 +10,7 @@
 import { isCompactionInProgress } from "../storage/compaction-state";
 import { isSessionDeleted } from "../storage/session-tombstones";
 import { storageUnavailable } from "../storage/health";
-import { reportPersistFailure } from "../storage/persist-failure";
+import { reportPersistFailure, writeLostError } from "../storage/persist-failure";
 import { domainDeleteWhere, domainPort, domainWrite } from "../storage/domain-store";
 import { StorageError, getStoragePort, hasStoragePort } from "../storage/port";
 import { StorageError as QuietStorageError } from "../storage/quiet-log";
@@ -710,7 +710,7 @@ class TelemetryCollector {
             "telemetry.flush",
             new QuietStorageError(
               "DEFERRED",
-              "遥测写入未接手（这一批仍在内存缓冲里等待重试，不是用户数据丢失）",
+              "遥测写入未接手（这一批仍在内存缓冲里等待重放，不是用户数据丢失）",
             ),
             `${rows.length} 条遥测事件未写入（保留在内存等待重试）`,
           );
@@ -808,7 +808,11 @@ class TelemetryCollector {
     if (removed === null) {
       reportPersistFailure(
         "telemetry.clearAll",
-        new Error("删除时端口未接手（域镜像在读取之后失去就绪）"),
+        /*
+         * P2-1：读与删之间镜像失去就绪 = 这次删除**没有执行、也不会重试**，
+         * 必须给结构化 WRITE_LOST（旧文案会被 quiet-log 归成 MIRROR_NOT_READY 并抑制）。
+         */
+        writeLostError("删除时端口未接手（域镜像在读取之后失去就绪，本次删除未执行且不会重试）"),
         "遥测事件未清空（本次没有清空任何行）",
       );
       return 0;

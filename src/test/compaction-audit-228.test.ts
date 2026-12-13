@@ -350,7 +350,11 @@ describe("CA：压缩审计修复（第 228 波）", () => {
     const src = readFileSync(path.resolve(__dirname, "../core/storage/message.ts"), "utf8");
     expect(src, "deleteMessagesByIds 要接受调用方给的会话").toMatch(/export function deleteMessagesByIds\(ids: string\[\], knownSessionId\?: string\)/);
     expect(src, "查不到归属时用 knownSessionId 兜底（而不是静默 continue）").toContain("out.set(knownSessionId, [id])");
-    expect(src, "调用方没给会话时如实上报（老实现静默）").toContain("镜像里查不到会话归属（会话可能已被逐出）");
+    expect(src, "调用方没给会话时如实上报（老实现静默）").toContain("镜像里查不到会话归属（会话可能已被逐出；");
+    expect(
+      src,
+      "而且必须是结构化 WRITE_LOST（P2-1：旧文案会被 quiet-log 归成可重试并静默）",
+    ).toContain("writeLostError(");
   });
 
   it("CA-11（行为）：压缩的两条调用路径都写 cutoff，且不再调用软删", () => {

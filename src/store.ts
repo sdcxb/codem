@@ -4,7 +4,7 @@ import type { FeedbackType } from "./core/storage/message";
 import { putMessageFeedback } from "./core/llm/feedback";
 import { isCompactionInProgress } from "./core/storage/compaction-state";
 import { storageUnavailable } from "./core/storage/health";
-import { reportActionFailure, reportPersistFailure } from "./core/storage/persist-failure";
+import { reportActionFailure, reportPersistFailure, writeLostError } from "./core/storage/persist-failure";
 /** ★ 第 45 波：`saveMessages` 的成本账（只记不判 ✓，目标② 归因用 ✓） */
 import { noteSaveBatch } from "./core/storage/persist-stats";
 
@@ -1202,7 +1202,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (storageUnavailable()) {
       if (!warnedSaveMessagesFatal) {
         warnedSaveMessagesFatal = true;
-        reportPersistFailure("store.saveMessages", new Error("本进程没有可用存储（端口未注册）"), "本次运行内不再尝试写入（请重启应用，界面已尝试抢救当前会话）");
+        /**
+         * ★ P2-1：这次保存**没有落地、也不会重试**（本进程内后续 saveMessages 直接返回）。
+         * 旧文案「本进程没有可用存储（端口未注册）」会被 quiet-log 归成可重试的
+         * `STORAGE_UNAVAILABLE` 并静默 —— 只能靠 App 的全局横幅兜底，而那条横幅
+         * 既可能不在、也可能早已被用户关掉。写丢失必须由**这条**上报自己说清楚。
+         */
+        reportPersistFailure(
+          "store.saveMessages",
+          writeLostError("本进程没有可用存储（端口未注册；本次消息未保存且不会重试）"),
+          "本次运行内不再尝试写入（请重启应用，界面已尝试抢救当前会话）",
+        );
       }
       return;
     }
