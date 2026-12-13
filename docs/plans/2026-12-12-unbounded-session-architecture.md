@@ -140,6 +140,7 @@
 - 全量 `npx vitest run`：**1060 文件 / 10811 passed / 18 skipped / 0 failed**（186.5s；无已知 load flake 复发，未单跑重试）
 - Rust `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**277 passed / 0 failed / 1 ignored**（15 个测试目标，含新增 `tests/display_state.rs`）
 - NSIS：`Codem_1.18.23_x64-setup.exe`（75,235,159 B）sha256 `5cde2fd98830d01381682747a6cc1ba031991cdb5c09580c33be4520aca36ac3`；签名 key id `1214c3c700876359`；`verify-update-manifest.mjs` 五项全过
+  - ⚠️ `--remote` 复核（问题 1 项）：GitHub 上 v1.18.23 现有资产 sha256 `658358c6ab1dcd250b7e4b08a19774dc1ed0d545d09a8eaafef6747403df0409`，与本机新构建**不是同一个文件** ⇒ 这份 `latest.json` 只有在**重新上传安装包**之后才能作为 release 资产发布。更新器读的是 `releases/latest/download/latest.json`（发布资产），不是仓库里的这份，所以本次提交本身不影响线上。
 - 安装版 5M 库（`CODEM_DATA_HOME=C:\stress-codem\appdata5m`，库文件 22.1GB / 数据根 42.2GB，CDP 9428）：
   - 升级后**首次就绪 54.2s**：renderer **477MB** / 宿主 95MB；启动过程完整经过 15% → 75% → 就绪，无卡死
   - **热启动 6.2s**：renderer **205MB** / 宿主 89MB
