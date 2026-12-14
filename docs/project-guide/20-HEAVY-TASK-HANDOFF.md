@@ -1,8 +1,8 @@
-# 20 · 重型任务交接包（v1.18.5，2026-11-04）
+# 20 · 重型任务交接包（v1.18.26，2026-12-14）
 
 > **这份文件是给“新对话接一个重型任务”用的。** 先读本文件，再按里面的顺序读 `00` + `09` + `08`；不要从旧交接文档开始。
 >
-> **基线**：`master` @ `git log -1`｜版本 **1.18.5**（GitHub `Latest`，2026-11-04）｜全量测试 **880 文件 / 9551 用例**（9534 通过、17 skipped、0 失败）｜`tsc` 0。
+> **基线**：`master` @ `git log -1`｜版本 **1.18.26**（GitHub `Latest`，2026-12-13）｜全量测试 **1061 文件 / 10829 用例**（10811 通过、18 skipped、0 失败）｜`tsc` 0。
 >
 > **一句话**：Codem 是 Windows 优先的 Tauri v2 + Rust + React/TS 桌面 AI 编程助手；核心是 `App.tsx` → `LLMEngine` → `AgenticLoop` 的“对话 → 计划 → 工具 → 验证”闭环。改代码前先读 `00-AGENT-HANDBOOK.md` 的硬规则，再读 `09-CURRENT-STATE.md` 的未完成项。
 
@@ -41,14 +41,21 @@ npx vitest run <相关判据>        # 先单跑；全量放最后
 
 | 项 | 当前值 |
 |---|---|
-| 版本 / 发布 | **1.18.5**，GitHub `Latest`（2026-11-04） |
+| 版本 / 发布 | **1.18.26**，GitHub `Latest`（2026-12-13）；安装包 sha256 `f6edc345…36244c` |
 | 工作区 | 发布提交后应干净；只允许 `.codem/` 运行时文件未跟踪 |
-| 全量测试 | **880 文件 / 9551 用例：9534 通过、17 skipped、0 失败**（约 181s） |
-| Rust | `cargo test --lib` 基线 **241 passed / 2 ignored**；本轮未改 Rust |
+| 全量测试 | **1061 文件 / 10829 用例：10811 通过、18 skipped、0 失败**（约 190s） |
+| Rust | `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**277 passed / 1 ignored / 0 failed** |
 | Flutter | 基线 **10 passed**；新增移动端改动需重跑 |
 | 12 任务对标 | 1.18.0 单轮：Codem **10/12**，DSH **9/12**；`insufficient-repetition`，只能作方向性结论 |
 | 长尾单任务 | 1.18.2 前构建两轮均通过；总 token 均值 **8.30M**，修复前记录 **104.46M**；但两轮都没有触发红判据停滞终态，不能把全部降幅归因于新闸门 |
 | APK | `Codem-Mobile-1.0.0-arm64.apk` / `x86_64.apk`，**debug 签名预览包**，不是正式商店包 |
+
+### 2026-12-14 当前变化（1.18.24–1.18.26）
+
+1. **会话 DisplayView 切换事实落库**：无换段会话不再扫整条时间线；`session_display_fact` / `session_display_epoch`。
+2. **存储错误静默聚合**：`<project>/.codem/logs/storage-errors.jsonl`；只有可操作错误提示一次；`WRITE_LOST` 不再静默。
+3. **5M/20GB 首屏**：seam 注册移出启动路径；首次升级约 54s，热启动约 6.2s。
+4. **右侧导航圆点**：点击统一走 ChatPanel；折叠/虚拟卸载 turn 仍有稳定位置。
 
 ### v1.18.0 → 1.18.5 的关键变化
 

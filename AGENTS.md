@@ -1,7 +1,7 @@
 # AGENTS.md —— 快速操作规程（**当前文档集：`docs/project-guide/README.md`**）
 
 > ★★ **2026-10-26 起，先读 `docs/project-guide/00-AGENT-HANDBOOK.md`** ✓ —— 这是给任何 AI / Agent 平台的接手手册（开工清单 / 硬规则 / 基线 / 坑 / 任务路由）。
-> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.5**。
+> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.26**。
 >
 > ★★ 旧入口（仍可参考）：**先读 `docs/PROJECT-GUIDE.md` 开头的「从这里开始」一节** ✓ —— 那是本项目的**历史核心文档**，
 
@@ -17,9 +17,9 @@
 （所以仓库里**大量中文注释在解释"为什么"** ✓ —— 改动前先读注释，很多坑已经写在那里了 ✓）。
 
 - 仓库：`github.com/sdcxb/codem`（主分支 `master`）
-- 当前版本：**1.18.5**（完成回合隐藏继续 + 继续条阅读列对齐 + 子代理/搜索长尾闸门；长任务目标模式；Flutter 原生 Android 客户端预览；Tailscale Serve 零配对码；远程新建项目/会话）
-- 1.18.5 包含：1.18.0 的目标模式/手机端/零码网关；1.18.1 的长尾效率与完成态修复；1.18.2 的继续条 CSS/旧会话修复；1.18.3 的文档任务验证误报修复；1.18.4 的水位提示预热修复；1.18.5 的文档任务识别续修。
-- 测试规模：**880 个测试文件 / 9551 个用例**（9534 通过 / 17 skipped / 0 失败，见 `docs/project-guide/09-CURRENT-STATE.md`），`tsc` 零错误
+- 当前版本：**1.18.26**（会话 DisplayView 切换事实落库；存储错误静默聚合；5M 首屏优化；右侧导航圆点折叠/虚拟卸载修复；长任务目标模式；Flutter 原生 Android 客户端预览）
+- 1.18.24–1.18.26 包含：会话显示视图切换事实落库；存储错误静默聚合；5M 首屏优化；右侧导航圆点折叠/虚拟卸载修复。
+- 测试规模：**1061 个测试文件 / 10829 个用例**（10811 通过 / 18 skipped / 0 失败，见 `docs/project-guide/09-CURRENT-STATE.md`），`tsc` 零错误；Rust codem-db 277 passed / 1 ignored
   （个别计时敏感用例在全量并行满载下偶发抖动，单独跑必过 ⇒ 先单跑确认，别急着改代码 ✗）
 
 ## 1. 先读哪几个文件（按这个顺序）
@@ -48,7 +48,7 @@ src/core/environment/ 工作区变更追踪（file-change-tracker.ts）
 src/core/prompt/      系统提示词与外置模板
 src/core/knowledge/   知识与动画类小工具（字体/嵌入/PPT 生成等）
 src/components/       React 界面组件（含技能管理、设置面板、任务中心等）
-src/test/             880 个测试文件（判据都写在这里）
+src/test/             1061 个测试文件（判据都写在这里）
 tools/eval/           评测口径（配对报告、去重）
 tools/audit/          结构审计（上报点分诊、可达性门禁等）
 .preview-shot/        评测脚手架与运行产物（**已被 .gitignore 忽略**，不进仓库）
@@ -60,7 +60,7 @@ docs/releases/        1.0 前 26 版发布说明（留档）
 ```powershell
 # 开发 / 检查 / 测试
 npx tsc --noEmit                        # 类型检查（必须 0 错误）
-npx vitest run                          # 全量测试（约 3.2 分钟；880 文件 / 9551 用例）
+npx vitest run                          # 全量测试（约 3.2 分钟；1061 文件 / 10829 用例）
 npx vitest run src/test/<某个>.test.ts  # 单跑一个判据文件
 
 # 结构审计（动过上报点/新增未接线文件后要跑）
@@ -92,7 +92,7 @@ node tools\release\verify-update-manifest.mjs --remote   # 再比对 GitHub 上�
 Start-Process "<setup.exe 路径>" -ArgumentList '/S' -Wait
 ```
 
-## 4. 当前开发状态（2026-11-04）
+## 4. 当前开发状态（2026-12-14）
 
 **能力水平（对标 DSH，同一套任务、同一模型、同一推理强度）**
 
@@ -191,7 +191,7 @@ node .preview-shot\_gate-evidence.mjs                                  # 收尾�
 ## 8. 交接约定
 
 - **重型任务**：先读 `docs/project-guide/20-HEAVY-TASK-HANDOFF.md`；它包含当前事实、证据等级、任务候选、验收口径和开场白。
-- **短入口**：`docs/NEW-SESSION-START.md` 已重写为 2026-11-04 版本，只导向 `20` / `00` / `09`。
+- **短入口**：`docs/NEW-SESSION-START.md` 已重写为 2026-12-14 版本，只导向 `20` / `00` / `09`。
 - **逐轮工程日志**：`docs/HANDOFF-NEXT-SESSION.md`（3000+ 行 ✓）。新发现、失败尝试、教训都追加在那里 ✓；
   用 grep 检索关键词即可 ✓，不要通读 ✗。
 - **历史版本说明**：`docs/releases/<tag>.md`（1.0 前 26 版 ✓，与 GitHub Releases 同步 ✓）。

@@ -1,28 +1,28 @@
 # 新会话开工说明（Codem）—— 先读这一页，再读交接包
 
-> **基线**：2026-11-04 ｜ 版本 **1.18.5**（GitHub `Latest`）｜ `master` @ `git log -1`
-> ｜ 全量测试 **880 文件 / 9551 用例**（9534 通过 / 17 skipped / 0 失败）｜ `tsc` 0。
+> **基线**：2026-12-14 ｜ 版本 **1.18.26**（GitHub `Latest`）｜ `master` @ `git log -1`
+> ｜ 全量测试 **1061 文件 / 10829 用例**（10811 通过 / 18 skipped / 0 失败）｜ `tsc` 0
+> ｜ Rust `codem-db` **277 passed / 1 ignored / 0 failed**。
 >
-> **本文件只做入口，不承载全部事实。** 真正的交接包是
-> **`docs/project-guide/20-HEAVY-TASK-HANDOFF.md`**；
-> 硬规则/坑是 **`00-AGENT-HANDBOOK.md`**；
-> 当前绿/未验/别碰是 **`09-CURRENT-STATE.md`**；
-> 判据/审计/构建/发布是 **`08-ENGINEERING-GATES.md`**。
+> 本文件只做入口。硬规则/坑看 `00-AGENT-HANDBOOK.md`；
+> 当前绿/未验/别碰看 `09-CURRENT-STATE.md`；
+> 重型任务交接看 `20-HEAVY-TASK-HANDOFF.md`；
+> 判据/构建/发布看 `08-ENGINEERING-GATES.md`。
 >
-> 旧版本（1.16.x）的待办、免费模型细节、压缩波次等内容已移出本文；不要再按它们开工。
+> ⚠️ `docs/PROJECT-GUIDE.md` 正文是历史总览（823KB），**不要通读**；当前状态以本文件 + `09` 为准。
 
 ---
 
 ## 0. 直接粘贴给新对话
 
 ```text
-你在 C:\mimo-gui 接手 Codem 的一个重型任务。先不要改代码。
+你在 C:\mimo-gui 接手 Codem。先不要改代码。
 
 按顺序读：
-1. docs/project-guide/20-HEAVY-TASK-HANDOFF.md
-2. docs/project-guide/00-AGENT-HANDBOOK.md
-3. docs/project-guide/09-CURRENT-STATE.md
-4. docs/project-guide/08-ENGINEERING-GATES.md
+1. docs/NEW-SESSION-START.md（本页）
+2. docs/project-guide/09-CURRENT-STATE.md 顶部的「2026-12-14 接手快照」
+3. docs/project-guide/00-AGENT-HANDBOOK.md（硬规则/基线/坑）
+4. docs/project-guide/20-HEAVY-TASK-HANDOFF.md（重型任务）
 5. 与任务相关的 03 / 05 / 06 / 07
 
 然后跑：
@@ -49,89 +49,96 @@ npx vitest run <相关判据>        # 先单跑；全量放最后
 - 工具注册/契约/执行：`src/core/llm/tools.ts` + `tool-pipeline.ts`
 - Rust 主入口：`src-tauri/src/lib.rs`
 - 存储：`src/core/storage/*` → `rust-port.ts` → `codem-db`
-- 桌面继续条/回合 UI：`src/components/ChatPanel.tsx`、`src/components/ContinueBar.tsx`
+- 主对话/导航：`src/components/ChatPanel.tsx`、`src/components/ScrollbarMarkers.tsx`
+- 完整历史：`src/components/FullHistoryPanel.tsx`、`src/core/storage/context-history.ts`
 
 ---
 
-## 2. 当前状态（只列会改变判断的）
+## 2. 当前状态（2026-12-14，只列会改变判断的）
 
 | 项 | 值 |
 |---|---|
-| 版本/发布 | **1.18.5**，GitHub `Latest`（2026-11-04） |
-| 工作区 | 发布提交后应干净；只允许 `.codem/` 运行时文件未跟踪 |
-| 全量测试 | 880 文件 / 9551 用例：**9534 通过、17 skipped、0 失败**（约 181s） |
-| Rust / Flutter | 241 passed / 2 ignored；Flutter 10 passed（本轮未改，改动后重跑） |
-| 12 任务对标 | 1.18.0 单轮：Codem **10/12**，DSH **9/12**；`insufficient-repetition`，只能作方向性结论 |
-| 长尾单任务 | 修复前 1 轮 104.46M total；候选 2 轮均值 8.30M，均通过；但新闸门并非每轮触发，不能全归因 |
-| APK | `Codem-Mobile-1.0.0-arm64.apk` / `x86_64.apk`，**debug 签名预览包** |
-| 最近修 | 完成回合隐藏继续；继续条与正文列对齐；子代理配额/去重；glob/grep 观察缓存；红判据停滞指纹 |
+| 版本/发布 | **1.18.26**，GitHub `Latest`（2026-12-13） |
+| 安装包 | `Codem_1.18.26_x64-setup.exe`，sha256 `f6edc345…36244c` |
+| 工作区 | 发布提交后应干净；只允许 `.codem/` 运行时文件、评审截图未跟踪 |
+| 全量测试 | **1061 文件 / 10829 用例：10811 通过、18 skipped、0 失败**（约 190s） |
+| Rust | `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**277 passed / 1 ignored / 0 failed** |
+| `tsc` | 0 错误 |
+| 上报点门禁 | 322 命中 = 322 登记，pending 0 |
+| 文档门禁 | `npm run audit:docs` 通过（version=1.18.26） |
 
-完整证据等级和边界见 `20-HEAVY-TASK-HANDOFF.md` §3。
+### 1.18.24 → 1.18.26 的关键变化
+
+1. **会话 DisplayView 切换事实落库**：`session_display_fact` / `session_display_epoch`，无换段会话不再扫整条时间线；标记 `yes` 先于 switch marker，`no` 带 `verified_through`。
+2. **存储错误静默聚合**：`<project>/.codem/logs/storage-errors.jsonl`，同指纹聚合；只有磁盘满/权限/DB 损坏等可操作错误提示一次；`WRITE_LOST` 不再被静默。
+3. **5M / 20GB 首屏优化**：能力 seam 注册移出启动路径（原先单次 46.8s）；首次升级约 54s，热启动约 6.2s。
+4. **右侧导航圆点**：点击统一交给 ChatPanel（虚拟列表 fallback + 百分比兜底）；折叠/虚拟卸载 turn 不再被跳过，按消息顺序给稳定位置。
+
+### 当前仍未完成 / 下一步 P0
+
+1. **完整会话 turn outline（导航点）**：当前导航点只覆盖主对话窗口内的 turn。比 200 条窗口更早的历史 turn 仍要等“加载更多历史”后才出现。DSH 的做法是宿主直接给完整 `turnOutline`（每 turn 一个固定间距 mark，含 unloaded），点击先加载再跳。Codem 下一步应补一个轻量 `turnOutline`（只取 user turn id/索引，不读正文），并让点击走按 id 加载，而不是把整份消息数组拉回主窗口。
+2. **5M 首次升级启动 54s**：能 ready、无假失败、无 OOM，但冷库仍慢；热启动 6.2s 不能代表冷启动。需要继续分解首次启动的一次性整理/回填。
+3. 其他 P1/P2 见 `09-CURRENT-STATE.md` 的 §5 / §8；不要重复已决定不做的项。
 
 ---
 
-## 3. 绝对不要做
+## 3. 架构约束（改存储/会话前必须知道）
 
-1. **不要用 goal mode / 自动续跑开发本仓库**（用户 2026-10-15 明确禁止）；多步用 `todo_write`，一次做完。
-2. 不要弱化完成门 / 回归门 / 验证门来让测试变绿；不要删除或跳过既有判据。
+- **JSONL 是消息权威副本**：`sessions/*.jsonl`；SQLite 是索引/投影。`sessions` 表不是消息正文唯一来源。
+- **内容库/搜索库已拆**：主库 + `content/index.db` + `search/index.db`；content 迁移只做一次，search 回填后台分批。
+- **任何会话都可能很大**：禁止 `listMessages(sessionId)` / `listTimelineMessages(sessionId)` / `getEventLog().readAll(sessionId)` 这类整会话数组读。用 `listMessagesPage` / `listTimelinePage` / `forEachEventPage` / `forEachSessionMessageBatch`。
+- 页上限：`MAX_MESSAGE_PAGE_LIMIT = 500`；事件页 ≤500；16MiB 页字节上限。
+- 主对话只保留 200 条窗口；完整历史走 `FullHistoryPanel` 分页，不是数据丢失。
+- 裁剪只裁“日志里确实存在且耐久已标记”的 id；耐久事实是 `message_log_durable`。
+- 事件日志有 `events_latest` / `events_page`，不要恢复 `readAll` 消费。
+- 存储错误不要直接弹重复 toast：走 `quiet-log` + `writeLostError` / `WRITE_LOST`，可操作错误才提示一次。
+
+---
+
+## 4. 最近的关键判据
+
+- `src/test/scrollbar-markers-layout.test.tsx`：SBM-1..6（导航点布局、点击、折叠 turn 仍有 6 个点）
+- `src/test/display-state-fact.test.ts` / `display-state-hardening.test.ts`：unknown/no/yes、并发换段、删除、分叉、500k 页数
+- `src/test/storage-quiet-log.test.ts` / `storage-write-lost-closure.test.ts`：静默日志、WRITE_LOST、去重、类扫描
+- `src/test/context-history-*` / `session-log-*`：分页历史/日志
+- Rust：`src-tauri/codem-db/tests/display_state.rs`、`engine`、`schema_columns`
+
+---
+
+## 5. 常用命令
+
+```powershell
+npx tsc --noEmit
+npx vitest run
+npx vitest run src/test/scrollbar-markers-layout.test.tsx
+cargo test --manifest-path src-tauri/codem-db/Cargo.toml
+node tools/audit/scan-report-sites.mjs --check
+npm run audit:docs
+
+# 构建（签名）
+$env:TAURI_SIGNING_PRIVATE_KEY=(Get-Content .tauri\codem-updater.key -Raw).Trim()
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD='dummy'
+node node_modules\@tauri-apps\cli\tauri.js build --bundles nsis,msi
+```
+
+构建退出码 1 可能只是 stderr warning，以产物为准。
+
+---
+
+## 6. 绝对不要做
+
+1. 不要用 goal mode / 自动续跑开发本仓库（用户 2026-10-15 明确禁止）；多步用 `todo_write`，一次做完。
+2. 不要弱化完成门/回归门/验证门来让测试变绿；不要删除或跳过既有判据。
 3. 不要整树 `git add -A` / `git stash` / `reset --hard`；只加显式路径。
 4. 不要 `taskkill /IM codem.exe`；只按 PID 杀自己 spawn 的进程。
 5. 不要把 `.preview-shot/`、`dist/`、`art/`、`prototype/` 带进提交。
-6. 不要在跑评测批时构建（抢 CPU 会污染墙钟）。
-7. 不要把 APK 说成正式签名包；不要用单任务外推整体通过率。
-8. 不要用提示词替代结构修复；代码/判据 > 文档 > 模型自述。
+6. 不要通读 `docs/PROJECT-GUIDE.md`；用 `09` 的当前快照。
 
 ---
 
-## 4. 门禁与验证（复制即用）
+## 7. 下一步修改计划的建议顺序
 
-```powershell
-cd C:\mimo-gui
-git status -sb
-git log --oneline -5
-npx tsc --noEmit                         # 必须 0
-npx vitest run src/test/<相关>.test.ts   # 先单跑
-npx vitest run                           # 全量约 3.2 分钟；880 文件 / 9551 用例
-npm run audit:docs                       # 文档/版本门禁
-node tools/audit/scan-report-sites.mjs --check
-node tools/mutate/check-artifacts.mjs
-node tools/ui-audit/css-contract.mjs --write   # 改 CSS 后
-npx vitest run src/test/css-integrity.test.ts src/test/ui-consistency.test.ts
-```
-
-> 计时敏感用例（如 `concurrency-three-sessions`）在全量并行下偶发超时；**先单跑确认**，别急着改代码。
-
-构建/发版必须读 `docs/RELEASE-GUIDE.md`，并先问用户。发版后必须复核 7 个资产、`Latest` 与 `verify-update-manifest.mjs --remote`。
-
----
-
-## 5. 文档地图（新会话按这个读）
-
-| 想知道 | 读 |
-|---|---|
-| **重型任务交接、当前事实、任务候选、开场白** | **`docs/project-guide/20-HEAVY-TASK-HANDOFF.md`** |
-| 硬规则 / 基线 / 坑 / 任务路由 | `docs/project-guide/00-AGENT-HANDBOOK.md` |
-| 现在哪些绿、哪些没验、哪些别碰 | `docs/project-guide/09-CURRENT-STATE.md` |
-| 判据/审计/构建/发布 | `docs/project-guide/08-ENGINEERING-GATES.md` |
-| 目录与模块职责 | `docs/project-guide/02-CODE-MAP.md` |
-| 一轮对话/工具/压缩/子代理 | `docs/project-guide/03-RUNTIME-FLOWS.md` |
-| UI/皮肤/布局 | `docs/project-guide/05-UI-UX.md` |
-| 存储/表/数据根 | `docs/project-guide/06-DATA-STORAGE.md` |
-| Rust 命令/执行器/安全 | `docs/project-guide/07-BACKEND-IPC.md` |
-| 命令与发版规程 | `AGENTS.md` / `docs/RELEASE-GUIDE.md` |
-| 逐轮工程日志（grep，不通读） | `docs/HANDOFF-NEXT-SESSION.md` |
-
----
-
-## 6. 交接前自检
-
-新对话答得出这 6 条，才算读懂：
-
-1. 当前版本、`Latest`、HEAD 是什么？
-2. 全量测试基线多少？一条计时 flake 先做什么？
-3. “任务完成”和“继续”为什么曾经同时出现？根因是什么？
-4. 长尾优化有哪三道闸门？红判据指纹为什么只能停成“未完成”？
-5. 12 任务 10/12 为什么不能当统计显著结论？
-6. 哪些能力只有判据、没有真机证据？
-
-答不出就回 `20` / `00` / `09`，不要开始改代码。
+1. **P0 turnOutline**：新增轻量 outline 读取（分页，只取 user turn id/时间/索引），`ScrollbarMarkers` 按 outline 生成固定间距轨道，未加载 mark 可点击加载；判据要覆盖“200 条窗口外仍有导航点”。
+2. **P0 5M 冷启动分解**：给 `App.tsx` 各 await 段加 performance.measure，找出首次升级 54s 的剩余大头；不要用跳过/阈值绕开。
+3. **P1 会话删除/重建**：确认 display fact 与 tombstone 的级联在真实 5M 库上无误。
+4. 其余按 `09` §8，先问用户再动产品取舍。
