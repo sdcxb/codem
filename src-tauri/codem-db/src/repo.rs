@@ -2591,6 +2591,220 @@ pub fn messages_page(engine: &Engine, p: &Value) -> DbResult<Value> {
     })
 }
 
+/// **向新的方向**分页（`messages.page_after`）—— 导航轨道「跳到未加载的 turn」用。
+///
+/// ## 为什么不是 `messages.page` 加个方向参数
+///
+/// `messages.page` 的 `has_more` 只有一个含义（更旧的方向还有），十多条判据与三处调用方
+/// 依赖它。同一条命令里出现两种 `has_more` 语义，调用方传错一个布尔就会静默读反 ——
+/// 所以新开一条，这里的 `has_more` **只**表示「更新的方向还有」。
+///
+/// ## 用途
+///
+/// 主对话窗口有 200 条上限。点轨道上窗口外的 turn 时，不能像 DSH 那样一路往前追加到目标
+/// （DSH 的窗口无上限；Codex 桌面版就因整段历史读进渲染进程而在 825MB 会话上卡 253s）。
+/// 正确形态是：以目标为**起点**取一窗（`inclusive=true`），**替换**主窗口，再落到目标行。
+///
+/// ## 参数
+///
+/// - `session_id` / `limit`（严格 1..=500）/ `include_hidden`（必填）：与 `messages.page` 同一契约；
+/// - `after_timestamp` + `after_id`：**必填**（没有游标就是「取最新一页」，那是 `messages.page` 的事）；
+/// - `inclusive`：缺省 false；true 时游标行本身是第一行（跳转目标）。
+///
+/// ## 字节预算
+///
+/// 升序取回后直接 `cap_by_bytes`：截掉的是**更新那一端**，游标行（第一行）永远保留 ——
+/// 截断方向反了，就会"跳转目标因为后面有大行而被丢掉"。被截断时 `has_more = true`。
+pub fn messages_page_after(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let limit = req_i64(p, "limit")?;
+    if !(1..=MESSAGES_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(DbError::invalid(
+            "limit",
+            format!("必须是 1..={MESSAGES_PAGE_MAX_LIMIT}，收到 {limit}"),
+        ));
+    }
+    let include_hidden = p
+        .get("include_hidden")
+        .and_then(|x| x.as_bool())
+        .ok_or_else(|| DbError::missing("include_hidden（布尔，显式声明是否需要 hidden 消息）"))?;
+    let (after_ts, after_id) = match (opt_i64(p, "after_timestamp")?, opt_text(p, "after_id")?) {
+        (Some(ts), Some(id)) => (ts, id),
+        _ => {
+            return Err(DbError::invalid(
+                "after_timestamp/after_id",
+                "messages.page_after 必须同时提供 after_timestamp 与 after_id（取最新一页请用 messages.page）",
+            ))
+        }
+    };
+    let inclusive = p.get("inclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    engine.content_target().with_conn(|conn| {
+        let hidden_clause = if include_hidden { "" } else { " AND hidden = 0" };
+        let cmp = if inclusive { ">=" } else { ">" };
+        let sql = format!(
+            "{MESSAGE_SELECT} WHERE session_id = ?1{hidden_clause} \
+             AND (timestamp, id) {cmp} (?2, ?3) \
+             ORDER BY timestamp ASC, id ASC LIMIT ?4"
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params![session_id, after_ts, after_id, limit + 1], message_row)
+            .map_err(DbError::from)?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r.map_err(DbError::from)?);
+        }
+        let mut has_more = items.len() > limit as usize;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+        // 升序 ⇒ 截掉的是更新那一端；游标行（第一行）永远保留
+        if cap_by_bytes(&mut items) {
+            has_more = true;
+        }
+        let newest_timestamp = items
+            .last()
+            .and_then(|m| m.get("timestamp"))
+            .and_then(Value::as_i64);
+        Ok(json!({
+            "items": items,
+            "has_more": has_more,
+            "newest_timestamp": newest_timestamp,
+        }))
+    })
+}
+
+/// `messages.turn_outline` 的 `prompt` 前缀上限（字符数）。
+///
+/// 导航轨道只需要一眼能认出「这是哪一轮」，卡片宽约 276px、单行 13px ⇒ 50 字足够；
+/// 这里给到 200 是**留出空白/换行折叠的余量**（渲染侧先 `\s+` 折叠再截到 50）。
+///
+/// 为什么必须在 SQL 侧截断而不是"取回来再截"：`content` 单行可能是几十万字符
+/// （判据 TO-3 用 5 万字符、TO-7 用 20 万字符）。整段过 IPC 再丢弃，是纯粹的带宽浪费，
+/// 而且会让"轨道数据"这条通道的字节数与正文大小挂钩 —— 那正是本命令要避免的形态。
+const TURN_OUTLINE_PROMPT_CHARS: i64 = 200;
+
+/// 会话的**完整轮次大纲**（`messages.turn_outline`）—— 右侧导航轨道的数据源。
+///
+/// ## 为什么需要它（缺陷形态）
+///
+/// 主对话只保留 `MESSAGE_WINDOW_LIMIT`（200）条窗口，轨道此前只能看见窗口内的 user
+/// 回合：更早的历史在轨道上**根本不存在**，要等用户一路「加载更多」才出现。
+/// 对照 DSH 的 `turnOutline`：宿主给一份完整大纲（每个 turn 一个刻度，含未加载的），
+/// 只靠**已加载窗口**画轨道的装配会退化。本命令是它的引擎侧来源。
+///
+/// ## 为什么不能复用 `messages.page`
+///
+/// 那条命令回**整行**（`MESSAGE_SELECT`：`content` / `reasoning` / `metadata` / …）。
+/// 为了让 5 万轮的长会话画出 5 万条刻度而过一遍整行数据，与分页 API 存在的理由相悖。
+/// 这里只回三列（`id` / `timestamp` / 截断后的 `prompt`），且只回 `role = 'user'`。
+///
+/// ## 参数
+///
+/// - `session_id`：必填；
+/// - `limit`：必填，**严格** 1..=`MESSAGES_PAGE_MAX_LIMIT`（与 `messages.page` 同一个页上限
+///   契约：游标推进依赖调用方与引擎对"一页最多多少行"有同一个数，所以超限**报错**而不是夹住）；
+/// - `before_timestamp` + `before_id`：上一页**最旧**那一行的游标，**同时给或同时不给**；
+/// - `include_hidden`：**必填**可见性声明（与 `messages.list` / `messages.page` 逐字同一约定：
+///   索引层不替调用方猜可见性）。`false` 排除压缩隐藏（`hidden=1, trimmed=0`）与
+///   索引裁剪（`hidden=1, trimmed=1`）—— 库里 `trimmed=1` 必然 `hidden=1`，所以
+///   `hidden = 0` 一条条件就把两者都排除了，不需要再判 `trimmed`。
+///
+/// ## 机器注入的 user 行
+///
+/// 引擎**不**按 id 前缀过滤（`verify-nudge-` / `goal-phase-` / `settlement-` … 的清单
+/// 在渲染侧 `SYSTEM_INJECTED_MESSAGE_ID_PREFIXES`，是那张表的唯一归属）。
+/// 这里忠实返回 `role = 'user'` 的行，由渲染侧用 `isMachineInjectedMessage()` 剔掉 ——
+/// 判定规则只有一份，不会在 Rust 与 TS 之间漂移。
+///
+/// ## 返回
+///
+/// `{ items: [{ id, timestamp, prompt }], has_more, oldest_timestamp }`。
+/// **刻意不回 `total`**：`role='user'` 的行数含机器注入的那些，而轨道显示的是剔除后的刻度，
+/// 两者天然对不上；轨道也不需要总数（位置由列表自身顺序决定）。少一个会被误读的数字，
+/// 就少一处"两个口径各自算一遍"的漂移。
+pub fn messages_turn_outline(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let session_id = req_text(p, "session_id")?;
+    let limit = req_i64(p, "limit")?;
+    if !(1..=MESSAGES_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(DbError::invalid(
+            "limit",
+            format!("必须是 1..={MESSAGES_PAGE_MAX_LIMIT}，收到 {limit}"),
+        ));
+    }
+    let include_hidden = p
+        .get("include_hidden")
+        .and_then(|x| x.as_bool())
+        .ok_or_else(|| DbError::missing("include_hidden（布尔，显式声明是否需要 hidden 消息）"))?;
+    let cursor = match (opt_i64(p, "before_timestamp")?, opt_text(p, "before_id")?) {
+        (None, None) => None,
+        (Some(timestamp), Some(id)) => Some((timestamp, id)),
+        _ => {
+            return Err(DbError::invalid(
+                "before_timestamp/before_id",
+                "游标必须同时提供 before_timestamp 与 before_id（或两者都不提供）",
+            ))
+        }
+    };
+
+    engine.content_target().with_conn(|conn| {
+        let hidden_clause = if include_hidden { "" } else { " AND hidden = 0" };
+        let mut sql = format!(
+            "SELECT id, timestamp, substr(content, 1, {TURN_OUTLINE_PROMPT_CHARS}) \
+             FROM messages WHERE session_id = ?1 AND role = 'user'{hidden_clause}"
+        );
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Text(session_id.clone())];
+        if let Some((timestamp, id)) = &cursor {
+            sql.push_str(" AND (timestamp, id) < (?2, ?3)");
+            vals.push(SqlValue::Integer(*timestamp));
+            vals.push(SqlValue::Text(id.clone()));
+        }
+        let limit_ph = vals.len() + 1;
+        // 多取一行判断 has_more（与 `messages.page` 同一手法：一次查询，不额外 COUNT）
+        sql.push_str(&format!(
+            " ORDER BY timestamp DESC, id DESC LIMIT ?{limit_ph}"
+        ));
+        vals.push(SqlValue::Integer(limit + 1));
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params_from_iter(vals.iter()), |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    // `timestamp` 读成 Option 再兜底：历史行/迁移行里出现过 NULL，
+                    // 一条 NULL 不该让整条轨道读不出来（与 `hidden` 那次踩的坑同源）。
+                    "timestamp": r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    "prompt": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                }))
+            })
+            .map_err(DbError::from)?;
+
+        let mut newest_first = Vec::new();
+        for row in rows {
+            newest_first.push(row.map_err(DbError::from)?);
+        }
+
+        let has_more = newest_first.len() > limit as usize;
+        if has_more {
+            newest_first.truncate(limit as usize);
+        }
+        // 反转成升序（与 `messages.page` / `messages.list` 的返回顺序一致：
+        // 调用方不需要为两条读路径写两套顺序处理）
+        newest_first.reverse();
+
+        let oldest_timestamp = newest_first
+            .first()
+            .and_then(|m| m.get("timestamp"))
+            .and_then(Value::as_i64);
+        Ok(json!({
+            "items": newest_first,
+            "has_more": has_more,
+            "oldest_timestamp": oldest_timestamp,
+        }))
+    })
+}
+
 /// 给一页消息批量挂上 `tool_calls`（`messages.page { include_tool_calls: true }`）。
 ///
 /// 一次 `IN (...)` 查询按消息分组，避免"每行一条 SELECT"的 N+1：

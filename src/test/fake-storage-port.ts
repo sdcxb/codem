@@ -237,6 +237,14 @@ export interface FakeStoragePort extends StoragePort {
    * 切模式 → 触发一次写"，构造参数在这一类里用不上。
    */
   __setAsyncLoad(on: boolean): void;
+  /**
+   * 直接往 `messages` 表塞行（测试前置用，**不**进 `__writes()`）。
+   *
+   * 等价于构造参数 `seed.messages`，但允许"先建端口再按用例造数据"；
+   * 不走 `messages.create` 是因为那条写路径会触发 FTS / 计数等副作用，
+   * 而只读命令（`turn_outline` / `page_after`）的判据不该依赖它们。
+   */
+  __seedMessages(rows: Row[]): void;
 }
 
 export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeStoragePort {
@@ -1562,6 +1570,102 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
           has_more: hasMore,
           oldest_timestamp: oldestTimestamp,
           total: all.length,
+        } as unknown as T;
+      }
+      /**
+       * `messages.turn_outline`（**读**，2026-12：完整会话导航轨道）。
+       * 与 Rust `repo::messages_turn_outline` 逐条对齐：只回 user 行三列、`substr(content,1,200)`、
+       * keyset `(timestamp,id) <` 游标、DESC 取 limit+1 再反转成升序；严格 limit 1..=500。
+       */
+      if (command === "messages.turn_outline") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.turn_outline 缺少 session_id");
+        const limit = Number(params?.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          throw new Error(`fake-port: messages.turn_outline 的 limit 必须是 1..=500（收到 ${String(params?.limit)}）`);
+        }
+        if (typeof params?.include_hidden !== "boolean") {
+          throw new Error("fake-port: messages.turn_outline 缺少 include_hidden");
+        }
+        const includeHidden = params.include_hidden === true;
+        const hasTs = params?.before_timestamp !== undefined;
+        const hasId = params?.before_id !== undefined;
+        if (hasTs !== hasId) throw new Error("fake-port: 游标必须同时给 before_timestamp 与 before_id");
+        const bTs = hasTs ? Number(params?.before_timestamp) : null;
+        const bId = hasId ? String(params?.before_id) : null;
+        const cmpRow = (a: Row, b: Row): number => {
+          const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+          if (dt !== 0) return dt;
+          const ai = String(a.id ?? "");
+          const bi = String(b.id ?? "");
+          return ai < bi ? -1 : ai > bi ? 1 : 0;
+        };
+        const candidates = table("messages")
+          .filter((r) => r.session_id === sid && r.role === "user")
+          .filter((r) => includeHidden || Number(r.hidden ?? 0) === 0)
+          .filter((r) => {
+            if (bTs === null || bId === null) return true;
+            const ts = Number(r.timestamp ?? 0);
+            const id = String(r.id ?? "");
+            return ts < bTs || (ts === bTs && id < bId);
+          })
+          .sort(cmpRow);
+        const pageRows = candidates.slice(-limit);
+        const items = pageRows.map((r) => ({
+          id: String(r.id),
+          timestamp: Number(r.timestamp ?? 0),
+          prompt: [...String(r.content ?? "")].slice(0, 200).join(""),
+        }));
+        return {
+          items,
+          has_more: candidates.length > limit,
+          oldest_timestamp: items.length > 0 ? items[0].timestamp : null,
+        } as unknown as T;
+      }
+      /**
+       * `messages.page_after`（**读**，2026-12：以目标为起点向新的方向取一窗）。
+       * 与 Rust `repo::messages_page_after` 对齐：游标必填、`inclusive` 决定 `>=`/`>`、
+       * ASC 取 limit+1；`has_more` 只表示「更新方向还有」。
+       */
+      if (command === "messages.page_after") {
+        const sid = String(params?.session_id ?? "");
+        if (!sid) throw new Error("fake-port: messages.page_after 缺少 session_id");
+        const limit = Number(params?.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          throw new Error(`fake-port: messages.page_after 的 limit 必须是 1..=500（收到 ${String(params?.limit)}）`);
+        }
+        if (typeof params?.include_hidden !== "boolean") {
+          throw new Error("fake-port: messages.page_after 缺少 include_hidden");
+        }
+        if (params?.after_timestamp === undefined || params?.after_id === undefined) {
+          throw new Error("fake-port: messages.page_after 必须同时给 after_timestamp 与 after_id");
+        }
+        const includeHidden = params.include_hidden === true;
+        const aTs = Number(params.after_timestamp);
+        const aId = String(params.after_id);
+        const inclusive = params?.inclusive === true;
+        const rows = table("messages")
+          .filter((r) => r.session_id === sid)
+          .filter((r) => includeHidden || Number(r.hidden ?? 0) === 0)
+          .filter((r) => {
+            const ts = Number(r.timestamp ?? 0);
+            const id = String(r.id ?? "");
+            if (ts !== aTs) return ts > aTs;
+            return inclusive ? id >= aId : id > aId;
+          })
+          .map(cloneRow)
+          .sort((a, b) => {
+            const dt = Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0);
+            if (dt !== 0) return dt;
+            const ai = String(a.id ?? "");
+            const bi = String(b.id ?? "");
+            return ai < bi ? -1 : ai > bi ? 1 : 0;
+          });
+        const items = rows.slice(0, limit);
+        return {
+          items,
+          has_more: rows.length > limit,
+          newest_timestamp: items.length > 0 ? Number(items[items.length - 1].timestamp ?? 0) : null,
         } as unknown as T;
       }
       if (command === "tool_calls.list") {
@@ -2987,6 +3091,9 @@ export function createFakeStoragePort(opts: FakeStoragePortOptions = {}): FakeSt
     __setAsyncLoad(on: boolean) {
       asyncLoad = on;
     },
+    __seedMessages(rows: Row[]) {
+      const t = table("messages");
+      for (const r of rows) t.push(cloneRow(r));
+    },
   } as FakeStoragePort;
 }
-

@@ -32,6 +32,7 @@ import * as ProjectStorage from "../storage/project";
 import * as SessionStorage from "../storage/session";
 import type { SessionReadState } from "../storage/session";
 import { getSettingJSON, setSettingJSON } from "../storage/settings";
+import { hasStoragePort } from "../storage/port";
 import { reportPersistFailure } from "../storage/persist-failure";
 import type { Project, Session } from "../types";
 
@@ -173,13 +174,27 @@ export function loadDisabledPlugins(): DisabledPluginsState {
 
   const mirror = readDisabledPluginsMirror();
   if (mirror !== null) {
-    setSettingJSON(DISABLED_PLUGINS_KEY, mirror);
-    console.log(`[preferences] 插件禁用列表已从 localStorage 迁移到 DB（${mirror.length} 项）`);
+    /*
+     * ## 端口未注册 ⇒ **只读，不写 DB**（真机：5M 冷库启动期 WRITE_LOST）
+     *
+     * 这一步是**派生型写入**（把镜像搬进 DB），用户没有做任何动作；
+     * 而冷启动时端口要过十几秒才注册，此时 `setSettingJSON` 必失败 ⇒
+     * 界面弹一条「数据保存失败」，用户既没改东西也无从重试。
+     *
+     * 读语义完全不变（镜像照旧作为本帧的答案返回），只是**迁移推迟**：
+     * 下一次启动（端口就绪时）`reconcileDisabledPluginsAtBoot` 会把这件事重做一遍，
+     * 镜像也**不清掉**（来源还在，不会丢用户的开关）。
+     */
+    if (hasStoragePort()) {
+      setSettingJSON(DISABLED_PLUGINS_KEY, mirror);
+      console.log(`[preferences] 插件禁用列表已从 localStorage 迁移到 DB（${mirror.length} 项）`);
+    }
     return { list: mirror, migrated: true, seeded: false };
   }
 
   const seeded = [...DEFAULT_DISABLED_PLUGINS];
-  setSettingJSON(DISABLED_PLUGINS_KEY, seeded);
+  /* 首次播种同理：端口未注册时只写镜像（localStorage 无害且首屏就要用），DB 那一份等端口就绪后由下次对账补上 */
+  if (hasStoragePort()) setSettingJSON(DISABLED_PLUGINS_KEY, seeded);
   writeDisabledPluginsMirror(seeded);
   return { list: seeded, migrated: false, seeded: true };
 }

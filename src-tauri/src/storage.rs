@@ -14,8 +14,27 @@
 //!
 //! ## 阻塞与并发
 //!
-//! Tauri 命令默认在**独立线程池**上执行（非 async 命令），因此这里用同步的
-//! `Mutex<Option<Engine>>` 是安全的：所有写都经 `Engine::write_tx` 的同一把锁串行化，
+//! ⚠️ **Tauri 2 下，没有 `async` 的 `#[tauri::command]` 在主线程（UI 线程）执行**；
+//! Windows 上 WebView2 的 IPC 回调本身就在 UI 线程，命令执行期间窗口不能重绘、也不响应输入。
+//! （旧注释写的是「默认在独立线程池」—— 那是 Tauri 1 的行为，2.x 不成立。）
+//!
+//! 真机后果（2026-12-14，5M 冷库升级路径）：`content.migrate` 在一次 `storage_invoke` 里
+//! 同步跑 7 分钟，`Responding=False` 持续 416s，启动屏停在 15%，用户以为卡死。
+//! 所以本文件里**每个会触达引擎的命令**都离开 UI 线程（判据 `storage-ipc-off-main-thread.test.ts`）。
+//!
+//! ⚠️ 只标 `#[tauri::command(async)]` **还不够**（第一步就是这么改的）：已查实
+//! tauri-macros 2.6.3 `src/command/wrapper.rs:389` 与 tauri 2.11.5 `src/ipc/mod.rs:375`，
+//! `(async)` 修饰的**同步** fn 是在 `async move {}` 里直接调用、由 `tauri::async_runtime::spawn`
+//! 跑在 **tokio worker 线程**上，不是阻塞线程池。于是迁移那 7 分钟占住一个 worker，
+//! 被引擎锁挡住的其它存储命令也各占一个 worker 等锁；worker 数≈CPU 核数，排队一多，
+//! 窗口操作、`ofm_start`、文件读写这些 async 命令就拿不到 worker。
+//! 所以现在的形态是：命令是 `async fn`，只负责 `tauri::async_runtime::spawn_blocking` + 等结果；
+//! 函数体抽成同步的 `*_blocking(&StorageState, …)`，等锁与长命令占的是**阻塞线程池**（IPCM-4）。
+//! `State<'_>` 是借用、进不了 `'static` 闭包，所以命令取 `tauri::AppHandle`、闭包里再
+//! `app.state::<StorageState>()`。`storage_migrate_progress`（无锁读原子量）与
+//! `storage_capabilities`（常量）不触达引擎，保持同步。
+//!
+//! 同步的 `Mutex<Option<Engine>>` 照旧安全：所有写都经 `Engine::write_tx` 的同一把锁串行化，
 //! 这正是"单写者"的落点。`Engine::open` 很轻（PRAGMA + schema 幂等检查），
 //! 首次调用时惰性打开，之后复用连接。
 //!
@@ -42,7 +61,7 @@ use std::sync::{Mutex, OnceLock};
 
 use codem_db::{capabilities, dispatch, DbError, Engine};
 use serde_json::{json, Value};
-use tauri::State;
+use tauri::{Manager, State};
 
 /// 存储命令的统一返回体：**成功与失败都自描述**，渲染侧不需要猜字段。
 #[derive(serde::Serialize)]
@@ -177,6 +196,10 @@ pub struct StorageState {
     content_open_error: Mutex<Option<String>>,
     /// 打开时自动迁移失败的说明（主库仍完整；内容表命令继续读写主库）
     content_migrate_error: Mutex<Option<String>>,
+    /// 内容库的共享句柄（只用于**无锁**读迁移进度；见 `storage_migrate_progress`）。
+    ///
+    /// 不能经 `engine()` 取：`content.migrate` 全程持有 `engine` 那把锁。
+    content_progress: Mutex<Option<std::sync::Arc<codem_db::content::ContentEngine>>>,
     /**
      * 库路径**是不是标准位置**（`%APPDATA%\com.codem.app`），以及若不是则为什么。
      *
@@ -201,6 +224,7 @@ impl StorageState {
             content_recovered_from: Mutex::new(None),
             content_open_error: Mutex::new(None),
             content_migrate_error: Mutex::new(None),
+            content_progress: Mutex::new(None),
             db_path_standard: true,
             db_path_reason: None,
         }
@@ -399,6 +423,9 @@ impl StorageState {
                         }
                     }
                 }
+            }
+            if let Ok(mut slot) = self.content_progress.lock() {
+                *slot = engine.content_engine_shared();
             }
             *guard = Some(engine);
         }
@@ -870,16 +897,43 @@ fn reply(result: Result<Value, DbError>) -> StorageReply {
     }
 }
 
+/// `spawn_blocking` 的执行线程异常结束（函数体 panic 或运行时关闭）时的统一回复。
+///
+/// 为什么不 unwrap：命令层 panic 会让这次 IPC 永远拿不到回包，渲染侧只能等超时；
+/// 转成自描述的错误体，渲染侧照常走 `code` 决定的失败通道。
+fn join_failed(e: impl std::fmt::Display) -> StorageReply {
+    reply(Err(DbError::new(
+        codem_db::ErrorCode::Unavailable,
+        format!("存储命令执行线程异常结束：{e}"),
+    )))
+}
+
 /// 统一的仓储命令入口。
 ///
 /// **不接受 SQL**：`command` 是仓储命令名（`codem_db::COMMANDS` 白名单），
 /// `params` 是结构化 JSON。越界的一律 `UNSUPPORTED`。
+///
+/// 函数体在阻塞线程池上跑（见文件头「阻塞与并发」）：`content.migrate` 这类长命令
+/// 与等引擎锁的命令都不占 tokio worker。
 #[tauri::command]
-pub fn storage_invoke(
-    state: State<'_, StorageState>,
+pub async fn storage_invoke(
+    app: tauri::AppHandle,
     command: String,
     params: Option<Value>,
 ) -> StorageReply {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_invoke_blocking(&state, command, params)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => join_failed(e),
+    }
+}
+
+/// `storage_invoke` 的同步函数体（在阻塞线程池上执行；会等引擎锁）。
+fn storage_invoke_blocking(state: &StorageState, command: String, params: Option<Value>) -> StorageReply {
     let params = params.unwrap_or_else(|| json!({}));
     /* 第 8 轮：IPC 计数（真机量「空闲时到底有没有在读库」）*/
     if command == "ipc_stats" {
@@ -897,7 +951,7 @@ pub fn storage_invoke(
      * 这样分流还让「主库损坏时文档检索仍可用」成为可能。
      */
     if command.starts_with("documents.") {
-        return reply(dispatch_documents(&state, &command, &params));
+        return reply(dispatch_documents(state, &command, &params));
     }
     let guard = match state.engine() {
         Ok(g) => g,
@@ -914,7 +968,7 @@ pub fn storage_invoke(
 
 /// 文档索引命令的执行点（独立库）。
 fn dispatch_documents(
-    state: &State<'_, StorageState>,
+    state: &StorageState,
     command: &str,
     params: &Value,
 ) -> Result<Value, DbError> {
@@ -934,10 +988,23 @@ fn dispatch_documents(
 /// 把它们绑成一个事务会让"一条消息写失败"回滚掉整个会话的写入 —— 那不是调用方要的语义。
 /// 需要真正原子性的批次用 `messages.create_many` 这类**单命令内的多行事务**。
 #[tauri::command]
-pub fn storage_batch(
-    state: State<'_, StorageState>,
+pub async fn storage_batch(
+    app: tauri::AppHandle,
     commands: Vec<StorageBatchItem>,
 ) -> StorageReply {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_batch_blocking(&state, commands)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => join_failed(e),
+    }
+}
+
+/// `storage_batch` 的同步函数体（在阻塞线程池上执行；会等引擎锁）。
+fn storage_batch_blocking(state: &StorageState, commands: Vec<StorageBatchItem>) -> StorageReply {
     let guard = match state.engine() {
         Ok(g) => g,
         Err(e) => return reply(Err(e)),
@@ -953,7 +1020,7 @@ pub fn storage_batch(
         let params = item.params.clone().unwrap_or_else(|| json!({}));
         // 文档索引命令同样分流（批里混用也不出错；见 storage_invoke 的说明）。
         let result = if item.command.starts_with("documents.") {
-            dispatch_documents(&state, &item.command, &params)
+            dispatch_documents(state, &item.command, &params)
         } else {
             dispatch(engine, &item.command, &params)
         };
@@ -1010,7 +1077,20 @@ pub struct StorageBatchItem {
 
 /// 健康与规模（诊断面板 / 迁移对账 / 渲染侧判断"读哪边"）
 #[tauri::command]
-pub fn storage_health(state: State<'_, StorageState>) -> StorageReply {
+pub async fn storage_health(app: tauri::AppHandle) -> StorageReply {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_health_blocking(&state)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => join_failed(e),
+    }
+}
+
+/// `storage_health` 的同步函数体（在阻塞线程池上执行；会等引擎锁、读抢救旁路文件）。
+fn storage_health_blocking(state: &StorageState) -> StorageReply {
     let guard = match state.engine() {
         Ok(g) => g,
         Err(e) => return reply(Err(e)),
@@ -1136,7 +1216,20 @@ fn recovered_projects_cached(backup: &str) -> Option<Value> {
 
 /// 完整性检查（迁移对账 / 损坏后判断是否重建索引）
 #[tauri::command]
-pub fn storage_integrity_check(state: State<'_, StorageState>) -> StorageReply {
+pub async fn storage_integrity_check(app: tauri::AppHandle) -> StorageReply {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_integrity_check_blocking(&state)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => join_failed(e),
+    }
+}
+
+/// `storage_integrity_check` 的同步函数体（在阻塞线程池上执行；整库扫描，可能很慢）。
+fn storage_integrity_check_blocking(state: &StorageState) -> StorageReply {
     let guard = match state.engine() {
         Ok(g) => g,
         Err(e) => return reply(Err(e)),
@@ -1156,7 +1249,20 @@ pub fn storage_integrity_check(state: State<'_, StorageState>) -> StorageReply {
 
 /// WAL checkpoint（退出前调用；不是整库导出）
 #[tauri::command]
-pub fn storage_checkpoint(state: State<'_, StorageState>) -> StorageReply {
+pub async fn storage_checkpoint(app: tauri::AppHandle) -> StorageReply {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_checkpoint_blocking(&state)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => join_failed(e),
+    }
+}
+
+/// `storage_checkpoint` 的同步函数体（在阻塞线程池上执行；会等引擎锁）。
+fn storage_checkpoint_blocking(state: &StorageState) -> StorageReply {
     let guard = match state.engine() {
         Ok(g) => g,
         Err(e) => return reply(Err(e)),
@@ -1176,14 +1282,59 @@ pub fn storage_capabilities() -> Value {
     capabilities()
 }
 
+/// 内容库迁移进度（**不取引擎锁**；P0-2 · B2）。
+///
+/// 为什么不走 `storage_invoke`：`content.migrate` 在一次 `storage_invoke` 里持有
+/// `StorageState.engine` 那把锁 7 分钟（5M 冷库实测）。走同一入口的进度读会排在它后面，
+/// 启动屏照样 7 分钟看不到第一条进度。这里只读打开引擎时缓存下来的内容库 `Arc`
+/// 上的原子量 —— 与迁移并发、立刻返回。
+///
+/// 引擎还没打开（或单文件形态）时如实回 `mode=main / phase=idle`，不编造进度。
+/// 判据：`src/test/storage-migrate-progress-wire.test.ts`（命令存在、绕开引擎锁、已注册）。
+#[tauri::command]
+pub fn storage_migrate_progress(state: State<'_, StorageState>) -> Value {
+    let shared = state.content_progress.lock().ok().and_then(|g| g.clone());
+    match shared {
+        Some(content) => content.migrate_progress(),
+        None => json!({
+            "mode": "main",
+            "phase": "idle",
+            "copied": 0,
+            "total": 0,
+            "started_at": Value::Null,
+            "error": Value::Null,
+        }),
+    }
+}
+
 /// 库文件路径 + 是否存在（迁移工具与诊断用）
 ///
 /// 第 55 轮加了**路径来源**两个字段：`standard` 与 `reason`。
 /// 为什么必须暴露：数据目录解析失败时应用会在别处建库（旧实现是工作目录），
 /// 而"库在哪、为什么在那儿"如果只有 stderr 一行日志，界面与诊断面板都看不到 ——
 /// 用户看到的只是"我的历史不见了"。有了这两个字段，UI 才有办法把真相说出来。
+///
+/// 不取引擎锁，但有两次文件系统 `exists()`（库文件与内容库），
+/// 盘慢/网络盘时同样会卡住线程 ⇒ 也放阻塞线程池。线程异常结束时**不给 `path`**，
+/// 渲染侧 `data-root.ts` 会如实走「storage_info 没有给出 path」的兜底。
 #[tauri::command]
-pub fn storage_info(state: State<'_, StorageState>) -> Value {
+pub async fn storage_info(app: tauri::AppHandle) -> Value {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<StorageState>();
+        storage_info_blocking(&state)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({
+            "engine": "rust",
+            "error": format!("存储命令执行线程异常结束：{e}"),
+        }),
+    }
+}
+
+/// `storage_info` 的同步函数体（在阻塞线程池上执行；只做路径解析与 `exists()`）。
+fn storage_info_blocking(state: &StorageState) -> Value {
     json!({
         "engine": "rust",
         "path": state.path().to_string_lossy(),

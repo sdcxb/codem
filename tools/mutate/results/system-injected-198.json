@@ -1,8 +1,8 @@
 {
   "wave": "system-injected-198",
   "description": "第 198 波：系统提醒（nudge / 压缩标记等机器注入的 user 消息）不许被当成用户自己说的话 —— 用户真机直报「重开对话，它们在我头像后面、和我发的一样的格式」。判据 SYSINJ-1..5（含一道防止「新加提醒没人认」的棘轮）。",
-  "runAt": "2026-12-11T03:25:48.108Z",
-  "specFingerprint": "8e475379ffc8c073ba47f979eb4add68bfc2df51",
+  "runAt": "2026-12-14T06:04:45.552Z",
+  "specFingerprint": "2f81acbf8b9c401a27d8e3009611d69e1b4563f5",
   "files": [
     "src/components/MessageBubble.tsx",
     "src/core/storage/session.ts",
@@ -37,7 +37,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2970
+      "ms": 3235
     },
     {
       "id": "MUT-2 判定不认系统提醒（只认委派注入）",
@@ -57,7 +57,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2933
+      "ms": 3289
     },
     {
       "id": "MUT-3 提醒名单里删掉一个前缀（新加提醒没人认的形态）",
@@ -77,7 +77,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2951
+      "ms": 3205
     },
     {
       "id": "MUT-4 轮次边界又按 role === \"user\" 断轮（提醒被当成新一轮的开始）",
@@ -97,7 +97,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2920
+      "ms": 3198
     },
     {
       "id": "MUT-5 滚动条标记又按 role === \"user\" 收（多出一串假的 User 标记）",
@@ -105,8 +105,8 @@
       "patches": [
         {
           "file": "src/components/ScrollbarMarkers.tsx",
-          "from": "    const userIds = messages.filter((m) => m.role === \"user\" && !isMachineInjectedMessage(m)).map((m) => m.id);",
-          "to": "    const userIds = messages.filter((m) => m.role === \"user\").map((m) => m.id);"
+          "from": "      .filter((m) => m.role === \"user\" && !isMachineInjectedMessage(m))",
+          "to": "      .filter((m) => m.role === \"user\")"
         }
       ],
       "tests": [
@@ -117,7 +117,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3001
+      "ms": 3239
     },
     {
       "id": "MUT-6 反向对照：只改一行说明注释",
@@ -137,7 +137,7 @@
       "observedRed": false,
       "ok": true,
       "exitCode": 0,
-      "ms": 2895
+      "ms": 3219
     }
   ]
 }

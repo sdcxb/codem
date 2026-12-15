@@ -8006,3 +8006,140 @@ roving focus 统一、WebAudio 合成提示音、动效令牌棘轮。
 - 真实 `/v1/models` 拉取过滤验证：56 个条目 → 16 个可调用模型（gpt-5.x/6.x、deepseek、glm、kimi）。
 - 判据：`aicodewith-provider.test.ts`（过滤/路由/列表）；真实 key 对话验收待用户配置后执行。
 - 版本仍 1.18.8（未发布前合并免费模型暂停修复 + AICodeWith）。
+
+## 2026-12-14 — P0-1 完整会话导航轨道 + P0-2 5M 冷启动（未提交、未发版）
+
+### 先纠正一个旧结论
+- 旧记录「5M 首次升级约 54s」测的是**已迁移过的库**，不是真实升级路径。
+- 真实冷库（只有旧主库、`content/index.db` 不存在）在 1.18.26 安装版上实测：就绪 **426.7s**；
+  `Get-Process Codem | Responding` 从第 5s 到第 421s **全程 False**（Windows「未响应」），启动屏停在 15%；
+  就绪后两条误报横幅「操作没有生效」「超过 60 秒」（`storage-errors.jsonl`：`crud.list 超过 60 秒没有返回`，scope `domain.recovery_data.load`）。
+- 分段：`boot:registerPort` 15.0s、`boot:repairFts` 整段 409.3s（内含 `content.migrate`：复制约 3.5 分钟 + 建索引/对账约 2 分钟），其余合计约 1.3s。
+- 取证脚本：`.preview-shot/_boot5m-phases.mjs`（CDP 读 `performance` 里早就有的 `boot:*` measure）、`.preview-shot/_boot5m-sampler.mjs`（每 15s 记 content 库大小 + Responding）。两者只按 PID 杀自己 spawn 的进程树。
+- 冷库母本：`C:\stress-codem\appdata5m-cold\`；测量副本 `appdata5m-cold-run` 每次必须只放母本的 `codem-db-rust.bin`。
+  ⚠️ 坑：不要把已迁移的 `content5m-opt.db` 塞进去拼「冷库」——主库是旧 schema、内容库已迁移，引擎会判定要重建内容库并重搬（本轮第一次测量就因此误判成卡死）。
+
+### 根因
+1. `storage.rs` 的存储命令是同步 `#[tauri::command]`：**Tauri 2 下同步命令跑在 UI 线程**（文件头旧注释「默认在独立线程池」是 Tauri 1 的行为）。
+2. `#[tauri::command(async)]` 修饰同步 fn 也不够：函数体仍直接跑在 tokio worker 上（tauri-macros 2.6.3 `wrapper.rs:389`、tauri 2.11.5 `ipc/mod.rs:375`），7 分钟迁移会占住 worker。
+3. 迁移是一个大事务，不回报进度；其它命令排在宿主引擎锁后面，渲染侧 60s 超时把「排队」误报成「挂死」。
+
+### 修法（每层都有判据 + 变异自证）
+- **B1/B3a 宿主**：`storage_invoke/batch/health/integrity_check/checkpoint/info` 改 `async fn` + `spawn_blocking`（`AppHandle` 取 state）。判据 `storage-ipc-off-main-thread.test.ts` IPCM-1..4。
+- **B2 进度**：`ContentEngine` 加无锁原子进度（阶段 counting/copying/indexing/verifying/done/failed + copied/total）；新命令 `content.migrate_progress`；宿主 `storage_migrate_progress` 读打开时缓存的内容库 `Arc`，**不取引擎锁**。启动屏 `BootSplash` 新增 `detail` 行「正在整理历史数据：已整理 N / M 条（P%）」。判据：Rust `content_migrate_progress.rs` MP-1..6（含 MP-3b：连接锁被占 1s 时读进度 <200ms）、`storage-migrate-progress-wire.test.ts` MPW-1..3、`boot-migrate-progress.test.tsx` BMP-1..6。
+- **B3b 渲染侧**：`content.migrate` 在途时其它命令的 60s 超时顺延，迁移结束后恢复（真挂死最多晚一个周期报）。**不能**改成迁移中立刻失败：排队的有写命令，立刻失败才是真丢数据。判据 `ipc-timeout-during-migrate.test.ts` ITM-1..5。
+
+### P0-1 完整会话导航轨道（对标 DSH `turnOutline`）
+- 引擎：`messages.turn_outline`（只回 user 行 `id/timestamp/substr(content,1,200)`，keyset 分页）、`messages.page_after`（以目标为起点向新的方向取一窗）。判据 `turn_outline.rs` TO-1..7、`messages_page_after.rs` PA-1..6。
+- 渲染：`core/storage/turn-outline.ts`（剔除机器注入；游标用剔除前的原始最旧行）；store `loadTurnOutline / jumpToTurn / returnToLatest / windowAt`；`ScrollbarMarkers` 合并大纲、未加载刻度空心 + 点击走 `onTurnJump`、刻度太密时切可滚动阶梯；ChatPanel「正在查看历史窗口 / 回到最新」条。
+- **与 DSH 的有意偏离**：DSH 点未加载刻度会一路往前追加到目标（窗口无上限）；Codem 改为**以目标为中心替换 200 条窗口**——照抄会作废 200 条上限（Codex 桌面版 825MB 会话恢复 253s / 4.5–5GB 就是这个形态，openai/codex#21211）。
+- 判据：`turn-outline.test.ts` TP-1..6、`jump-to-turn.test.ts` JT-1..8、`scrollbar-markers-layout.test.tsx` SBM-7/7b/8、`chat-panel-bounded-window.test.tsx` CPW-7/7b/8。
+
+### 门禁（2026-12-14 16:5x）
+- `tsc` 0；全量 vitest 1067 文件 / 10884 用例：10865 通过、18 skipped、1 失败（CSS 快照未刷新，已 `css-contract.mjs --write` 修复并单跑通过）；`codem-db` 295 passed / 1 ignored；上报点 324/324；变异产物 67 波全有效。
+- knip 棘轮在已发布 HEAD 上就已超基线（exports 67/46、types 35/30），增长全部来自本轮未改动的文件；本轮文件 0 新增。**未处理**，需单独一轮分诊。
+- 变异波次 `system-injected-198` 的 MUT-5 锚点随 `ScrollbarMarkers` 写法更新（语义不变），已重跑 6/6。
+
+### 真机复测（装新包、冷库）
+新包（本地构建、未发版）静默安装后，同一冷库（重建为只有旧主库）复测：
+
+| 指标 | 1.18.26 基线 | 本轮 |
+|---|---|---|
+| 就绪 | 426.7s | **336.1s**（-21%） |
+| `boot:repairFts`（含迁移） | 409.3s | 320.3s |
+| `Responding=False` | 全程（约 28/28） | **0 / 22** |
+| 启动屏 | 15% 一动不动 | 统计 → 「已整理 2,163,000 / 7,519,046 条（28%）」→ 60% → 88% → 建立索引 → 核对 |
+| 横幅 | 「操作没有生效」「超过 60 秒」 | 「数据保存失败」（新暴露，见下） |
+
+- 「数据保存失败」= `storage-errors.jsonl`：`WRITE_LOST scope=settings.setSetting`「本进程没有可用的存储端口」，出现在启动后约 128s（迁移进行中，端口早已注册）；同一时刻还有 `memory.load` STORAGE_UNAVAILABLE（不可操作、已静默）。
+  基线里没有它，可能是原先被 60s 超时先截断而没暴露。**根因调查中**（子任务 writelost）。
+
+## 2026-12-15 09:50 — 移交：P0-1 + P0-2 已完成待提交，真机复测待做
+
+### 一句话状态
+工作区**有大量未提交改动**（在 `origin/master` 之上，**未提交、未发版**）；两个 P0 的代码、判据、变异自证都已完成，全量门禁绿（全量 vitest 1068 文件 / 10871 通过 / 18 skipped / 0 失败；`tsc` 0；`codem-db` 295 passed / 1 ignored；上报点 324 = 324；变异产物 67 波全有效）。**下一步：重建安装包 → 冷库复测确认 WRITE_LOST 横幅消失 → 提交/发版（发版前问用户）。**
+
+### 已完成的改动（均未提交）
+**P0-1 完整会话导航轨道（对标 DSH turnOutline）**
+- Rust：`messages.turn_outline`（user 行 id/timestamp/substr(content,1,200)）、`messages.page_after`（以目标为起点向新方向取一窗）；判据 `src-tauri/codem-db/tests/turn_outline.rs` TO-1..7、`messages_page_after.rs` PA-1..6。
+- 渲染：`src/core/storage/turn-outline.ts`、`src/core/storage/message.ts`（`listMessagesPageAfter`）、`src/store.ts`（`turnOutline` / `jumpToTurn` / `returnToLatest` / `windowAt` / `jumpUnavailableReason`）、`src/components/ScrollbarMarkers.tsx`（合并大纲、未加载空心刻度、点击 `onTurnJump`、密集时可滚动阶梯）、`src/components/ChatPanel.tsx`（读大纲 + 按 turn 跳转 + 「正在查看历史窗口 / 回到最新」条）、`src/core/storage/rust-port.ts` 未改大纲，但 `fake-storage-port.ts` 补了两条命令与 `__seedMessages`。
+- 判据：`turn-outline.test.ts` TP-1..6、`jump-to-turn.test.ts` JT-1..8、`scrollbar-markers-layout.test.tsx` SBM-7/7b/8、`chat-panel-bounded-window.test.tsx` CPW-7/7b/8。
+- 有意偏离 DSH：点未加载刻度改为以目标为中心替换 200 条窗口（照抄 DSH 的无限追加会作废 200 条上限；Codex 桌面版 825MB 会话 253s/4.5–5GB 是同一形态）。
+
+**P0-2 5M 首次升级启动（真冷库实测 426.7s、全程未响应 → 336.1s、全程响应、有进度）**
+- 真冷库定义：只有旧主库（`C:\stress-codem\appdata5m-cold\codem-db-rust.bin`），`content/index.db` **不存在**。之前文档的「首次 54s」测的是已迁移库，不代表真实升级路径。
+- B1：`src-tauri/src/storage.rs` 6 个存储命令离开 UI 线程；判据 `storage-ipc-off-main-thread.test.ts` IPCM-1..3。
+- B3a：同一 6 个命令改 `async fn` + `spawn_blocking`（`AppHandle` 取 state）；判据 IPCM-4，`storage-command-parity.test.ts` 的 DEPLOY-3 改为正则匹配 `async fn`。
+- B2：`codem-db` `ContentEngine` 无锁原子进度 + `content.migrate_progress`；宿主 `storage_migrate_progress`（不取引擎锁，读缓存的 `Arc<ContentEngine>`）；`BootSplash` 新增 `detail` 行，`src/core/boot/migrate-progress.ts` 轮询 `storage_migrate_progress`（不是 `storage_invoke`）。判据：`content_migrate_progress.rs` MP-1..6、`storage-migrate-progress-wire.test.ts` MPW-1..3、`boot-migrate-progress.test.tsx` BMP-1..6。
+- B3b：`rust-port.ts` 在 `content.migrate` 在途时顺延其它命令的 60s IPC 超时，结束后恢复（不能改成立刻失败：排队的有写命令）；判据 `ipc-timeout-during-migrate.test.ts` ITM-1..5。
+- 复测数据（新包已装、冷库重建）：就绪 336.1s；`boot:repairFts` 320.3s；`Responding=False` 0/22（基线约 28/28）；启动屏进度 28%→60%→88%→建立索引→核对。**遗留**：复测出现一条新横幅「数据保存失败」→ `storage-errors.jsonl`：`WRITE_LOST scope=settings.setSetting`「本进程没有可用的存储端口」（+1.13s / +3.19s，端口约 +14.6s 才注册）。
+
+**WRITE_LOST 修复（子任务 writelost2，2026-12-14 18:xx 完成）**
+- 原因方向：端口注册前的「派生/生成型」设置写入。`settings.ts` 新增 `setSettingWhenPortReady`（端口在则立刻写，不在则攒着、注册时一次落盘）；`setSetting` / `removeSetting` 的「无端口 → WRITE_LOST」**未弱化**。
+- `sync-engine.ts` `getDeviceId()` 改走 `setSettingWhenPortReady` 并加进程级 id（原来每次调用会变）；`session-read-state.ts` `ensureReadStateInitialized()` 无端口原地返回；`session/preferences.ts` `loadDisabledPlugins()` 无端口只读不写；`setSetting` 上报 note 增加键名（只进 console，界面文案不变）；共享 mock/helper 同步更新。
+- 判据 `src/test/boot-derived-writes-no-writelost.test.ts` W-1..W-5（5/5 绿，三条变异自证）；全量 vitest 1068 文件 / 10871 通过 0 失败；tsc 0；上报点 324=324。
+- **未确认**：真机 +1.13s/+3.19s 两条具体是三个派生入口中的哪一条（或是否还有第 4 个）；新包未含此修复（上次构建 16:59 早于 18:xx），需重建复测。
+
+### 真机复测脚本与数据根
+- 冷库母本：`C:\stress-codem\appdata5m-cold\codem-db-rust.bin`（只读，不要动）。
+- 运行副本：`C:\stress-codem\appdata5m-cold-run`（每次测试前删掉重建，**只放**母本的 `codem-db-rust.bin`；不要把已迁移的 `content5m-opt.db` 塞进去拼冷库）。
+- 脚本：`.preview-shot/_boot5m-phases.mjs`（CDP 读 `boot:*` measure + 就绪/横幅）、`.preview-shot/_boot5m-sampler.mjs`（每 15s 记录 content 库大小与 `Responding`）、`.preview-shot/_r-splash-reader.mjs`（每 30s 读启动屏 `.boot-splash-detail` 文案）。三者都**只按 PID 杀自己 spawn 的进程树**。
+- 启动环境：`$env:CODEM_BOOT_DATA='C:\stress-codem\appdata5m-cold-run'; $env:CODEM_BOOT_CDP_PORT='9431'; $env:CODEM_BOOT_BUDGET_MS='2400000'`。
+- 构建命令（需签名环境变量）见 AGENTS.md §3；构建出的安装包要静默安装后核对 `src-tauri\target\release\codem.exe` 含新命令名（注意：Tauri 打包会给 exe 打 bundle 信息，安装后的 exe 与构建产物哈希不同是正常的）。
+- 基线对照：1.18.26 安装版冷库 426.7s / 全程 Responding=False / 横幅「操作没有生效」「超过 60 秒」；本轮 336.1s / 0/22 False / 仅剩「数据保存失败」（修复待真机确认）。
+
+### 已知未处理 / 风险
+- `knip-gate` 在已发布 HEAD 上已超基线（exports 67/46、types 35/30，增长来自本轮未改文件；本轮文件 0 新增，仅 `rust-port.ts` 两条既有 `MessagesPageItem/MessagesPageToolCall` 类型导出）。**未处理**，需单独分诊或按 `docs/DEAD-CODE-TRIAGE.md` 写 ignore；不要为了让测试绿而改基线。
+- `tools/mutate/specs/system-injected-198.json` 的 MUT-5 锚点已随 `ScrollbarMarkers` 写法更新并重跑（6/6）；`tools/mutate/results/*` 已更新。
+- 文档基线 `audit:docs` 有警告（testFiles 1061→实际 1068、tauriCommandAnnotations 137→139），未改文档基线数字。
+- 子智能体经验：超长 prompt 的子智能体两次 `code: UNKNOWN` 无结果；拆短、给明确文件范围的子智能体成功（`b3-host`/`b3-renderer`/`gates`/`build-retest` 早期失败/`writelost2`）。
+
+### 交接脚本（2026-12-15 新增）
+- `node tools/handoff/handoff.mjs`（status）：只读打印 git 改动、关键文件、冷库/安装包、文档位置与可粘贴开场白。
+- `node tools/handoff/handoff.mjs check`：tsc + 本轮 65 条关键判据 + 上报点分诊 + 变异产物。
+- `node tools/handoff/handoff.mjs retest`：重建冷库运行副本 → 启动应用 → 采样 Responding / 启动屏进度 / 横幅 → 输出验收摘要
+  （只按 PID 杀自己 spawn 的进程树；开始前有 Codem 在运行会拒绝；依赖 `.preview-shot` 下三个测量脚本）。
+### 新对话建议开场白
+```text
+你在 C:\mimo-gui 接手 Codem。先读 docs/HANDOFF-NEXT-SESSION.md 最后两节
+（2026-12-14 与 2026-12-15 09:50 的移交记录），再读 docs/project-guide/00-AGENT-HANDBOOK.md。
+当前工作区有未提交改动（P0-1 完整会话导航轨道 + P0-2 5M 冷启动修复，均已带判据与变异自证）。
+下一步：先跑 git status -sb、npx tsc --noEmit、相关判据确认绿；然后重建安装包并在
+C:\stress-codem\appdata5m-cold-run（只放母本 codem-db-rust.bin 重建）复测：
+验收 Responding 全程 True、启动屏有进度、无「数据保存失败/操作没有生效/超过 60 秒」横幅。
+通过后按用户指示提交（只加显式路径，不整树 git）；发版前先问用户。
+硬规则：先写判据 + 变异自证；不弱化完成门/验证门；不用 goal mode；只按 PID 杀自己 spawn 的进程；
+中文引号用「」；新文件 UTF-8 无 BOM。
+```
+
+## 2026-12-15 14:00 — WRITE_LOST 根因确认 + 5M 冷库复测通过（待提交）
+
+### 根因（真机 CDP 抓键名）
+上一条修复（三个派生入口）之后，5M 冷库复测仍有两条 `settings.setSetting` WRITE_LOST：
+`codem-settings`（启动后 +1.53s）、`codem-free-model-health`（+3.49s），同时夹着一条
+`memory.load` advisory。用 `.preview-shot/_diag-boot-console.mjs` 抓 `Runtime.consoleAPICalled`
+确认来源是 `App.tsx` 的免费模型插件启动钩子：端口约 16s 才注册，但它在挂载后立即
+`freeModelPlugin.start()` ⇒ `upsertManagedProvider()` 写 `codem-settings`；
+`registerProviderInEngine()` 直接 `getLLMEngine()` ⇒ 构造 `MemoryService` ⇒ `memory.load` advisory；
+随后 refresh/loadHealth/autoProbe 写 `codem-free-model-health`。这是第 4/5 条派生写入路径。
+
+### 修法
+- `src/App.tsx` 免费模型插件启动钩子：先 `await ensureStoragePortRegistered()`（与 Cordis 初始化同一个
+  单飞 promise；本 effect 本来就是 `void` 异步，不阻塞界面），再 `readSetting()/start()`。
+- 判据：`src/test/boot-derived-writes-no-writelost.test.ts` 新增 W-6（源码顺序：端口等待必须早于
+  `freeModelPlugin.start()`）。变异自证：把该 await 换成 `await Promise.resolve()` ⇒ W-6 红；还原 ⇒ 6/6 绿。
+
+### 门禁与真机（新包）
+- `node tools/handoff/handoff.mjs check`：tsc 0；关键判据 66/66；上报点分诊通过；变异产物通过。
+- 构建签名：`Codem_1.18.26_x64-setup.exe` SHA-256
+  `48E670721160B76DB79EA2BE0283EF8B74ABECED7F43FDAC5C7E9E940EBDA8BC`（含 `.sig`），静默安装 `/S` 退出码 0；
+  安装后 `%LOCALAPPDATA%\Codem\codem.exe` SHA-256
+  `87A3F0062403DE1DC1DBDD0BFFFED9A63FCB4800D843FA0DC68AAD33062156DF`。
+- 5M 冷库复测（`node tools/handoff/handoff.mjs retest`，退出码 0）：
+  就绪 **355.8s**（基线 426.7s，快 16.6%）；`Responding=False` **0 / 23**；
+  启动屏：统计 → 5% → 36% → 64% → 89% → 建索引 → 核对；**无失败横幅**；
+  `storage-errors.jsonl` **不存在**（无 WRITE_LOST / memory.load 记录）。
+- ⚠️ 已知与本轮无关的既有现象：`node tools/vendor/fetch-ofm.mjs --check` 仍报内置副本的
+  `VENDOR.json` 与 `closure.json` 不一致（只有这一个文件）。已核对：closure 期望的哈希正好对应
+  `fetchedAt=2026-10-10` 的同一份 `VENDOR.json`（其余字段相同），而运行时副本是 `fetchedAt=2026-11-04`
+  ⇒ 拉取日期变化后 `--check` 必失败；该文件在 `.gitignore` 内，不在本轮改动范围，未处理。

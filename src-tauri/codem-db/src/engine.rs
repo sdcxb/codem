@@ -1037,6 +1037,15 @@ impl Engine {
         self.content.as_deref()
     }
 
+    /// 内容库的**共享句柄**（宿主侧用它在**不持有引擎锁**的情况下读迁移进度）。
+    ///
+    /// 为什么需要：宿主的 `StorageState` 用一把 `Mutex<Option<Engine>>` 包住引擎，
+    /// `content.migrate` 在一次调用里持有那把锁 7 分钟（5M 冷库）。若读进度也走
+    /// `storage_invoke`，就会排在迁移后面 —— 启动屏照样等 7 分钟才看到第一条进度。
+    pub fn content_engine_shared(&self) -> Option<Arc<ContentEngine>> {
+        self.content.clone()
+    }
+
     /// 内容面命令的**唯一路由点**：messages / tool_calls / attachments / counts
     /// 都经它决定读写哪个库。
     pub fn content_target(&self) -> ContentTarget<'_> {

@@ -1,8 +1,8 @@
 # 新会话开工说明（Codem）—— 先读这一页，再读交接包
 
-> **基线**：2026-12-14 ｜ 版本 **1.18.26**（GitHub `Latest`）｜ `master` @ `git log -1`
-> ｜ 全量测试 **1061 文件 / 10829 用例**（10811 通过 / 18 skipped / 0 失败）｜ `tsc` 0
-> ｜ Rust `codem-db` **277 passed / 1 ignored / 0 failed**。
+> **基线**：2026-12-15 ｜ 版本 **1.18.27**（GitHub `Latest`）｜ `master` @ `git log -1`
+> ｜ 全量测试 **1068 文件 / 10890 用例**（10872 通过 / 18 skipped / 0 失败）｜ `tsc` 0
+> ｜ Rust `codem-db` **295 passed / 1 ignored / 0 failed**。
 >
 > 本文件只做入口。硬规则/坑看 `00-AGENT-HANDBOOK.md`；
 > 当前绿/未验/别碰看 `09-CURRENT-STATE.md`；
@@ -20,7 +20,7 @@
 
 按顺序读：
 1. docs/NEW-SESSION-START.md（本页）
-2. docs/project-guide/09-CURRENT-STATE.md 顶部的「2026-12-14 接手快照」
+2. docs/project-guide/09-CURRENT-STATE.md 顶部的「2026-12-15 接手快照」
 3. docs/project-guide/00-AGENT-HANDBOOK.md（硬规则/基线/坑）
 4. docs/project-guide/20-HEAVY-TASK-HANDOFF.md（重型任务）
 5. 与任务相关的 03 / 05 / 06 / 07
@@ -54,18 +54,18 @@ npx vitest run <相关判据>        # 先单跑；全量放最后
 
 ---
 
-## 2. 当前状态（2026-12-14，只列会改变判断的）
+## 2. 当前状态（2026-12-15，只列会改变判断的）
 
 | 项 | 值 |
 |---|---|
-| 版本/发布 | **1.18.26**，GitHub `Latest`（2026-12-13） |
-| 安装包 | `Codem_1.18.26_x64-setup.exe`，sha256 `f6edc345…36244c` |
+| 版本/发布 | **1.18.27**，GitHub `Latest`（2026-12-15） |
+| 安装包 | `Codem_1.18.27_x64-setup.exe`，sha256 `9295e39d…ff2cd6` |
 | 工作区 | 发布提交后应干净；只允许 `.codem/` 运行时文件、评审截图未跟踪 |
-| 全量测试 | **1061 文件 / 10829 用例：10811 通过、18 skipped、0 失败**（约 190s） |
-| Rust | `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**277 passed / 1 ignored / 0 failed** |
+| 全量测试 | **1068 文件 / 10890 用例：10872 通过、18 skipped、0 失败**（约 170s） |
+| Rust | `cargo test --manifest-path src-tauri/codem-db/Cargo.toml`：**295 passed / 1 ignored / 0 failed** |
 | `tsc` | 0 错误 |
-| 上报点门禁 | 322 命中 = 322 登记，pending 0 |
-| 文档门禁 | `npm run audit:docs` 通过（version=1.18.26） |
+| 上报点门禁 | 324 命中 = 324 登记，pending 0 |
+| 文档门禁 | `npm run audit:docs` 通过（version=1.18.27） |
 
 ### 1.18.24 → 1.18.26 的关键变化
 
@@ -74,11 +74,12 @@ npx vitest run <相关判据>        # 先单跑；全量放最后
 3. **5M / 20GB 首屏优化**：能力 seam 注册移出启动路径（原先单次 46.8s）；首次升级约 54s，热启动约 6.2s。
 4. **右侧导航圆点**：点击统一交给 ChatPanel（虚拟列表 fallback + 百分比兜底）；折叠/虚拟卸载 turn 不再被跳过，按消息顺序给稳定位置。
 
-### 当前仍未完成 / 下一步 P0
+### 1.18.27 已完成的关键变化
 
-1. **完整会话 turn outline（导航点）**：当前导航点只覆盖主对话窗口内的 turn。比 200 条窗口更早的历史 turn 仍要等“加载更多历史”后才出现。DSH 的做法是宿主直接给完整 `turnOutline`（每 turn 一个固定间距 mark，含 unloaded），点击先加载再跳。Codem 下一步应补一个轻量 `turnOutline`（只取 user turn id/索引，不读正文），并让点击走按 id 加载，而不是把整份消息数组拉回主窗口。
-2. **5M 首次升级启动 54s**：能 ready、无假失败、无 OOM，但冷库仍慢；热启动 6.2s 不能代表冷启动。需要继续分解首次启动的一次性整理/回填。
-3. 其他 P1/P2 见 `09-CURRENT-STATE.md` 的 §5 / §8；不要重复已决定不做的项。
+1. **完整会话 turn outline（导航点）**：导航点覆盖会话内全部用户轮次，包括尚未加载的历史；未加载轮次为空心刻度，点击后以目标为中心加载 200 条窗口，可一键回到最新。
+2. **5M / 20GB 首次升级**：存储命令离开 UI 线程，启动屏显示真实迁移进度；5M 冷库实测就绪约 356s（原 427s），窗口全程响应。
+3. **首次升级误报修复**：启动期派生设置写入等存储端口就绪后再落盘，不再弹出「数据保存失败」；存储命令排队不再被误判为「操作没有生效」「超过 60 秒」。
+4. 其他 P1/P2 见 `09-CURRENT-STATE.md` 的 §5 / §8；不要重复已决定不做的项。
 
 ---
 

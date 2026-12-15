@@ -7,6 +7,10 @@ import { storageUnavailable } from "./core/storage/health";
 import { reportActionFailure, reportPersistFailure, writeLostError } from "./core/storage/persist-failure";
 /** ★ 第 45 波：`saveMessages` 的成本账（只记不判 ✓，目标② 归因用 ✓） */
 import { noteSaveBatch } from "./core/storage/persist-stats";
+import {
+  listTurnOutline,
+  type TurnOutlineEntry,
+} from "./core/storage/turn-outline";
 
 /** 第 90 波：致命状态只上报一次（否则 AutoSave 每几秒刷一条） */
 let warnedSaveMessagesFatal = false;
@@ -26,6 +30,14 @@ export const MESSAGE_WINDOW_LIMIT = 200;
 const LOAD_MORE_DELAY_MS = 300;
 /** 一次翻页最多补多少（同时受窗口上限约束） */
 const LOAD_MORE_MAX = 100;
+/**
+ * 按 turn 跳转时取的窗口大小（= 窗口硬上限）。
+ *
+ * 为什么就是上限而不是更小：用户跳到某一轮，是想"从这里往下读"，取满一窗才能立刻
+ * 看到目标之后的内容；取太小（比如 50）会让人一到目标就撞上"加载更多"。
+ * 为什么不超过上限：上限存在的理由（OOM / 5M 会话）在这里同样成立。
+ */
+const JUMP_WINDOW = MESSAGE_WINDOW_LIMIT;
 
 /** 索引不可用、只能用日志尾部时，给用户看的具体解释（不要只说"读不到"） */
 function logTailUnavailableReason(
@@ -495,6 +507,33 @@ interface AppState {
   setScrollPosition: (pos: ScrollPosition) => void;
   /** P0: Mark that there are unread messages */
   setHasUnreadMessages: (v: boolean) => void;
+  /**
+   * 窗口在会话的哪个位置。
+   *
+   * - `latest`：贴着最新（首屏、发消息后、回到最新之后）；
+   * - `history`：按 turn 跳转过，窗口是**会话中段**的一段 ⇒ 界面必须给「回到最新」入口，
+   *   否则用户会以为"这个会话就到这里为止了"（`hasMoreMessages` 只表示更早的方向）。
+   */
+  windowAt: "latest" | "history";
+  /** 上一次 `jumpToTurn` 失败的可读原因（成功时清空；`null` = 没有失败） */
+  jumpUnavailableReason: string | null;
+  /** 完整会话轮次大纲（时间升序；含**未加载**的 turn） */
+  turnOutline: TurnOutlineEntry[];
+  /** 大纲的读取状态。`unavailable` 时轨道必须退回「只用已加载窗口」并如实说明 */
+  turnOutlineStatus: "idle" | "loading" | "ready" | "unavailable";
+  /** 大纲读失败的原因（`unavailable` 时给用户看） */
+  turnOutlineReason: string | null;
+  /**
+   * 按 turn 跳转：目标是当前窗口里就只发跳转信号；不在窗口里就**以目标为起点取一窗**
+   * 并替换窗口（不是一路往前追加 —— 见 `jump-to-turn` 判据文件顶部的说明）。
+   *
+   * @returns 目标是否已进入窗口（`false` 时 `jumpUnavailableReason` 说明原因）
+   */
+  jumpToTurn: (sessionId: string, target: { id: string; timestamp: number }) => Promise<boolean>;
+  /** 从历史窗口回到最新（重取尾部一页并清 `windowAt`） */
+  returnToLatest: (sessionId: string) => Promise<void>;
+  /** 读完整轮次大纲（失败只标状态，不影响主对话窗口与窗口内的刻度） */
+  loadTurnOutline: (sessionId: string) => Promise<void>;
 }
 
 /**
@@ -536,6 +575,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   feedback: {},
   scrollPosition: "bottom",
   hasUnreadMessages: false,
+  windowAt: "latest" as const,
+  jumpUnavailableReason: null,
+  turnOutline: [],
+  turnOutlineStatus: "idle" as const,
+  turnOutlineReason: null,
 
   addMessage: (msg) => {
     set((s) => {
@@ -668,6 +712,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     stepProgress: null,
     agentActivities: [],
     streamStartTime: null,
+    windowAt: "latest",
+    jumpUnavailableReason: null,
+    turnOutline: [],
+    turnOutlineStatus: "idle",
+    turnOutlineReason: null,
   }),
 
   loadMessages: async (sessionId) => {
@@ -706,6 +755,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       historyWindowAnchor: null,
       historyLoadCursor: null,
       historyWindowTruncated: false,
+      windowAt: "latest",
+      jumpUnavailableReason: null,
+      ...(switching
+        ? { turnOutline: [] as TurnOutlineEntry[], turnOutlineStatus: "idle" as const, turnOutlineReason: null }
+        : {}),
     });
 
     /** 应用一页（首屏/重试共用）：只保留在途行、按上限裁剪、落锚点 */
@@ -1164,6 +1218,112 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadMoreUnavailableReason: reason,
       });
       reportActionFailure("store.loadMoreMessages", e, reason);
+    }
+  },
+
+  jumpToTurn: async (sessionId, target) => {
+    if (get().loadedSessionId !== sessionId) return false;
+    /** 目标已在窗口里：不重载（避免闪屏/丢滚动位置），只让调用方去滚 */
+    if (get().messages.some((m) => m.id === target.id)) {
+      set({ jumpUnavailableReason: null });
+      return true;
+    }
+    try {
+      const page = await MessageStorage.listMessagesPageAfter(sessionId, {
+        after: target,
+        limit: JUMP_WINDOW,
+        inclusive: true,
+      });
+      if (get().loadedSessionId !== sessionId) return false;
+      if (!page.items.some((m) => m.id === target.id)) {
+        /**
+         * 目标行不在结果里：被压缩隐藏/删除了，或大纲比库旧。
+         * **不**静默落到附近（那会让用户以为跳对了），如实说出来。
+         */
+        set({ jumpUnavailableReason: "这一轮已不在当前历史里（可能被压缩或删除）；可在「完整历史」里查看" });
+        return false;
+      }
+      /**
+       * 替换窗口（不是合并）：合并会把尾部窗口与目标段拼成一份不连续的列表，
+       * 虚拟列表/轨道都会把中间的空洞当成"相邻"。
+       * 在途（流式/等待）的行例外：它们属于正在进行的回合，替换掉会让用户看不到回复。
+       */
+      const live = get().messages.filter((m) => m.status === "streaming" || m.status === "pending");
+      const merged = live.length > 0 ? mergeIntoWindow(page.items, live) : page.items;
+      const { messages } = capMessageWindow(merged, "newest");
+      set({
+        messages,
+        windowAt: page.hasMoreNewer ? "history" : "latest",
+        jumpUnavailableReason: null,
+        // 目标之前仍有更早的历史（目标不是第一行时由引擎证明；这里按"目标不是会话首轮"保守给 true）
+        hasMoreMessages: true,
+        isLoadingMore: false,
+        loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
+        historyReadSource: "page",
+        historyWindowAnchor: anchorOf(messages),
+        historyLoadCursor: anchorOf(messages),
+        historyWindowTruncated: true,
+      });
+      return true;
+    } catch (e) {
+      if (get().loadedSessionId !== sessionId) return false;
+      const reason = "这一轮的历史这次没有读出来（这不代表它不存在）；可重试或在「完整历史」里查看";
+      set({ jumpUnavailableReason: reason });
+      reportActionFailure("store.jumpToTurn", e, reason);
+      return false;
+    }
+  },
+
+  returnToLatest: async (sessionId) => {
+    if (get().loadedSessionId !== sessionId) return;
+    try {
+      const page = await MessageStorage.listMessagesPage(sessionId, { limit: INITIAL_MESSAGE_WINDOW });
+      if (get().loadedSessionId !== sessionId) return;
+      const live = get().messages.filter((m) => m.status === "streaming" || m.status === "pending");
+      const merged = live.length > 0 ? mergeIntoWindow(page.items, live) : page.items;
+      const { messages } = capMessageWindow(merged);
+      set({
+        messages,
+        windowAt: "latest",
+        jumpUnavailableReason: null,
+        hasMoreMessages: page.hasMore,
+        isLoadingMore: false,
+        loadMoreReadUnavailable: false,
+        loadMoreUnavailableReason: null,
+        historyReadSource: "page",
+        historyTotal: page.total,
+        historyWindowAnchor: anchorOf(messages),
+        historyLoadCursor: anchorOf(page.items),
+        // 跳转过的窗口已经不完整；回到最新后仍只是尾部一页 ⇒ 维持"窗口不是全部"的如实标记
+        historyWindowTruncated: get().historyWindowTruncated || page.hasMore,
+      });
+    } catch (e) {
+      if (get().loadedSessionId !== sessionId) return;
+      const reason = "最新消息这次没有读出来；可再点一次「回到最新」";
+      set({ jumpUnavailableReason: reason });
+      reportActionFailure("store.returnToLatest", e, reason);
+    }
+  },
+
+  loadTurnOutline: async (sessionId) => {
+    if (get().loadedSessionId !== sessionId) return;
+    set({ turnOutlineStatus: "loading", turnOutlineReason: null });
+    try {
+      const entries = await listTurnOutline(sessionId);
+      if (get().loadedSessionId !== sessionId) return;
+      set({ turnOutline: entries, turnOutlineStatus: "ready", turnOutlineReason: null });
+    } catch (e) {
+      if (get().loadedSessionId !== sessionId) return;
+      /**
+       * 大纲失败**只标状态**：轨道退回「只画已加载窗口」。不上报成失败横幅 ——
+       * 用户在这里没有可采取的动作（对齐 1.18.24 的"不可操作错误只进日志"）。
+       */
+      console.warn("[Store] 轮次大纲读取失败，导航轨道退回只显示已加载窗口:", e);
+      set({
+        turnOutlineStatus: "unavailable",
+        turnOutlineReason: e instanceof Error ? e.message : String(e),
+      });
     }
   },
 

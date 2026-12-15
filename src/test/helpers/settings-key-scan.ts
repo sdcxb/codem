@@ -41,6 +41,12 @@ export const WRITE_FNS = new Set([
   // 扫描器当时只认 setSetting，于是那条键被判成「只读不写」。它本来就是一个写入 API
   // （设置键迁移 migration.ts 也用），漏登记的是**扫描器**，不是代码。
   "setSettingConfirmed",
+  /*
+   * 派生/生成型写入（2026-12-14，5M 冷库启动期 WRITE_LOST）：
+   * `setSettingWhenPortReady(key, value)` 是**写入**（端口未注册时攒着、注册后落盘），
+   * 不认它就会把 `codem-device-id` 判成「只读不写」—— 那正是它修复前的形状。
+   */
+  "setSettingWhenPortReady",
   "removeSetting",
   "setItem",
   "removeItem",

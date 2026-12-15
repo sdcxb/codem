@@ -736,6 +736,19 @@ setGlobalCwd(currentProject?.path || "");
   useEffect(() => {
     void (async () => {
       try {
+        /*
+         * 2026-12-15 真机 5M 冷库复测（CDP 抓到键名）：**先等存储端口就绪，再起免费模型插件**。
+         *
+         * 这个钩子原来挂载后立刻 start()：插件一起来就
+         * `upsertManagedProvider()` → 写 `codem-settings`（+1.53s WRITE_LOST），
+         * `registerProviderInEngine()` → `getLLMEngine()` → 构造 `MemoryService`
+         * → `memory.load` advisory，随后 refresh/loadHealth/autoProbe 写
+         * `codem-free-model-health`（+3.49s WRITE_LOST）。而 5M 冷库的端口约 15s 才注册。
+         * 与 Cordis 初始化同一条口径：await 同一个单飞 promise；本 effect 本来就是
+         * `void` 异步，不阻塞界面。判据 `boot-derived-writes-no-writelost.test.ts` W-6。
+         */
+        const { ensureStoragePortRegistered } = await import("./core/storage/bootstrap");
+        await ensureStoragePortRegistered().catch(() => undefined);
         if (!freeModelPlugin.readSetting().enabled) return;
         const started = await freeModelPlugin.start();
         if (!started.ok) {
@@ -1093,6 +1106,8 @@ useEffect(() => {
   const [showBootstrap, setShowBootstrap] = useState(false);
   const [bootSplashVisible, setBootSplashVisible] = useState(true);
   const [bootSplashPhase, setBootSplashPhase] = useState<"initializing" | "loading-db" | "loading-config" | "ready">("initializing");
+  /** 一次性迁移的真实进度说明（P0-2：5M 冷库升级要几分钟，不能只显示「15% 初始化」） */
+  const [bootSplashDetail, setBootSplashDetail] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   // P2: Onboarding tour — shown on first launch (after DB is ready)
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -2153,7 +2168,24 @@ flushStreamBuffer(); // flush all on unmount
           performance.mark('boot:fts-start');
           // meta/content 拆分：先完成一次内容库迁移，再切读取路径。
           // 失败时 content_target 仍读主库，历史不会消失。
-          await (await import("./core/storage/bootstrap")).ensureContentMigratedOnce();
+          /*
+           * 迁移进度可见（P0-2 · B2）：5M 冷库这一步约 7 分钟，原来启动屏全程不动 ⇒
+           * 用户以为卡死并强杀（迁移被打断、下次重来）。轮询走宿主的无锁进度命令
+           * `storage_migrate_progress`（不排在迁移持有的引擎锁后面），迁移结束必停。
+           */
+          const { startMigrateProgressPoll, formatMigrateDetail } = await import("./core/boot/migrate-progress");
+          const tauriInvoke = (window as any).__TAURI__?.core?.invoke as
+            | ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>)
+            | undefined;
+          const migratePoll = tauriInvoke
+            ? startMigrateProgressPoll(tauriInvoke, (p) => setBootSplashDetail(formatMigrateDetail(p)))
+            : null;
+          try {
+            await (await import("./core/storage/bootstrap")).ensureContentMigratedOnce();
+          } finally {
+            migratePoll?.stop();
+            setBootSplashDetail(null);
+          }
           await (await import("./core/storage/bootstrap")).repairSearchIndexOnce();
           // 搜索侧车回填不阻塞 BootSplash：大历史用户可能几十分钟；后台续跑，
           // 搜索未完成时由 session_search 如实报“索引重建中”，而不是 No results。
@@ -5998,6 +6030,7 @@ engineRef.current?.abort();
         visible={bootSplashVisible}
         phase={bootSplashPhase}
         progress={bootSplashPhase === "initializing" ? 15 : bootSplashPhase === "loading-db" ? 45 : bootSplashPhase === "loading-config" ? 75 : 100}
+        detail={bootSplashDetail}
         onComplete={() => setBootSplashVisible(false)}
       />
       <SlotBridge name="app.workspace-backdrop" fallback={WorkspaceBackdrop} />
@@ -6712,7 +6745,3 @@ onClose={() => setCitationViewer(null)}
 }
 
 export default App;
-
-
-
-

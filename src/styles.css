@@ -14752,6 +14752,106 @@ html.pet-window-mode #root {
   cursor: pointer;
   user-select: none;
 }
+/**
+ * 刻度太密（刻度数 × 最小间距 > 轨道高度）时切换成**可滚动的阶梯**。
+ *
+ * 对照 DSH：阶梯高于外框时在框内滚动，并以渐变淡出标示还能往哪边滚。
+ * 不这么做的话，1000 轮的会话里所有点会被最小间距避让压到同一处 ——
+ * 看起来有刻度、实际点不准（等于没有导航）。
+ */
+.scrollbar-markers-rail.is-ladder {
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* 滚动条本身不占宽度：轨道只有 10px，出现经典滚动条会把点挡掉 */
+  scrollbar-width: none;
+  /* 上/下 12px 淡出，标示「还能往那边滚」（对照 DSH 的渐变淡出）。
+     用 `--mask-*` 两个令牌而不是硬编码颜色：CSS 里的字面色会被 UI 门禁拦下。 */
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    var(--mask-opaque) var(--space-6),
+    var(--mask-opaque) calc(100% - var(--space-6)),
+    transparent 100%
+  );
+}
+.scrollbar-markers-rail.is-ladder::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+/**
+ * 启动屏的进度说明行（P0-2）：一次性迁移期间显示「已整理 N / M 条」。
+ * 等宽数字：数字每秒变，比例字宽会让整行左右抖。
+ */
+.boot-splash-detail {
+  margin-top: var(--space-3);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  max-width: min(420px, 90vw);
+}
+.scrollbar-markers-ladder {
+  position: relative;
+  width: 100%;
+}
+.scrollbar-markers-ladder.is-static {
+  height: 100%;
+}
+/** 未加载的轮次：空心点 —— 一眼能看出「这一轮还没取回来」 */
+.scrollbar-marker.unloaded {
+  background: transparent;
+  border: 1px solid var(--accent);
+  opacity: 0.28;
+}
+.scrollbar-marker.unloaded:hover {
+  opacity: 0.9;
+}
+
+/**
+ * 「正在查看历史窗口」条（按 turn 跳转之后；`JT-5`）。
+ * 贴在聊天区底部、输入框上方；与 `ScrollToBottomIndicator` 不冲突：
+ * 那个按钮要求"用户滚上去了"，而跳转后窗口本身就不在最新，滚到底也看不到新消息。
+ */
+.chat-history-window-bar {
+  position: sticky;
+  bottom: var(--space-4);
+  margin: 0 auto var(--space-4);
+  width: fit-content;
+  max-width: min(560px, calc(100% - 32px));
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-5);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  background: var(--dropdown-bg, var(--bg-secondary));
+  box-shadow: 0 6px 18px var(--shadow-color);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+  z-index: var(--z-floating);
+}
+.chat-history-window-bar.is-unavailable {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+.chat-history-window-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-history-window-return {
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.chat-history-window-return:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .scrollbar-marker {
   position: absolute;
   left: 2px;

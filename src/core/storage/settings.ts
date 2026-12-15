@@ -1,7 +1,7 @@
 import { getPersistFailures, reportPersistFailure } from "./persist-failure";
 import { cachedSealedKey } from "./secret-cache";
 import { gateSettingsWrite } from "./secret-write-guard";
-import { getStoragePort, hasStoragePort } from "./port";
+import { getStoragePort, hasStoragePort, setStoragePortListener } from "./port";
 import { domainDelete, domainReadMany, domainReadOne, domainWrite, reportWriteNotAccepted } from "./domain-store";
 
 // ========== Settings Storage (replaces localStorage) ==========
@@ -109,7 +109,13 @@ export function setSetting(key: string, value: string): void {
     cfg.set(key, value);
     return;
   }
-    reportWriteNotAccepted("settings.setSetting", "设置未保存");
+    /*
+     * 诊断补一行「是哪个键」：这条上报的**文案**保持不变（界面上那句话仍然是「设置未保存」），
+     * 只在 console 的 `note` 里点出键名 —— 真机上 `scope` 是 `settings.setSetting` 时，
+     * 光看日志分不出是谁写的（5M 冷库那次就是靠逐个入口做离线探针才定位到派生写入）。
+     * 键名不含内容/凭据（值永远不进日志），所以这一步只是把"谁写的"变成可读的。
+     */
+    reportWriteNotAccepted("settings.setSetting", `设置未保存（键：${key}）`);
     return;
 }
 
@@ -121,6 +127,73 @@ export function removeSetting(key: string): void {
   }
     reportWriteNotAccepted("settings.removeSetting", "设置未删除");
     return;
+}
+
+// ========== 派生/生成型写入：端口未注册时**先攒着**，注册后一次性落盘 ==========
+//
+// ## 为什么需要它（真机：5M 冷库启动，`storage-errors.jsonl` 记了两条 WRITE_LOST）
+//
+// 有些设置值**不是用户的动作**，而是代码自己派生出来的：设备 id（第一次用到时生成）、
+// 历史会话的已读水位（一次性迁移）、插件禁用列表的首次播种……这些值的正确性依赖
+// 「写进去就行」，而不是「用户刚刚改了什么」。
+//
+// 而冷启动时端口要过几秒才注册（5M 库实测 14.6s），这段时间里任何派生写入都会落到
+// `setSetting` 的"没有可用存储端口"分支 ⇒ 界面上一条「数据保存失败」横幅。
+// 那条横幅对**用户改设置**是必须的（改动确实没保存），但对**派生值**是纯噪音：
+// 用户没做任何事，而且这些值本来就该在端口就绪时自己写进去。
+//
+// ## 为什么不弱化 `setSetting` 本身
+//
+// `setSetting` 保持原样：端口真的不存在时，用户改的设置确实没保存，必须报。
+// 这里只给**派生型调用点**一个明确的入口：端口不在就攒着（不写、不报），
+// 端口一注册（`setStoragePortListener`）就一次性写下去。
+//
+// ## 边界（刻意保留的）
+//
+// - **只攒最后一次的值**：同一个键被派生两次时，后一次覆盖前一次（派生值没有历史意义）；
+// - **攒下但进程退出前没等到端口** ⇒ 值随进程消失（派生值可以重新生成，不是用户输入）；
+// - **不改上报通道**：如果端口注册后写入再失败（磁盘满/重试耗尽），照常走 `reportPersistFailure`。
+const pendingDerived = new Map<string, string>();
+let derivedFlushListenerHooked = false;
+
+/** 端口注册后把攒下的派生值一次写下去（同步；注册那一刻镜像已预热完） */
+function flushPendingDerived(): void {
+  if (!hasStoragePort() || pendingDerived.size === 0) return;
+  const batch = [...pendingDerived.entries()];
+  pendingDerived.clear();
+  for (const [key, value] of batch) setSetting(key, value);
+}
+
+/**
+ * 写一个**派生/生成型**设置：端口未注册时攒着，注册后一次落盘。
+ *
+ * 与 `setSetting` 的分工：用户动作/用户偏好一律用 `setSetting`（没保存就要报）；
+ * 代码自己生成的、可再生的值用本函数（启动窗口里不该弹「数据保存失败」）。
+ *
+ * @returns 是否**已经**写进配置面（`false` = 攒着了，等端口注册）
+ */
+export function setSettingWhenPortReady(key: string, value: string): boolean {
+  if (hasStoragePort()) {
+    setSetting(key, value);
+    return true;
+  }
+  pendingDerived.set(key, value);
+  if (!derivedFlushListenerHooked) {
+    derivedFlushListenerHooked = true;
+    setStoragePortListener(() => flushPendingDerived());
+  }
+  return false;
+}
+
+/** 派生值里有没有这个键攒着（诊断/判据用） */
+export function hasPendingDerivedSetting(key: string): boolean {
+  return pendingDerived.has(key);
+}
+
+/** 仅判据使用：清掉攒着的派生值与订阅（生产代码不许调） */
+export function __resetDerivedSettingsForTests(): void {
+  pendingDerived.clear();
+  derivedFlushListenerHooked = false;
 }
 
 /**
@@ -828,4 +901,3 @@ interface CostRecord {
   duration: number;
   timestamp: number;
 }
-

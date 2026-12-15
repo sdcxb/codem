@@ -38,6 +38,7 @@
  */
 
 import { getSetting, setSetting, getSettingJSON, setSettingJSON } from "../storage/settings";
+import { hasStoragePort } from "../storage/port";
 import { reportPersistFailure } from "../storage/persist-failure";
 
 /** settings 里的键（唯一来源；测试与迁移都引用它） */
@@ -262,6 +263,21 @@ export function ensureReadStateInitialized(
   sessions: ReadonlyArray<{ id: string; messageCount?: number }>,
 ): boolean {
   try {
+    /**
+     * ## 端口未注册 ⇒ **一次都不写**（真机：5M 冷库启动期两条 WRITE_LOST）
+     *
+     * 这里的两次写入（水位表 + "已迁移"标记）都是**派生值**：它们完全由"此刻库里的
+     * 会话列表 + 各自的条数"算出来，用户没有做任何动作。
+     *
+     * 而冷启动时端口要过十几秒才注册，这段时间里 `setSetting` 会走"没有可用的存储端口"
+     * 分支 ⇒ 界面弹「数据保存失败」，用户既没改东西、也无从重试（下一次启动会自己重来）。
+     *
+     * 所以判据是 `hasStoragePort()`：不在就**原地返回 false**（不写、不报），
+     * 本次不迁移 —— 调用方按"没迁移"处理（水位保持空表 ⇒ 全部算未读），
+     * 下一次启动（端口就绪时）自然重做。这与 `usePaneResize` 的 D-22 迁移是同一条纪律：
+     * **端口未就绪时既不写 DB、也不删来源**，等就绪后再收敛。
+     */
+    if (!hasStoragePort()) return false;
     if (getSetting(SESSION_READ_MIGRATED_KEY) === "1") return false;
     if (sessions.length === 0) return false;
     const marks = getReadWatermarks();

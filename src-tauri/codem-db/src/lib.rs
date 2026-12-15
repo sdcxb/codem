@@ -78,6 +78,11 @@ pub const COMMANDS: &[&str] = &[
     // WS2：keyset 分页（`(timestamp,id)` 游标）。与 `messages.list` 的
     // offset/ASC 契约**并存**，旧调用方行为不变。
     "messages.page",
+    // 2026-12：完整会话**轮次大纲**（右侧导航轨道）。只回 user 行的 (id, timestamp, 截断 prompt)，
+    // 不过整行正文 —— 主对话 200 条窗口外的 turn 也能在轨道上出现。
+    "messages.turn_outline",
+    // 2026-12：**向新的方向**分页（导航轨道跳到未加载 turn：以目标为起点替换主窗口）。
+    "messages.page_after",
     "messages.delete",
     // 2026-12：索引裁剪的**引擎侧**两条命令（渲染进程不再整会话载入后筛候选）。
     // `trim_candidates` 只回 O(page) 的 (id, timestamp)；`trim` 只改标记、不删行。
@@ -181,6 +186,8 @@ pub const COMMANDS: &[&str] = &[
     // `migrate` 把主库那三张表一次性复制进内容库（幂等、逐表对账、失败回滚且不动主库）。
     "content.health",
     "content.migrate",
+    // 2026-12：迁移进度（只读、无锁；5M 冷库迁移 7 分钟，启动屏据此显示进度）
+    "content.migrate_progress",
     // ===== 项目级文档索引（独立库 `documents/index.db`）=====
     // 登记在这里是为了让渲染侧命令字面量与白名单**双向可对账**（`check-command-parity`）；
     // 执行在宿主的文档引擎里（`StorageState::docs_engine()`），不在主库 dispatch。
@@ -272,6 +279,8 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         "messages.get" => repo::messages_get(engine, params),
         "messages.list" => repo::messages_list(engine, params),
         "messages.page" => repo::messages_page(engine, params),
+        "messages.turn_outline" => repo::messages_turn_outline(engine, params),
+        "messages.page_after" => repo::messages_page_after(engine, params),
         "messages.delete" => repo::messages_delete(engine, params),
         "messages.trim_candidates" => repo::messages_trim_candidates(engine, params),
         "messages.trim" => repo::messages_trim(engine, params),
@@ -359,6 +368,7 @@ pub fn dispatch(engine: &Engine, command: &str, params: &Value) -> DbResult<Valu
         // ===== 内容库（拆分形态；单文件形态下两者都如实报 mode=main / skipped）=====
         "content.health" => content::health_command(engine, params),
         "content.migrate" => content::migrate_command(engine, params),
+        "content.migrate_progress" => content::migrate_progress_command(engine, params),
         // ===== 项目级文档索引（独立库；由宿主进程的 `docs::invoke` 执行）=====
         // 这些名字登记在白名单里是为了让渲染侧命令与 `COMMANDS` **双向可对账**
         // （`check-command-parity`），实际执行不经过这里 —— 它们走

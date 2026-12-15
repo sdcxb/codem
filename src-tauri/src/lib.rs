@@ -5132,6 +5132,7 @@ path_exists,
         phone::gateway_client::gateway_client_rpc,
             // 存储引擎（Rust 原生 SQLite）：类型化仓储命令，不接受 SQL
             storage::storage_invoke,
+            storage::storage_migrate_progress,
             storage::storage_batch,
             storage::storage_health,
             storage::storage_integrity_check,

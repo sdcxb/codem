@@ -24,6 +24,13 @@ interface BootSplashProps {
   progress?: number;
   /** 应用名称 */
   appName?: string;
+  /**
+   * 阶段之外的**真实进度说明**（例如「正在整理历史数据：已整理 N / M 条」）。
+   *
+   * 为什么需要：5M 冷库升级的一次性迁移要几分钟，只有阶段文案时启动屏一动不动，
+   * 用户会以为卡死（真机 2026-12-14）。没有 detail 时这一行不渲染（与改前一致）。
+   */
+  detail?: string | null;
   /** 加载完成回调（渐隐动画结束后） */
   onComplete?: () => void;
 }
@@ -40,6 +47,7 @@ export const BootSplash = memo(function BootSplash({
   phase = "initializing",
   progress = 0,
   appName = "Codem",
+  detail = null,
   onComplete,
 }: BootSplashProps) {
   const [fadingOut, setFadingOut] = useState(false);
@@ -127,6 +135,11 @@ export const BootSplash = memo(function BootSplash({
           )}
           <span className="boot-splash-phase">{phaseLabel}</span>
         </div>
+        {detail && !isReady && (
+          <div className="boot-splash-detail" role="status" aria-live="polite">
+            {detail}
+          </div>
+        )}
 
         {/* 进度条 */}
         <div className="boot-splash-progress-bar">

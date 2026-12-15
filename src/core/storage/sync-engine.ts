@@ -56,7 +56,14 @@
  * IP 声明：本文件所有代码均为原创实现。
  */
 
-import { getSetting, setSetting, getSettingJSON, mergeDefaults, setSettingJSON } from "./settings";
+import {
+  getSetting,
+  setSetting,
+  getSettingJSON,
+  mergeDefaults,
+  setSettingJSON,
+  setSettingWhenPortReady,
+} from "./settings";
 import type { SessionEvent, SessionEventType } from "./event-types";
 import { registerCustomEventType, isValidEventType } from "./event-types";
 import { reportAdvisory, reportPersistFailure } from "./persist-failure";
@@ -352,15 +359,40 @@ function dispatchWindowEvent(name: string): void {
 
 // ========== Device ID ==========
 
-/** 获取或生成设备 ID */
+/**
+ * 本进程生成过的设备 id（`null` = 还没生成过）。
+ *
+ * ## 为什么必须有它（不只是缓存）
+ *
+ * 端口未注册时 `getSetting` 读不到任何东西。修复前这里每次都**重新生成**一个随机 id：
+ * 同一个进程里两次调用拿到两个不同设备 ⇒ 冲突审计里"同进程两个窗口互相把对方标成另一台设备"，
+ * 全是噪声。与 `memory.ts::getMemoryDeviceId` 的 `processDeviceId` 是同一条纪律。
+ */
+let processDeviceId: string | null = null;
+
+/**
+ * 获取或生成设备 ID。
+ *
+ * ## 端口未注册时只**生成**、不落盘（真机：启动期 WRITE_LOST）
+ *
+ * 5M 冷库冷启动时端口要过十几秒才注册，而 `storage-errors.jsonl` 记下了
+ * `WRITE_LOST scope=settings.setSetting`「本进程没有可用的存储端口」——
+ * 触发者之一就是这里：`getSetting` 读不到 ⇒ 生成 ⇒ `setSetting` 在启动窗口里必失败。
+ * 设备 id 是**派生值**（丢了可以再生成，不是用户输入），所以走
+ * `setSettingWhenPortReady`：端口不在就攒着，注册那一刻一次落盘；
+ * 攒着的值与本次返回的值**是同一个**（不会"界面用 A、库里是 B"）。
+ */
 export function getDeviceId(): string {
-  let deviceId = getSetting(DEVICE_ID_KEY);
-  if (!deviceId) {
-    // Generate a random device ID
-    deviceId = `dev_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 10)}`;
-    setSetting(DEVICE_ID_KEY, deviceId);
+  const stored = getSetting(DEVICE_ID_KEY);
+  if (stored) {
+    processDeviceId = stored;
+    return stored;
   }
-  return deviceId;
+  if (!processDeviceId) {
+    processDeviceId = `dev_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 10)}`;
+  }
+  setSettingWhenPortReady(DEVICE_ID_KEY, processDeviceId);
+  return processDeviceId;
 }
 
 // ========== 本地端口（懒加载）==========

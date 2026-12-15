@@ -123,6 +123,20 @@ export function createSettingsMock(opts: SettingsMockOptions = {}): Record<strin
     setSettingJSON: vi.fn((key: string, value: unknown): void => {
       store.raw.set(key, JSON.stringify(value));
     }),
+    /**
+     * 派生型写入（真实签名见 `settings.ts`）：端口未注册时攒着、注册后落盘。
+     *
+     * 基座里的"端口"就是 `mirrorReady`：预热 ⇒ 相当于端口在（直接落库并返回 `true`）；
+     * 未预热 ⇒ 相当于启动窗口（不落库、返回 `false`）—— `false` 的语义是"还没写进去"，
+     * 与真实实现逐字一致，被测代码据此判断"这次是不是已经落盘"。
+     */
+    setSettingWhenPortReady: vi.fn((key: string, value: string): boolean => {
+      if (!ready) return false;
+      store.raw.set(key, value);
+      return true;
+    }),
+    hasPendingDerivedSetting: vi.fn((): boolean => false),
+    __resetDerivedSettingsForTests: vi.fn((): void => {}),
     mergeDefaults: <T extends object>(defaults: T, partial?: Partial<T> | null): T => {
       if (!partial || typeof partial !== "object") return { ...defaults };
       const merged: T = { ...defaults };

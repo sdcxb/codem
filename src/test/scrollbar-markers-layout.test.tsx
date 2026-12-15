@@ -40,7 +40,19 @@ const msg = (id: string, role: string, content: string): Msg =>
   ({ id, role, content, timestamp: 1 }) as unknown as Msg;
 
 /** 宿主：`.chat-body`（真滚动体）> `.messages-container`（组件拿到的 containerRef） */
-function Host({ messages, onJump, omitDom }: { messages: Msg[]; onJump?: (id: string) => void; omitDom?: Set<string> }) {
+function Host({
+  messages,
+  onJump,
+  omitDom,
+  outline,
+  onTurnJump,
+}: {
+  messages: Msg[];
+  onJump?: (id: string) => void;
+  omitDom?: Set<string>;
+  outline?: Array<{ id: string; timestamp: number; prompt: string }>;
+  onTurnJump?: (e: { id: string; timestamp: number }) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   return (
     <div className="chat-body">
@@ -49,7 +61,13 @@ function Host({ messages, onJump, omitDom }: { messages: Msg[]; onJump?: (id: st
           omitDom?.has(m.id) ? null : <div key={m.id} data-message-id={m.id} style={{ height: 10 }} />
         ))}
       </div>
-      <ScrollbarMarkers messages={messages} containerRef={ref} onJump={onJump} />
+      <ScrollbarMarkers
+        messages={messages}
+        containerRef={ref}
+        onJump={onJump}
+        outline={outline}
+        onTurnJump={onTurnJump}
+      />
     </div>
   );
 }
@@ -91,6 +109,110 @@ const flushFrames = async () => {
 };
 
 describe("ScrollbarMarkers：流式期间不许强制布局", () => {
+  /**
+   * SBM-7：**完整大纲**必须让窗口外的 turn 也出现在轨道上。
+   *
+   * 守的缺陷：轨道此前只从 `messages`（主对话 200 条窗口）里取 user 回合 ⇒
+   * 更早的历史在轨道上**根本不存在**，要等用户一路「加载更多」才出现。
+   * 对照 DSH：宿主给完整 `turnOutline`，每个 turn 一个刻度（含未加载的）。
+   *
+   * 反面对照：`outline` 缺省时行为必须与改前完全一致（只用窗口），
+   * 否则 SBM-1..6 与既有真机表现都会被一起改掉。
+   */
+  it("SBM-7: 有完整大纲时，窗口外的 turn 也有刻度并标 unloaded", async () => {
+    // 真实形态：窗口 = 大纲的**尾部子集**（主对话只留最近的 turn）
+    const outline = Array.from({ length: 1000 }, (_, i) => ({
+      id: `t-${i}`,
+      timestamp: 1_000 + i,
+      prompt: `第 ${i} 个问题`,
+    }));
+    const inWindow: Msg[] = outline.slice(-200).map((e) => msg(e.id, "user", e.prompt));
+
+    render(<Host messages={inWindow} outline={outline} />);
+    await flushFrames();
+
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots.length, "大纲里的 1000 个 turn 都要有刻度（窗口内与窗口外不重复）").toBe(1000);
+    const unloaded = dots.filter((d) => d.classList.contains("unloaded"));
+    expect(unloaded.length, "窗口外的 800 个刻度必须标 unloaded").toBe(800);
+    expect(
+      unloaded.every((d) => Number(d.getAttribute("data-message-id")!.slice(2)) < 800),
+      "unloaded 的必须恰好是窗口外那 800 个",
+    ).toBe(true);
+
+    /*
+     * 顺序：用 `data-turn-index`（语义锚点）而不是像素/百分比 ——
+     * 1000 个刻度塞进 800px 轨道时必须切换成「可滚动的阶梯」，那时位置是 px 不是 %。
+     */
+    const order = dots.map((d) => Number(d.getAttribute("data-turn-index")));
+    expect(order.every((n) => Number.isInteger(n) && n >= 0), "每个刻度都要带 turn 序号").toBe(true);
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i], `第 ${i} 个刻度的 turn 序号必须递增`).toBe(order[i - 1] + 1);
+    }
+
+    /*
+     * 1000 个刻度 × 最小间距 10px = 10000px，远超 800px 轨道。
+     * 这时不许把点全挤成一坨（那等于没有导航）：轨道必须变成**可滚动的阶梯**。
+     */
+    const rail = document.querySelector<HTMLElement>(".scrollbar-markers-rail")!;
+    const inner = rail.querySelector<HTMLElement>(".scrollbar-markers-ladder");
+    expect(inner, "刻度太密时必须用可滚动的阶梯容器").not.toBeNull();
+    expect(
+      Number.parseFloat(inner!.style.height),
+      "阶梯容器的高度必须容纳全部刻度（1000 × 10px）",
+    ).toBeGreaterThanOrEqual(10_000);
+  });
+
+  it("SBM-7b（反向对照）: 没有大纲时只用窗口，行为与改前一致", async () => {
+    const inWindow: Msg[] = Array.from({ length: 5 }, (_, i) => msg(`w-${i}`, "user", "窗口内"));
+    render(<Host messages={inWindow} />);
+    await flushFrames();
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots.length).toBe(5);
+    expect(dots.filter((d) => d.classList.contains("unloaded")).length, "没有大纲就没有 unloaded 刻度").toBe(0);
+  });
+
+  /**
+   * SBM-8：点**未加载**的刻度必须走「按 turn 取那一段」的回调，而不是窗口内的跳转。
+   *
+   * 守的缺陷：`onJump` 是"在已加载窗口里找 DOM / 让虚拟列表滚过去"，
+   * 对窗口外的 turn 它找不到任何东西 ⇒ 点了没反应（1.18.25 修过的那类缺陷的变体）。
+   */
+  it("SBM-8: 点未加载刻度 → 走 onTurnJump（带 timestamp），不走窗口内 onJump", async () => {
+    const inWindow: Msg[] = Array.from({ length: 3 }, (_, i) => msg(`w-${i}`, "user", "窗口内"));
+    const outline = [
+      { id: "t-0", timestamp: 100, prompt: "最早的一轮" },
+      { id: "w-0", timestamp: 900, prompt: "窗口内 0" },
+      { id: "w-1", timestamp: 901, prompt: "窗口内 1" },
+      { id: "t-9", timestamp: 9_000, prompt: "最新的一轮" },
+    ];
+    const jumpedInWindow: string[] = [];
+    const jumpedUnloaded: Array<{ id: string; timestamp: number }> = [];
+
+    render(
+      <Host
+        messages={inWindow}
+        outline={outline}
+        onJump={(id) => { jumpedInWindow.push(id); }}
+        onTurnJump={(e) => { jumpedUnloaded.push(e); }}
+      />,
+    );
+    await flushFrames();
+
+    const dots = [...document.querySelectorAll<HTMLElement>(".scrollbar-marker")];
+    expect(dots.length).toBe(4);
+
+    const unloadedDot = dots.find((d) => d.classList.contains("unloaded"))!;
+    fireEvent.click(unloadedDot);
+    expect(jumpedUnloaded.map((e) => e.id), "未加载刻度必须走按 turn 跳转").toEqual(["t-0"]);
+    expect(jumpedUnloaded[0].timestamp, "必须带上游标时间戳（引擎按 (timestamp,id) 定位）").toBe(100);
+    expect(jumpedInWindow, "不许落回窗口内跳转（那里找不到这个 turn）").toEqual([]);
+
+    const loadedDot = dots.find((d) => !d.classList.contains("unloaded"))!;
+    fireEvent.click(loadedDot);
+    expect(jumpedInWindow.length, "已加载刻度仍走原来的窗口内跳转").toBe(1);
+  });
+
   it("SBM-6: 历史消息被折叠/未挂 DOM 时，每个 turn 仍有导航点且不再挤在顶部", async () => {
     const users: Msg[] = Array.from({ length: 6 }, (_, i) => msg(`fold-${i}`, "user", "问题"));
     const { container } = render(<Host messages={users} omitDom={new Set(users.slice(0, 4).map((m) => m.id))} />);

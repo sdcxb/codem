@@ -2012,6 +2012,90 @@ export async function listMessagesPage(
   return normalizeMessagePage(wire, { sessionId, limit, includeHidden, includeToolCalls });
 }
 
+/** `listMessagesPageAfter` 的结果：以游标为起点**向新的方向**的一页 */
+interface MessagePageAfter {
+  /** 时间升序；`inclusive` 时第一行是游标行 */
+  items: Message[];
+  /** **更新的方向**是否还有（与 `MessagePage.hasMore` 方向相反，故意不共用类型） */
+  hasMoreNewer: boolean;
+}
+
+/**
+ * **向新的方向**分页读（`messages.page_after`）—— 导航轨道「跳到窗口外的 turn」用。
+ *
+ * 以目标为起点取一窗，调用方用它**替换**主对话窗口（不是一路往前追加：窗口有 200 条上限，
+ * 追加到很早的 turn 会把中间历史全部读进渲染进程，正是 Codex 桌面版在长会话上卡死的形态）。
+ *
+ * 失败语义与 `listMessagesPage` 同一套（`MessagePageError` 的四种 code），不退回全量读。
+ */
+export async function listMessagesPageAfter(
+  sessionId: string,
+  opts: { after: { timestamp: number; id: string }; limit?: number; inclusive?: boolean },
+): Promise<MessagePageAfter> {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw new MessagePageError("contract", "listMessagesPageAfter 需要非空 sessionId");
+  }
+  if (!opts?.after || !Number.isFinite(opts.after.timestamp) || !opts.after.id) {
+    throw new MessagePageError("contract", "listMessagesPageAfter 需要完整游标（timestamp + id）");
+  }
+  const limit = pageLimitOf(opts.limit);
+  let port: ReturnType<typeof getStoragePort>;
+  try {
+    port = getStoragePort();
+  } catch (e) {
+    throw new MessagePageError("no-port", "存储端口尚未注册，无法按目标读取历史窗口", e);
+  }
+  const data = port.data as unknown as {
+    command?: <T>(cmd: string, params?: Record<string, unknown>) => Promise<T>;
+  };
+  if (typeof data.command !== "function") {
+    throw new MessagePageError("unsupported", "存储端口没有 data.command 能力：无法按目标读取历史窗口");
+  }
+  let wire: { items?: unknown; has_more?: unknown };
+  try {
+    wire = await data.command("messages.page_after", {
+      session_id: sessionId,
+      limit,
+      include_hidden: false,
+      after_timestamp: opts.after.timestamp,
+      after_id: opts.after.id,
+      inclusive: opts.inclusive === true,
+    });
+  } catch (e) {
+    const code = (e as { code?: unknown })?.code;
+    const text = e instanceof Error ? e.message : String(e);
+    if (code === "UNSUPPORTED" || /unsupported|未知命令|不支持|未实现|unknown command/i.test(text)) {
+      throw new MessagePageError("unsupported", `存储引擎不支持 messages.page_after：${text}`, e);
+    }
+    throw new MessagePageError("read", `按目标读取历史窗口失败：${text}`, e);
+  }
+  if (!wire || typeof wire !== "object" || !Array.isArray(wire.items)) {
+    throw new MessagePageError("contract", "messages.page_after 返回缺少 items 数组");
+  }
+  if (wire.items.length > limit) {
+    throw new MessagePageError("contract", `messages.page_after 返回 ${wire.items.length} 行，超过上限 ${limit}`);
+  }
+  if (typeof wire.has_more !== "boolean") {
+    throw new MessagePageError("contract", "messages.page_after 返回缺少布尔字段 has_more");
+  }
+  const items = wire.items.map((row) => pageRowToMessage(row, false));
+  items.sort((a, b) => {
+    const dt = (a.timestamp ?? 0) - (b.timestamp ?? 0);
+    if (dt !== 0) return dt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  const byMessage = items.length > 0 ? attachmentsForSessionFromMirror(sessionId) : null;
+  const withAttachments = byMessage
+    ? items.map((m) => {
+        const atts = byMessage.get(m.id);
+        return atts && atts.length > 0 && !(m.attachments && m.attachments.length > 0)
+          ? { ...m, attachments: atts }
+          : m;
+      })
+    : items;
+  return { items: withAttachments, hasMoreNewer: wire.has_more };
+}
+
 /**
  * **完整时间线的分页读**（含旧压缩 hidden / 索引裁剪 trimmed 行）。
  *

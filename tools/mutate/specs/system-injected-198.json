@@ -64,8 +64,8 @@
       "patches": [
         {
           "file": "src/components/ScrollbarMarkers.tsx",
-          "from": "    const userIds = messages.filter((m) => m.role === \"user\" && !isMachineInjectedMessage(m)).map((m) => m.id);",
-          "to": "    const userIds = messages.filter((m) => m.role === \"user\").map((m) => m.id);"
+          "from": "      .filter((m) => m.role === \"user\" && !isMachineInjectedMessage(m))",
+          "to": "      .filter((m) => m.role === \"user\")"
         }
       ],
       "tests": ["src/test/system-injected-message.test.ts"],

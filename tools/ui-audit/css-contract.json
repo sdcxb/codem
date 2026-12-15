@@ -983,6 +983,14 @@
     "flex-direction": "column",
     "gap": "var(--space-8)"
   },
+  "boot-splash-detail": {
+    "color": "var(--text-secondary)",
+    "font-size": "var(--fs-sm)",
+    "font-variant-numeric": "tabular-nums",
+    "margin-top": "var(--space-3)",
+    "max-width": "min(420px, 90vw)",
+    "text-align": "center"
+  },
   "boot-splash-logo": {
     "align-items": "center",
     "background": "var(--accent-muted)",
@@ -1568,6 +1576,40 @@
   },
   "chat-history-btn": {
     "margin-left": "var(--space-2)"
+  },
+  "chat-history-window-bar": {
+    "align-items": "center",
+    "background": "var(--dropdown-bg, var(--bg-secondary))",
+    "border": "1px solid var(--border-primary)",
+    "border-radius": "var(--radius-md)",
+    "bottom": "var(--space-4)",
+    "box-shadow": "0 6px 18px var(--shadow-color)",
+    "color": "var(--text-secondary)",
+    "display": "flex",
+    "font-size": "var(--fs-sm)",
+    "gap": "var(--space-4)",
+    "margin": "0 auto var(--space-4)",
+    "max-width": "min(560px, calc(100% - 32px))",
+    "padding": "var(--space-3) var(--space-5)",
+    "position": "sticky",
+    "width": "fit-content",
+    "z-index": "var(--z-floating)"
+  },
+  "chat-history-window-return": {
+    "background": "transparent",
+    "border": "1px solid var(--accent)",
+    "border-radius": "var(--radius-sm)",
+    "color": "var(--accent)",
+    "cursor": "pointer",
+    "font-size": "var(--fs-sm)",
+    "padding": "var(--space-1) var(--space-4)"
+  },
+  "chat-history-window-text": {
+    "flex": "1 1 auto",
+    "min-width": "0",
+    "overflow": "hidden",
+    "text-overflow": "ellipsis",
+    "white-space": "nowrap"
   },
   "chat-panel": {
     "background": "var(--bg-primary)",
@@ -15883,6 +15925,10 @@
     "overflow": "hidden",
     "white-space": "pre-wrap",
     "word-break": "break-word"
+  },
+  "scrollbar-markers-ladder": {
+    "position": "relative",
+    "width": "100%"
   },
   "scrollbar-markers-rail": {
     "cursor": "pointer",

@@ -68,7 +68,8 @@ describe("存储命令部署面一致性", () => {
 
   it("DEPLOY-3: Tauri 侧必须注册存储命令，且经 storage_invoke 转发", () => {
     const storage = read(STORAGE_RS);
-    expect(storage, "storage.rs 必须定义 storage_invoke").toContain("pub fn storage_invoke");
+    // 命令形态允许 `pub async fn`（存储命令改走 spawn_blocking 后是 async fn，见 IPCM-4）
+    expect(storage, "storage.rs 必须定义 storage_invoke").toMatch(/\bpub\s+(?:async\s+)?fn\s+storage_invoke\s*\(/);
     // 仓储命令**只能**经 storage_invoke / storage_batch 进入，不允许逐命令注册
     // （逐个注册会让"新增命令忘记注册"变成静默失败，正是踩过两次的坑）
     expect(storage, "仓储命令必须经 dispatch 转发").toContain("dispatch(engine");

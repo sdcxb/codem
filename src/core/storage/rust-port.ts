@@ -297,26 +297,61 @@ function noteCorruptOnce(err: StorageError, where: string): void {
  * 自动重试对非幂等写（`messages.create` / `events.append`）就是**插入两条**。
  * 所以这里给一个明确不可重试的错误，由调用方按它原有的通道如实上报
  * —— 用户看到"这次没成功"，而不是被系统偷偷重做一遍。
+ *
+ * ## 例外：`content.migrate` 在途时顺延（2026-12-14 真机）
+ *
+ * 5M 冷库升级时 `content.migrate` 在宿主侧持有引擎锁约 7 分钟，其它存储命令都排在锁后面，
+ * 迁移结束后**照常执行并落库**。按 60 秒判死就是误报：真机 `storage-errors.jsonl` 记下
+ * 「crud.list 超过 60 秒没有返回」，界面弹「操作没有生效」—— 可命令根本没挂，只是在排队。
+ *
+ * 所以迁移在途时，定时器到点**不判死、再等一个周期**；迁移结束后的下一个周期起恢复正常 ——
+ * 真挂死的命令最多晚一个周期报错，保护没有丢。
+ *
+ * ⚠️ **不能**改成「迁移期间立刻失败」：排队的有写命令（`events.append` / `settings.set` 等），
+ * 立刻失败才是真丢数据（而且这些命令已经发到宿主、迟早会执行，立刻失败还会让调用方误以为没写）。
+ * `content.migrate` 自身的上界（bootstrap 传 20 分钟）不受顺延影响。
  */
 const IPC_TIMEOUT_MS = 60_000;
+
+/**
+ * 正在进行的 `content.migrate` 条数（发出 +1、settle 时在 finally 里 -1）。
+ * 计数放在 `call()` —— 单命令 IPC 的唯一出口（`query/execute/command/callWithRetry` 都汇到这里），
+ * 不管从哪个入口发 `content.migrate` 都会被计到。
+ */
+let contentMigrateInFlight = 0;
 
 /** 给一个 promise 加上界等待；超时抛 `UNAVAILABLE` 且**显式标不可重试**（见上） */
 function withIpcTimeout<T>(
   p: Promise<T>,
   label: string,
   timeoutMs = IPC_TIMEOUT_MS,
+  deferDuringMigrate = true,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let deferLogged = false;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(
-        new StorageError(
-          "UNAVAILABLE",
-          `${label} 超过 ${timeoutMs / 1000} 秒没有返回（IPC 疑似挂死）`,
-          { retryable: false, detail: { timeoutMs } },
-        ),
-      );
-    }, timeoutMs);
+    const arm = () => {
+      timer = setTimeout(() => {
+        // 迁移在途 ⇒ 这条命令多半在宿主侧排队等锁，不是挂死：再等一个周期
+        if (deferDuringMigrate && contentMigrateInFlight > 0) {
+          if (!deferLogged) {
+            deferLogged = true;
+            // 用 info 不用 warn：这不是故障，只是给真机日志定位留一句话
+            console.info(`[StorageIpc] ${label} 等待内容库迁移完成（不是挂死），超时顺延`);
+          }
+          arm();
+          return;
+        }
+        reject(
+          new StorageError(
+            "UNAVAILABLE",
+            `${label} 超过 ${timeoutMs / 1000} 秒没有返回（IPC 疑似挂死）`,
+            { retryable: false, detail: { timeoutMs } },
+          ),
+        );
+      }, timeoutMs);
+    };
+    arm();
   });
   // `Promise.race` 已经给原 promise 挂了处理器，所以它之后若再 reject 也不会变成未处理拒绝
   return Promise.race([p, timeout]).finally(() => {
@@ -343,16 +378,22 @@ async function call<T>(
   timeoutMs = IPC_TIMEOUT_MS,
 ): Promise<T> {
   let reply: unknown;
+  const isMigrate = command === "content.migrate";
+  // 迁移自身不顺延（保持 bootstrap 给的 20 分钟上界）；计数在 finally 里减回，失败也不漏
+  if (isMigrate) contentMigrateInFlight++;
   try {
     reply = await withIpcTimeout(
       transport.invokeCommand<WireReply<T>>(command, params),
       command,
       timeoutMs,
+      !isMigrate,
     );
   } catch (e) {
     const err = toStorageError(e, `${command} 的 IPC 调用失败`);
     noteCorruptOnce(err, command);
     throw err;
+  } finally {
+    if (isMigrate) contentMigrateInFlight--;
   }
   return unwrap(reply as WireReply<T>, command);
 }

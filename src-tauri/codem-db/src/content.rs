@@ -40,6 +40,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::time::Instant;
 
 use rusqlite::types::Value as SqlValue;
@@ -232,6 +233,62 @@ pub struct ContentEngine {
     import_open: Mutex<bool>,
     /// 导入事务里累计写入的**批次**数（与主库同一口径）
     import_written: Mutex<usize>,
+    /// 一次性迁移的**可见进度**（`content.migrate_progress`）。
+    ///
+    /// 必须是无锁原子量：迁移全程持有内容库连接锁（一个大事务），若进度也放在
+    /// 连接里或用同一把锁保护，读进度就会被迁移挡住 —— 5M 冷库上那就是 7 分钟没有回应。
+    progress: MigrateProgress,
+}
+
+/// 迁移阶段（写进 `AtomicU8`；数值只在本文件内有意义）。
+const PHASE_IDLE: u8 = 0;
+const PHASE_COUNTING: u8 = 1;
+const PHASE_COPYING: u8 = 2;
+const PHASE_INDEXING: u8 = 3;
+const PHASE_VERIFYING: u8 = 4;
+const PHASE_DONE: u8 = 5;
+const PHASE_FAILED: u8 = 6;
+
+fn phase_name(p: u8) -> &'static str {
+    match p {
+        PHASE_COUNTING => "counting",
+        PHASE_COPYING => "copying",
+        PHASE_INDEXING => "indexing",
+        PHASE_VERIFYING => "verifying",
+        PHASE_DONE => "done",
+        PHASE_FAILED => "failed",
+        _ => "idle",
+    }
+}
+
+/// 迁移进度（无锁）。`error` 只在失败时写一次，用小互斥锁即可（不与连接锁嵌套）。
+struct MigrateProgress {
+    phase: AtomicU8,
+    copied: AtomicI64,
+    total: AtomicI64,
+    started_ms: AtomicI64,
+    error: Mutex<Option<String>>,
+}
+
+impl MigrateProgress {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(PHASE_IDLE),
+            copied: AtomicI64::new(0),
+            total: AtomicI64::new(0),
+            started_ms: AtomicI64::new(0),
+            error: Mutex::new(None),
+        }
+    }
+    fn set_phase(&self, p: u8) {
+        self.phase.store(p, Ordering::Release);
+    }
+    fn fail(&self, message: &str) {
+        if let Ok(mut g) = self.error.lock() {
+            *g = Some(message.to_string());
+        }
+        self.set_phase(PHASE_FAILED);
+    }
 }
 
 impl ContentEngine {
@@ -259,6 +316,7 @@ impl ContentEngine {
             path,
             import_open: Mutex::new(false),
             import_written: Mutex::new(0),
+            progress: MigrateProgress::new(),
         })
     }
 
@@ -272,6 +330,7 @@ impl ContentEngine {
             path: PathBuf::from(":memory:"),
             import_open: Mutex::new(false),
             import_written: Mutex::new(0),
+            progress: MigrateProgress::new(),
         })
     }
 
@@ -669,6 +728,39 @@ impl ContentEngine {
     /// `import_in_progress` 拒绝、读可能看到部分行 —— 标记在提交前不存在，
     /// 调用方（App 启动或显式命令）必须把"未迁移完成"当作未完成处理。
     pub fn migrate_from_main(&self, main: &Engine) -> DbResult<Value> {
+        /*
+         * 进度簿记包在外层：内层任何 `?` 早退都会落到这里，统一写 `failed`
+         * （否则"中途失败"会停在 copying，看起来像还在跑）。
+         * 幂等跳过（已有标记）不算失败，也不是"这次完成了迁移"——保持阶段不变。
+         */
+        let result = self.migrate_from_main_inner(main);
+        match &result {
+            Ok(v) if v.get("migrated").and_then(Value::as_bool) == Some(true) => {
+                self.progress.set_phase(PHASE_DONE);
+            }
+            Ok(_) => {}
+            Err(e) => self.progress.fail(&e.message),
+        }
+        result
+    }
+
+    /// 读迁移进度（**不取任何连接锁**；迁移进行中随时可读）。
+    pub fn migrate_progress(&self) -> Value {
+        let p = &self.progress;
+        let phase = p.phase.load(Ordering::Acquire);
+        let started = p.started_ms.load(Ordering::Acquire);
+        let error = p.error.lock().ok().and_then(|g| g.clone());
+        json!({
+            "mode": "content",
+            "phase": phase_name(phase),
+            "copied": p.copied.load(Ordering::Acquire),
+            "total": p.total.load(Ordering::Acquire),
+            "started_at": if started > 0 { Value::from(started) } else { Value::Null },
+            "error": error,
+        })
+    }
+
+    fn migrate_from_main_inner(&self, main: &Engine) -> DbResult<Value> {
         let started = Instant::now();
         let source_path = main.path().to_string_lossy().to_string();
 
@@ -714,7 +806,19 @@ impl ContentEngine {
         let purged_shadows = self.purge_shadow_messages(main).unwrap_or(0);
 
         // ③ 迁移前从主库读一次源指纹（只持有主库锁，读完即放）
+        self.progress.copied.store(0, Ordering::Release);
+        self.progress.total.store(0, Ordering::Release);
+        self.progress
+            .started_ms
+            .store(crate::schema::now_ms(), Ordering::Release);
+        if let Ok(mut g) = self.progress.error.lock() {
+            *g = None;
+        }
+        self.progress.set_phase(PHASE_COUNTING);
         let source_before = Self::main_fingerprints(main)?;
+        // 总量 = 三张表源行数之和（指纹里本来就有，不额外 COUNT）
+        let total_rows: i64 = source_before.iter().map(|(_, fp)| fp.rows).sum();
+        self.progress.total.store(total_rows, Ordering::Release);
 
         // ④ 关外键 → 批量模式 → BEGIN → 复制 → 对账 → 写标记 → COMMIT（失败则全部回滚）
         // 大批量导入时先关掉自动 checkpoint、降同步级别并移除二级索引：
@@ -744,12 +848,15 @@ impl ContentEngine {
         }
 
         let outcome = (|| -> DbResult<Value> {
+            self.progress.set_phase(PHASE_COPYING);
             for spec in TABLE_SPECS {
                 self.copy_table_from_main(main, spec)?;
             }
             // 索引在复制完成后重建：复制期间不维护二级索引，避免 5M 行随机写放大。
+            self.progress.set_phase(PHASE_INDEXING);
             self.recreate_indexes()?;
             // 对账：主库**现在**的指纹 vs 内容库**现在**的指纹
+            self.progress.set_phase(PHASE_VERIFYING);
             let source_after = Self::main_fingerprints(main)?;
             let target = self.fingerprints()?;
             let mut per_table = serde_json::Map::new();
@@ -976,6 +1083,10 @@ impl ContentEngine {
                 }
                 Ok(())
             })?;
+            // 进度：每页写完才前进（单调不减；`content.migrate_progress` 无锁读取）
+            self.progress
+                .copied
+                .fetch_add(page.len() as i64, Ordering::AcqRel);
             after_rowid = last;
         }
     }
@@ -1147,6 +1258,24 @@ pub fn health_command(engine: &Engine, _p: &Value) -> DbResult<Value> {
 }
 
 /// `content.migrate`：把主库内容表一次性复制进内容库（幂等、可对账、失败不动主库）。
+/// `content.migrate_progress`：迁移进度（只读、无锁）。
+///
+/// 启动屏在 `content.migrate` 进行中轮询它，显示「正在整理历史数据 N / M」。
+/// 单文件形态如实回 `mode=main`（没有迁移这回事），不编造进度。
+pub fn migrate_progress_command(engine: &Engine, _p: &Value) -> DbResult<Value> {
+    if let Some(content) = engine.content_engine() {
+        return Ok(content.migrate_progress());
+    }
+    Ok(json!({
+        "mode": "main",
+        "phase": "idle",
+        "copied": 0,
+        "total": 0,
+        "started_at": Value::Null,
+        "error": engine.content_open_error(),
+    }))
+}
+
 pub fn migrate_command(engine: &Engine, _p: &Value) -> DbResult<Value> {
     if let Some(content) = engine.content_engine() {
         return content.migrate_from_main(engine);

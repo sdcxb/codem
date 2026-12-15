@@ -212,4 +212,56 @@ describe("CPW：ChatPanel 只渲染有界窗口", () => {
     expect(screen.getByTestId("messages-unavailable")).toBeTruthy();
     expect(screen.queryByText("开始新对话")).toBeNull();
   });
+
+  /**
+   * CPW-7：按 turn 跳转之后窗口在会话**中段** ⇒ 必须有「回到最新」入口，且点了真的会调 store。
+   *
+   * 守的缺陷：跳转后底部已没有新消息可追，`ScrollToBottomIndicator` 也不出现（它要求
+   * "用户滚上去了"）⇒ 没有这个入口，用户会以为"这个会话就到这里为止了"。
+   */
+  it("CPW-7: 历史窗口显示「回到最新」，点击调用 returnToLatest(当前会话)", async () => {
+    const returnToLatest = vi.fn(async () => undefined);
+    useAppStore.setState({
+      messages: makeMessages(10),
+      loadedSessionId: SESSION,
+      windowAt: "history",
+      returnToLatest,
+    });
+    renderPanel();
+    await settle();
+    expect(screen.getByTestId("history-window-bar")).toBeTruthy();
+    fireEvent.click(screen.getByText("回到最新"));
+    expect(returnToLatest).toHaveBeenCalledWith(SESSION);
+  });
+
+  it("CPW-7b（反向对照）: 贴着最新时不显示「回到最新」条", async () => {
+    useAppStore.setState({ messages: makeMessages(10), loadedSessionId: SESSION, windowAt: "latest" });
+    renderPanel();
+    await settle();
+    expect(screen.queryByTestId("history-window-bar")).toBeNull();
+  });
+
+  /**
+   * CPW-8：ChatPanel 必须把大纲与按 turn 跳转**真的接给**轨道（接线判据）。
+   *
+   * 守的缺陷形态：组件支持 `outline` / `onTurnJump`、store 也有大纲 —— 但宿主没传，
+   * 判据全绿、真机轨道仍只有 200 条窗口（"注册 ≠ 生效"的同类）。
+   */
+  it("CPW-8: 打开会话即读大纲，并把大纲 + onTurnJump 传给轨道", async () => {
+    const loadTurnOutline = vi.fn(async () => undefined);
+    useAppStore.setState({
+      messages: makeMessages(10),
+      loadedSessionId: SESSION,
+      loadTurnOutline,
+      turnOutline: [],
+      turnOutlineStatus: "idle",
+    });
+    renderPanel();
+    await settle();
+    expect(loadTurnOutline, "打开会话后必须读完整大纲").toHaveBeenCalledWith(SESSION);
+
+    const src = readFileSync(join(process.cwd(), "src/components/ChatPanel.tsx"), "utf8");
+    expect(src, "轨道必须拿到完整大纲").toMatch(/<ScrollbarMarkers[\s\S]{0,600}outline=\{turnOutline\}/);
+    expect(src, "轨道的未加载刻度必须能跳转").toMatch(/<ScrollbarMarkers[\s\S]{0,800}onTurnJump=\{/);
+  });
 });

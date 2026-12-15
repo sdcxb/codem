@@ -458,6 +458,8 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     loadMoreMessages, stepProgress, streamStartTime, llmStatus, displayMode, setDisplayMode,
     guidanceMessages, removeGuidanceMessage, messagesReadUnavailable, messagesLoading, loadMoreReadUnavailable,
     loadMoreUnavailableReason, historyTotal, historyWindowTruncated,
+    turnOutline, turnOutlineStatus, jumpToTurn, returnToLatest, loadTurnOutline, windowAt,
+    jumpUnavailableReason,
   } = useAppStore(
     useShallow((s) => ({
       messages: s.messages,
@@ -483,6 +485,14 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
       historyTotal: s.historyTotal,
       /** 窗口因上限丢过历史 ⇒ 界面必须如实说明"只保留最近 N 条" */
       historyWindowTruncated: s.historyWindowTruncated,
+      /** 完整会话轮次大纲：轨道画的是**整个会话**，不只是 200 条窗口（`SBM-7`） */
+      turnOutline: s.turnOutline,
+      turnOutlineStatus: s.turnOutlineStatus,
+      jumpToTurn: s.jumpToTurn,
+      returnToLatest: s.returnToLatest,
+      loadTurnOutline: s.loadTurnOutline,
+      windowAt: s.windowAt,
+      jumpUnavailableReason: s.jumpUnavailableReason,
     })),
   );
   const { currentSession, currentProject } = useProjectStore(
@@ -632,6 +642,52 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
 
   // `todo_lists` 故意不在首屏预取清单里（行数会随 show_todo 次数增长）⇒ 读侧自己补一次
   useDomainReady("todo_lists", reloadTodoList);
+
+  /**
+   * ## 完整会话轮次大纲（`P0-1`）
+   *
+   * 轨道要能导航**整个会话**，不只是主对话那 200 条窗口。切会话 / 回合结束后读一次：
+   * - 回合结束时重读：这一轮新产生了 user turn，大纲必须跟上（否则"最新一轮没有刻度"）；
+   * - 读失败只标 `unavailable`（轨道退回只画窗口），**不**弹横幅 ——
+   *   用户在这里没有可采取的动作（对齐「不可操作错误只进日志」）。
+   */
+  useEffect(() => {
+    if (!activeSessionId) return;
+    if (messages.length === 0) return;
+    void loadTurnOutline(activeSessionId);
+  }, [activeSessionId, messages.length > 0, isStreaming, loadTurnOutline]);
+
+  /**
+   * 按 turn 跳转：轨道上**未加载**的刻度走这条（`SBM-8`）。
+   *
+   * 取回窗口后把目标行滚到视口顶部；取不到时 store 已经写好 `jumpUnavailableReason`，
+   * 界面负责说出来（不过期成"点了没反应"）。
+   *
+   * ⚠️ 用 ref 转调 `jumpToMessage`：它在下面才定义（依赖 `messages`），
+   * 而这里若直接引用会命中 TDZ（`tsc` TS2448 已挡过一次）。
+   */
+  const jumpToMessageRef = useRef<((id: string) => boolean) | null>(null);
+  const handleTurnJump = useCallback(
+    (entry: { id: string; timestamp: number }) => {
+      if (!activeSessionId) return;
+      void jumpToTurn(activeSessionId, entry).then((ok) => {
+        if (!ok) return;
+        // 两拍：一帧让新窗口挂载，一帧再定位（虚拟列表先要看到块才能滚到它）
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => jumpToMessageRef.current?.(entry.id));
+        });
+      });
+    },
+    [activeSessionId, jumpToTurn],
+  );
+
+  /** 从历史窗口回到最新：重取尾部一页并滚到底 */
+  const handleReturnToLatest = useCallback(() => {
+    if (!activeSessionId) return;
+    void returnToLatest(activeSessionId).then(() => {
+      requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }));
+    });
+  }, [activeSessionId, returnToLatest]);
 
   /*
    * 第 72 轮审计：附件域（`attachments`）就绪后，把**已加载消息**的附件补上。
@@ -1222,6 +1278,8 @@ setStepTooltipLocked(false);
     scroller.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
     return true;
   }, [messages]);
+  // 按 turn 跳转在窗口换完之后要用**最新的** jumpToMessage（闭包里的 messages 是新窗口）
+  jumpToMessageRef.current = jumpToMessage;
 
   /* 头部溢出菜单的项（Batch 1B）：每一项都保留迁移前那个按钮的**同一个 handler**，
      只是把入口从七个图标收成一个菜单；顺带让每项都有文字名（可访问性）。
@@ -2142,6 +2200,10 @@ setStepTooltipLocked(false);
             pinnedIds={pinnedIds}
             onPinClick={(mid) => { /* jump handled inside markers */ }}
             onJump={jumpToMessage}
+            /* 完整大纲：轨道画整个会话，不只是 200 条窗口（`SBM-7`） */
+            outline={turnOutline}
+            /* 未加载刻度：按 turn 取那一段历史（`SBM-8`）；大纲不可用时退回窗口内跳转 */
+            onTurnJump={turnOutlineStatus === "ready" ? handleTurnJump : undefined}
           />
 
           {/* P1: Streaming wait indicator — inside message flow */}
@@ -2157,6 +2219,34 @@ setStepTooltipLocked(false);
           containerRef={messagesContainerRef}
           messagesEndRef={messagesEndRef}
         />
+
+        {/*
+          ## 「回到最新」（`JT-5`）
+          按 turn 跳转过之后，窗口是会话**中段**的一段 —— 这时底部已没有新消息可追，
+          `ScrollToBottomIndicator` 也不会出现（它要求用户"滚上去了"）。没有这个入口，
+          用户会以为"这个会话就到这里为止了"。
+        */}
+        {windowAt === "history" && (
+          <div className="chat-history-window-bar" data-testid="history-window-bar">
+            <span className="chat-history-window-text">
+              {lang === "zh"
+                ? "正在查看历史窗口（不是最新）"
+                : "Viewing a history window (not the latest)"}
+            </span>
+            <button
+              type="button"
+              className="chat-history-window-return"
+              onClick={handleReturnToLatest}
+            >
+              {lang === "zh" ? "回到最新" : "Back to latest"}
+            </button>
+          </div>
+        )}
+        {jumpUnavailableReason && (
+          <div className="chat-history-window-bar is-unavailable" data-testid="jump-unavailable">
+            <span className="chat-history-window-text">{jumpUnavailableReason}</span>
+          </div>
+        )}
 
         {/* P1: Todo list display — stays in message flow */}
         {activeTodoId && activeTodos.length > 0 && (
