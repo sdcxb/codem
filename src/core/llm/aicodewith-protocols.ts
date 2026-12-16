@@ -18,6 +18,7 @@ import type {
   TokenUsage,
 } from "./types";
 import { parseProviderUsage, toTokenUsage } from "./usage-normalize";
+import { resolveRequestMaxTokens } from "./model-output-limit";
 import {
   anthropicSystemWithCache,
   isPromptCacheEnabled,
@@ -65,6 +66,40 @@ export function isAICodeWithChatModel(modelId: string): boolean {
 export function decorateAICodeWithModel(model: ModelConfig): ModelConfig {
   const info = classifyAICodeWithModel(model.id);
   return info ? { ...model, inputModalities: info.inputModalities } : model;
+}
+
+/**
+ * AI Code With 的 **原生 Anthropic 端点**在省略 `max_tokens` 时会默认按 8192 截断
+ * （实测：返回 `stop_reason: max_tokens`、`output_tokens: 8192`）。
+ * 这是协议行为，不是「用户配置的输出上限」；为了让默认设置下仍能拿到模型自身能力，
+ * 对已知 Claude 发送模型允许的最大输出值。数值来自 2026-12-16 对
+ * `/v1/messages` 的实际最大值探测（超限会返回明确的 maximum allowed 错误）。
+ * 未知 Claude 在 provider 路由层改走 OpenAI 兼容端点，避免静默 8192 截断。
+ */
+const ANTHROPIC_NATIVE_MAX_OUTPUT: Record<string, number> = {
+  "claude-haiku-4-5-20251001": 64_000,
+  "claude-opus-4-6": 128_000,
+  "claude-sonnet-4-6": 128_000,
+  "claude-opus-4-7": 128_000,
+  "claude-opus-4-8": 128_000,
+  "claude-fable-5": 128_000,
+  "claude-sonnet-5": 128_000,
+  "claude-opus-5": 128_000,
+  "claude-fable-5-1": 128_000,
+  "claude-opus-5-5": 128_000,
+  "claude-sonnet-5-5": 128_000,
+  "claude-haiku-5-5": 128_000,
+  "claude-fable-5-2": 128_000,
+  // 仍可能留在内置静态目录里的旧模型
+  "claude-sonnet-4-20250514": 64_000,
+  "claude-opus-4-20250514": 32_000,
+  "claude-3-5-sonnet-20241022": 8_192,
+  "claude-3-5-haiku-20241022": 8_192,
+  "claude-3-opus-20240229": 4_096,
+};
+
+export function anthropicNativeMaxOutputTokens(modelId: string): number | undefined {
+  return ANTHROPIC_NATIVE_MAX_OUTPUT[String(modelId || "").trim().toLowerCase()];
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +321,8 @@ export async function* streamAnthropic(
    * 它们每轮都变，加上等于每轮都 miss。只加元数据，消息文本/顺序/角色不变。
    */
   const cacheEnabled = isPromptCacheEnabled();
+  const requestMaxTokens = resolveRequestMaxTokens(request.maxTokens)
+    ?? anthropicNativeMaxOutputTokens(request.model);
   const { system, messages, anchor } = toAnthropicMessages(
     request.messages,
     request.promptCache?.stablePrefixLastMessageId,
@@ -304,7 +341,7 @@ export async function* streamAnthropic(
   };
   const body: any = {
     model: request.model,
-    max_tokens: request.maxTokens ?? 8192,
+    ...(requestMaxTokens !== undefined ? { max_tokens: requestMaxTokens } : {}),
     /* 关闭时保留旧的字符串形态（与改前逐字节一致）；打开时才变成 block 数组 */
     system: cacheEnabled ? anthropicSystemWithCache(system) : system || undefined,
     messages,
@@ -481,6 +518,32 @@ function geminiTools(tools: ToolDefinition[] | undefined): any[] | undefined {
   return [{ functionDeclarations: tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }];
 }
 
+/** AI Code With 的 Gemini 4 网关实测忽略 `systemInstruction`（流式/非流式都一样）。 */
+function isGemini4Model(modelId: string): boolean {
+  return /^gemini-4(?:[.-]|$)/i.test(String(modelId || "").trim());
+}
+
+/**
+ * 把系统指令内联到首条 user content 的开头。
+ *
+ * 不用 `system` role：Gemini 的 contents 只接受 user/model，且网关对 Gemini 4 的
+ * systemInstruction 也不生效。前缀明确标出这是系统指令，避免模型把它当普通用户问题。
+ */
+function geminiContentsWithInlineSystem(contents: any[], system: string): any[] {
+  const prefix = {
+    text: `[System instructions for this conversation — follow them for every reply]\n${system}\n[/System instructions]`,
+  };
+  const userIndex = contents.findIndex((c) => c?.role === "user");
+  if (userIndex < 0) {
+    return [{ role: "user", parts: [prefix] }, ...contents];
+  }
+  return contents.map((content, index) =>
+    index === userIndex
+      ? { ...content, parts: [prefix, ...(Array.isArray(content.parts) ? content.parts : [])] }
+      : content,
+  );
+}
+
 function mapGeminiFinish(reason: string | undefined): LLMResponse["finishReason"] {
   if (reason === "STOP") return "stop";
   if (reason === "MAX_TOKENS") return "length";
@@ -493,17 +556,20 @@ export async function* streamGemini(
   request: LLMRequest,
 ): AsyncGenerator<StreamEvent, void, unknown> {
   const { system, contents } = toGeminiContents(request.messages);
+  const requestMaxTokens = resolveRequestMaxTokens(request.maxTokens);
+  const inlineSystem = Boolean(system) && isGemini4Model(request.model);
+  const requestContents = inlineSystem ? geminiContentsWithInlineSystem(contents, system) : contents;
   const url = `${rootOf(config.baseUrl || "")}/gemini_cli/v1beta/models/${encodeURIComponent(request.model)}:streamGenerateContent?alt=sse`;
   const response = await postJson(
     url,
     { Authorization: `Bearer ${config.apiKey}` },
     {
-      contents,
-      systemInstruction: system ? { parts: [{ text: system }] } : undefined,
+      contents: requestContents,
+      systemInstruction: !inlineSystem && system ? { parts: [{ text: system }] } : undefined,
       tools: geminiTools(request.tools),
       generationConfig: {
         temperature: request.temperature ?? 0.7,
-        maxOutputTokens: request.maxTokens ?? 8192,
+        ...(requestMaxTokens !== undefined ? { maxOutputTokens: requestMaxTokens } : {}),
       },
     },
     request.abortSignal,
@@ -528,11 +594,7 @@ export async function* streamGemini(
     }
     const u = obj.usageMetadata;
     if (u) {
-      usage = {
-        promptTokens: Number(u.promptTokenCount ?? 0),
-        completionTokens: Number(u.candidatesTokenCount ?? 0),
-        totalTokens: Number(u.totalTokenCount ?? 0),
-      };
+      usage = toTokenUsage(parseProviderUsage(u));
     }
     const candidate = obj.candidates?.[0];
     if (candidate?.finishReason) finishReason = String(candidate.finishReason);

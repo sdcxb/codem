@@ -459,7 +459,7 @@ export interface LoopConfig {
    * 若第二次读取命中缓存，就不会再走工具、也不会再弹审批 —— "每次读取都要批准"会变成假话。
    */
   bypassReadCacheFor?: (path: string) => boolean;
-  maxOutputTokens: number;
+  maxOutputTokens?: number;
   temperature: number;
   model?: string;
   toolExecutor?: Partial<ToolExecutorConfig>;
@@ -715,7 +715,6 @@ const DEFAULT_LOOP_CONFIG: LoopConfig = {
   compactionThreshold: 0.7,
   enableReactiveCompaction: true,
   enablePermissions: true,
-  maxOutputTokens: 4096,
   temperature: 0.7,
   // Phase 0 新增默认值
   memoryEnabled: false,
@@ -2972,40 +2971,49 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
 
         // E8: Cost-aware degradation — degrade to cheaper model before hard stop
       if (this.config.costTracker) {
-        const limits = (this.config.costTracker as any).config?.limits;
+        const tracker = this.config.costTracker;
+        const limits = typeof (tracker as any).getLimits === "function"
+          ? (tracker as any).getLimits()
+          : (tracker as any).config?.limits;
         const warningThreshold = this.config.costWarningThreshold ?? 0.8;
-        const stopThreshold = this.config.costStopThreshold ?? 1.0;
+        const budgetModel = this.config.model || this.provider.id;
+        const budgetProvider = (this.provider as any).id || "";
+        const violation = typeof (tracker as any).getBudgetExceeded === "function"
+          ? (tracker as any).getBudgetExceeded(sessionId, budgetModel, budgetProvider)
+          : null;
 
-        // Use perSession limit (fallback to total)
-        const limit = limits?.perSession ?? limits?.total;
-        if (limit) {
+        /**
+         * 所有预算维度共用同一个硬停出口：会话 / 每日 / 总额 / 单模型每日 / 供应商每日。
+         * 旧实现只把 perSession（以及错误地把 total 当会话上限）放在这里，结果
+         * perDay / 单模型 / 供应商预算只在 CostTracker 里打日志、永远不会停。
+         */
+        if (violation) {
+          this.noteExit("cost_limit", sessionId);
+          const result = this.finishWithNudges({
+            type: "stop",
+            reason: `Cost limit exceeded (${violation.scope}): ${violation.label} $${violation.spent.toFixed(4)} >= $${violation.limit.toFixed(2)}`,
+            usage: this.state.totalUsage,
+          });
+          if (this.config.memoryEnabled && this.config.onTurnComplete) {
+            try { this.config.onTurnComplete(this.state.totalUsage); } catch (e) { console.warn('[agentic-loop.ts]', e) }
+          }
+          telemetry.record(sessionId, "turn_end", { duration_ms: Date.now() - turnStartTime, reason: "cost_limit", totalTokens: this.state.totalUsage?.totalTokens || 0 });
+          yield { type: "end", result };
+          return result;
+        }
+
+        // Soft degradation: switch to cheaper model (compaction slot) when warning threshold reached
+        const sessionLimit = limits?.perSession;
+        if (sessionLimit) {
           // Use the current session's cost. Do not use the daily aggregate:
           // it spans all sessions and makes a new session inherit unrelated spend.
-          const session = this.config.costTracker.getSessionCost(sessionId);
+          const session = tracker.getSessionCost(sessionId);
           const sessionCost = session?.totalCost ?? 0;
-          const ratio = sessionCost / limit;
-
-          // Hard stop: cost exceeds stop threshold
-          if (ratio >= stopThreshold) {
-            this.noteExit("cost_limit", sessionId);
-            const result = this.finishWithNudges({
-              type: "stop",
-              reason: `Cost limit exceeded: $${sessionCost.toFixed(4)} >= $${limit.toFixed(2)} (threshold: ${stopThreshold})`,
-              usage: this.state.totalUsage,
-            });
-            if (this.config.memoryEnabled && this.config.onTurnComplete) {
-              try { this.config.onTurnComplete(this.state.totalUsage); } catch (e) { console.warn('[agentic-loop.ts]', e) }
-            }
-            telemetry.record(sessionId, "turn_end", { duration_ms: Date.now() - turnStartTime, reason: "cost_limit", totalTokens: this.state.totalUsage?.totalTokens || 0 });
-            yield { type: "end", result };
-            return result;
-          }
-
-          // Soft degradation: switch to cheaper model (compaction slot) when warning threshold reached
+          const ratio = sessionCost / sessionLimit;
           if (ratio >= warningThreshold && !this.state.costDegraded && this.config.resolveProvider) {
             const degraded = this.config.resolveProvider("compaction");
             if (degraded && degraded.model !== this.config.model) {
-              console.log(`[E8] Cost degradation: $${sessionCost.toFixed(4)}/$${limit.toFixed(2)} (${(ratio * 100).toFixed(0)}%), switching from ${this.config.model} to ${degraded.model}`);
+              console.log(`[E8] Cost degradation: $${sessionCost.toFixed(4)}/$${sessionLimit.toFixed(2)} (${(ratio * 100).toFixed(0)}%), switching from ${this.config.model} to ${degraded.model}`);
               this.config.model = degraded.model;
               this.provider = degraded.provider;
               if (degraded.temperature !== undefined) {
@@ -5448,24 +5456,9 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
         tools: toolDefs.length > 0 ? toolDefs : undefined,
         temperature: this.config.temperature,
         /**
-         * ★ 第 184 波（审计修复 · **死链**）：**必须把输出上限发给请求**。
-         *
-         * ## 缺陷形态（审计实测）
-         *
-         * `config.maxOutputTokens` 由 `index.ts:453/:1007` 通过 `resolveMaxOutputTokens(...)`
-         * 精心算出来（显式配置 > 被 API 拒绝后学到的 > 模型目录 > 族规则 > 兜底，
-         * 并夹在 `HARD_OUTPUT_CEILING` 之内），**但本文件从来没有读过它** ——
-         * 全仓只有类型声明（`:261`）与默认值（`:469`），请求体里也没有 `maxTokens`，
-         * 于是 `provider.ts` 的 `if (request.maxTokens)` 恒假、**`max_tokens` 一次都没发过**。
-         *
-         * 后果（全部静默失效）：
-         *  · 用户在设置里改的"输出上限"没有任何作用；
-         *  · 模型目录里的 `maxOutputTokens`、族规则、硬上限都不生效；
-         *  · `model-output-limit.ts` 的"被 API 拒绝后学到新上限并重试一次"是**不可达死代码**。
-         *
-         * 现在接上。**风险与既有设计配套**：上限太小会让思考 token 吃光预算
-         * （`model-output-limit.ts` 的注释记着那次事故），所以族规则给的本来就是保守值；
-         * 万一仍被 API 拒绝，`provider.ts` 已有"降档 + 记住 + 重试一次"的路径兜住。
+         * 只有调用方显式配置了输出上限才发送；未配置时不带这个字段。
+         * provider 会再合并用户全局设置（`codem-settings.maxTokens`），
+         * 两者都没有就完全省略 `max_tokens`，交给模型自身的服务端上限。
          */
         ...(this.config.maxOutputTokens ? { maxTokens: this.config.maxOutputTokens } : {}),
         /**
@@ -6155,6 +6148,10 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     // Update usage
       this.state.totalUsage.promptTokens += usage.promptTokens;
       this.state.totalUsage.completionTokens += usage.completionTokens;
+      if (usage.reasoningTokens !== undefined) {
+        this.state.totalUsage.reasoningTokens =
+          (this.state.totalUsage.reasoningTokens ?? 0) + usage.reasoningTokens;
+      }
       this.state.totalUsage.totalTokens = this.state.totalUsage.promptTokens + this.state.totalUsage.completionTokens;
       /**
        * 缓存桶累计：读 = `cacheReadTokens`（新字段）或旧名 `cacheHitTokens`；
@@ -6182,7 +6179,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
       // 每轮成本：按 provider 实际上报 cache 口径计价（uncached×输入价 + cache×缓存价）
       if (this.config.costTracker) {
         const modelId = this.config.model || this.provider.id;
-        const callCost = (this.config.costTracker as any).calculateCost?.(modelId, usage) ?? 0;
+        const callCost = (this.config.costTracker as any).calculateCost?.(modelId, usage, this.provider.id) ?? 0;
         this.state.totalUsage.cost = (this.state.totalUsage.cost ?? 0) + callCost;
       }
       // R3-1.6: Record actual usage in TokenTracker for pressure estimation
@@ -6209,6 +6206,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     this.getTelemetry().record(sessionId, "llm_response", {
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
+      reasoningTokens: usage.reasoningTokens,
       totalTokens: usage.totalTokens,
       model: this.provider.id,
       iteration: this.state.iteration,
@@ -6221,6 +6219,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
       usage: {
         promptTokens: usage.promptTokens,
         completionTokens: usage.completionTokens,
+        reasoningTokens: usage.reasoningTokens,
         totalTokens: usage.totalTokens,
         cacheHitTokens: usage.cacheHitTokens,
         cacheReadTokens: usage.cacheReadTokens,
@@ -9302,6 +9301,9 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       const acc = this.state.compactionUsage;
       acc.promptTokens += prompt;
       acc.completionTokens += Number(usage.completionTokens ?? 0);
+      if (usage.reasoningTokens !== undefined) {
+        acc.reasoningTokens = (acc.reasoningTokens ?? 0) + Number(usage.reasoningTokens);
+      }
       acc.totalTokens += Number(usage.totalTokens ?? 0);
       if (hit !== undefined) {
         acc.cacheHitTokens = (acc.cacheHitTokens ?? 0) + Number(hit);
@@ -9556,4 +9558,3 @@ ${truncatedConv}`;
     return !appendedTitles.has(title) && appendedTitles.size < AgenticLoop.MAX_APPENDED_STEPS;
   }
 }
-

@@ -29,7 +29,6 @@ class SessionTitleLLM {
               { role: 'user', content: firstMessage.substring(0, 500) },
             ],
             model: 'mimo-auto',
-            maxTokens: 30,
             temperature: 0.3,
           })
           const title = response.content?.trim().substring(0, 30) || '新对话'

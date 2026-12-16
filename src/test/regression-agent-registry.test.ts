@@ -69,8 +69,9 @@ describe("AgentRegistry 持久化回归", () => {
       expect(result).toBe(false);
     });
 
-    it("AREG-007: title 智能体 maxTokens 为 50", () => {
-      expect(registry.get("title")!.maxTokens).toBe(50);
+    it("AREG-007: title 智能体默认不设置 maxTokens（未配置 = 不限制）", () => {
+      expect(registry.get("title")!.maxTokens).toBeUndefined();
+      expect(registry.get("summary")!.maxTokens).toBeUndefined();
     });
 
     it("AREG-008: build 智能体 modelSlot 为 chat", () => {

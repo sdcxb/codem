@@ -20,6 +20,7 @@ import { getSettingJSON } from "../../storage/settings";
 import { fetchWithTimeout } from "../../utils/fetch-with-timeout";
 import { redactSecrets } from "../../utils/redact";
 import { resolveProviderForModel } from "../../model-config";
+import { resolveRequestMaxTokens } from "../model-output-limit";
 
 /** 纠偏模型配置的持久化 key（面板与工具共用） */
 export const CORRECTION_MODEL_SETTING_KEY = "codem-correction-model";
@@ -266,6 +267,7 @@ async function callCorrectionModel(
     headers["Authorization"] = `Bearer ${target.apiKey}`;
   }
 
+  const maxTokens = resolveRequestMaxTokens();
   const response = await fetchWithTimeout(url, {
     method: "POST",
     headers,
@@ -284,7 +286,7 @@ async function callCorrectionModel(
         { role: "user", content: buildCorrectionPrompt(content) },
       ],
       temperature: 0.2,
-      max_tokens: 2000,
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
       stream: false,
     }),
   });

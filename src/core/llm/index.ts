@@ -181,16 +181,6 @@ export { redactSecrets, redactSecretsDeep } from "../utils/redact";
 
 // ========== LLM Engine Config ==========
 
-/**
- * 单次回复的**输出**上限（第 66/67 波）。
- *
- * 第 66 波：把它从写死的 4096 提出来成为常量（4096 会截断大文件的工具参数）。
- * 第 67 波：真正的解析交给 `resolveMaxOutputTokens` —— **按模型动态取**
- * （显式配置 > 被 API 拒绝后学到的 > 模型目录的 `maxOutputTokens` > 这里这个兜底值）。
- * 这个常量现在只用于"模型目录里查不到该模型"的情况。
- */
-export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
-
 import { loadAppIdentity, loadUserConfig } from "../config/loader";
 import { reportActionFailure, reportAdvisory, reportPersistFailure } from "../storage/persist-failure";
 import { getLang } from "../i18n/lang";
@@ -1037,11 +1027,9 @@ function readContextCompactionThreshold(): number {
       {
         maxIterations: 0, // 0 = no cap (DSH-aligned); safety valves handle runaway
         temperature: agent?.temperature ?? resolved.temperature ?? this.config.temperature,
-        // 第 67 波：输出上限**按模型动态解析**（显式配置 > 被拒绝后学到的 > 模型目录 > 兜底），
-        // 不再写死常量 —— 写小了会截断大文件的工具参数，写大了会被 API 拒绝。
+        // 输出上限只认智能体/模型槽位/引擎的显式配置；都没有时保持 undefined，
+        // provider 层再读取用户全局设置，未设置就不发送 max_tokens（交给模型自身能力）。
         maxOutputTokens: resolveMaxOutputTokens({
-          provider,
-          modelId: model,
           explicit: agent?.maxTokens || resolved.maxTokens || this.config.maxTokens,
         }).maxTokens,
         model,
@@ -1808,19 +1796,6 @@ Report earlier as well whenever a partial finding changes what that agent should
       const effort = options.reasoningEffort;
       loop.updateConfig({
         reasoningEffort: effort === "ultra" ? "high" : effort,
-        // Ultra: increase max tokens budget for deeper reasoning
-        // 第 67 波：这里原来写死 `|| 4096` 并把下限硬抬到 16384 —— 对**小上限模型**
-        // （例如 moonshot-v1-8k 的 4096）会直接被 API 拒绝。现在按模型目录夹住：
-        // 想抬到 16384，但不超过这个模型真正支持的上限。
-        ...(effort === "ultra"
-          ? {
-              maxOutputTokens: resolveMaxOutputTokens({
-                provider: this.providers.get(this.resolveSlot((loop as any).config?.modelSlot || "chat").providerId),
-                modelId: (loop as any).config?.model,
-                explicit: Math.max((loop as any).config?.maxOutputTokens || DEFAULT_MAX_OUTPUT_TOKENS, 16384),
-              }).maxTokens,
-            }
-          : {}),
       });
     }
     // Phase F: Notebook knowledge mode
@@ -2091,6 +2066,12 @@ Report earlier as well whenever a partial finding changes what that agent should
 
       this.recordTurnUsage({
         sessionId,
+        model: typeof (loop as any).config?.model === "string" && (loop as any).config.model
+          ? (loop as any).config.model
+          : (this.config.defaultModel || "unknown"),
+        provider: typeof (loop as any).provider?.id === "string" && (loop as any).provider.id
+          ? (loop as any).provider.id
+          : (this.config.defaultProvider || "unknown"),
         cumulative,
         toolCallCount,
         startTime,
@@ -2146,13 +2127,15 @@ Report earlier as well whenever a partial finding changes what that agent should
    */
   private recordTurnUsage(params: {
     sessionId: string;
+    model: string;
+    provider: string;
     cumulative: import("./types").TokenUsage | undefined;
     toolCallCount: number;
     startTime: number;
     failure: string | undefined;
     logPrefix: string;
   }): void {
-    const { sessionId, cumulative, toolCallCount, startTime, failure } = params;
+    const { sessionId, model, provider, cumulative, toolCallCount, startTime, failure } = params;
     if (!cumulative || !(cumulative.totalTokens > 0)) {
       /**
        * 零 token 守卫：立即 abort、provider 完全不报 usage 的合成/空转路径
@@ -2164,8 +2147,8 @@ Report earlier as well whenever a partial finding changes what that agent should
     try {
       this.costTracker.recordUsage({
         sessionId,
-        model: this.config.defaultModel || "unknown",
-        provider: this.config.defaultProvider || "unknown",
+        model,
+        provider,
         usage: cumulative,
         duration: Date.now() - startTime,
         toolCalls: toolCallCount,
@@ -4194,8 +4177,6 @@ export function getLLMEngine(ctx?: Context): LLMEngine {
       defaultModel: "gpt-4o",
       defaultAgent: "build",
       temperature: 0.7,
-      // 第 66 波：默认输出上限统一走常量（原先是硬编码 4096，会把大文件的工具参数截断）
-      maxTokens: DEFAULT_MAX_OUTPUT_TOKENS,
       maxToolCalls: 20,
     }, undefined, ctx);
   } else if (ctx && !engineInstance.hasContext()) {

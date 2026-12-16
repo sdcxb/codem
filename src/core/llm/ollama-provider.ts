@@ -26,6 +26,7 @@ import { redactSecrets } from "../utils/redact";
 // 第 185 波（复审 R1-3/I-6）：`finish_reason` 的归一必须走**唯一实现** —— 两条路径（与非流式）
 // 都不许各写一份三元表达式，否则同一次截断在 Ollama 上是 `stop`、在 OpenAI 上是 `length`。
 import { mapFinishReason } from "./finish-reason";
+import { resolveRequestMaxTokens } from "./model-output-limit";
 
 const DEFAULT_OLLAMA_URL = "http://localhost:11434";
 
@@ -161,6 +162,7 @@ export class OllamaProvider implements LLMProvider {
   /** Non-streaming completion — 使用 OpenAI 兼容端点 */
   async complete(request: LLMRequest): Promise<LLMResponse> {
     const baseUrl = this.getBaseUrl();
+    const maxTokens = resolveRequestMaxTokens(request.maxTokens);
     const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -169,7 +171,7 @@ export class OllamaProvider implements LLMProvider {
         messages: request.messages.map(m => this.toAPIMessage(m)),
         tools: request.tools?.length ? request.tools.map(t => this.toAPITool(t)) : undefined,
         temperature: request.temperature ?? 0.7,
-        max_tokens: request.maxTokens ?? 4096,
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         stream: false,
       }),
       signal: request.abortSignal,
@@ -215,6 +217,7 @@ export class OllamaProvider implements LLMProvider {
   /** Streaming completion — 使用 OpenAI 兼容 SSE 端点 */
   async *stream(request: LLMRequest): AsyncGenerator<StreamEvent, void, unknown> {
     const baseUrl = this.getBaseUrl();
+    const maxTokens = resolveRequestMaxTokens(request.maxTokens);
     const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -223,7 +226,7 @@ export class OllamaProvider implements LLMProvider {
         messages: request.messages.map(m => this.toAPIMessage(m)),
         tools: request.tools?.length ? request.tools.map(t => this.toAPITool(t)) : undefined,
         temperature: request.temperature ?? 0.7,
-        max_tokens: request.maxTokens ?? 4096,
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         stream: true,
       }),
       signal: request.abortSignal,
@@ -504,5 +507,4 @@ function getOllamaConfig(): {
     autoDetect: getSetting("ollama-auto-detect") !== "false",
   };
 }
-
 

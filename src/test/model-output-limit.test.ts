@@ -1,138 +1,129 @@
 /**
- * 输出上限「按模型动态解析 + 自动降档」契约（第 67 波）。
+ * 输出上限契约（2026-12 根治版）。
  *
- * 第 66 波把写死的 4096 换成常量 8192 —— 那只是**兜底**，两个方向都可能错：
- *   · 比模型能力小 → 大文件的工具参数被截断（用户遇到的报错）；
- *   · 比模型能力大 → 请求被 API 直接拒绝（400 invalid max_tokens），任务直接失败。
- * 模型目录里**本来就有** `maxOutputTokens`（deepseek-v4-flash 384000 / gpt-4o 16384 /
- * moonshot-v1-8k 4096），所以正确做法是按模型取，并在被拒绝时自动降档记住 ——
- * 而不是让用户去设置里手调（他并不知道每个模型的上限）。
+ * 旧实现（第 67 波）按模型目录 / 族规则 / 默认值自动塞 max_tokens；动态目录里的
+ * 16,384 因此变成了 Opus 5.5 / Gemini 4 的真实请求上限。结果是大文件、长文档任务
+ * 被截断，重试/续写再放大成本，且用户无法关闭这个隐藏上限。
+ *
+ * 新契约：
+ *   - 默认不发送 max_tokens；只受模型自身能力限制；
+ *   - 只有用户/智能体/槽位显式配置，或 `codem-settings.maxTokens` 全局配置时才发送；
+ *   - 模型目录、模型族、硬上限不再参与解析。
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  getConfiguredMaxOutputTokens,
+  normalizeMaxOutputTokens,
   resolveMaxOutputTokens,
-  noteOutputLimitRejection,
-  isOutputLimitRejection,
-  lookupCatalogModel,
-  resetLearnedOutputLimits,
-  getLearnedOutputLimit,
-  DEFAULT_MAX_OUTPUT_TOKENS,
-  HARD_OUTPUT_CEILING,
+  resolveRequestMaxTokens,
 } from "../core/llm/model-output-limit";
-import type { LLMProvider } from "../core/llm/types";
+import { OpenAICompatibleProvider } from "../core/llm/provider";
+import { setStoragePort } from "../core/storage/port";
+import { createFakeStoragePort, type FakeStoragePort } from "./fake-storage-port";
 
 const ROOT = join(__dirname, "..", "..");
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
 
-/** 造一个带模型目录的 provider（形状与 OpenAICompatibleProvider 一致） */
-function fakeProvider(models: Array<{ id: string; maxOutputTokens?: number }>): LLMProvider {
-  return {
-    id: "fake",
-    name: "Fake",
-    isConfigured: () => true,
-    listModels: async () => models as any,
-    config: { models },
-    findModelConfig: (id: string) => models.find((m) => m.id === id),
-  } as any;
+function seedSettings(settings: Record<string, unknown>): FakeStoragePort {
+  const port = createFakeStoragePort({
+    seed: { settings: [{ key: "codem-settings", value: JSON.stringify(settings) }] },
+  });
+  setStoragePort(port);
+  return port;
 }
 
-describe("输出上限按模型动态解析（第 67 波）", () => {
-  beforeEach(() => resetLearnedOutputLimits());
+function makeProvider(): OpenAICompatibleProvider {
+  return new OpenAICompatibleProvider({
+    id: "outlim-test",
+    name: "Output Limit Test",
+    apiKey: "sk-test",
+    baseUrl: "https://example.invalid/v1",
+    models: [{
+      id: "test-model",
+      name: "Test Model",
+      contextWindow: 128000,
+      // 目录里的大值故意与“不发送”对照：它不应该出现在请求里。
+      maxOutputTokens: 16384,
+      supportsTools: true,
+      supportsStreaming: true,
+    }],
+  });
+}
 
-  it("OUTLIM-1: 目录里有就用目录值（按模型不同而不同）", () => {
-    const p = fakeProvider([
-      { id: "deepseek-v4-flash", maxOutputTokens: 384000 },
-      { id: "gpt-4o", maxOutputTokens: 16384 },
-      { id: "moonshot-v1-8k", maxOutputTokens: 4096 },
-    ]);
-    // 极大值被天花板夹住（384000 → 65536）
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "deepseek-v4-flash" })).toMatchObject({
-      maxTokens: HARD_OUTPUT_CEILING,
-      source: "catalog",
-      catalogMax: 384000,
-    });
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "gpt-4o" })).toMatchObject({ maxTokens: 16384, source: "catalog" });
-    // 小上限模型保持小值（不硬塞 8192 —— 那会被 API 拒绝）
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "moonshot-v1-8k" })).toMatchObject({ maxTokens: 4096, source: "catalog" });
+function mockChatCompletion(): any[] {
+  const bodies: any[] = [];
+  global.fetch = vi.fn(async (_url: any, init?: any) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({
+      id: "resp-1",
+      choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as any;
+  return bodies;
+}
+
+afterEach(() => {
+  setStoragePort(null);
+  vi.restoreAllMocks();
+});
+
+describe("输出上限：默认不限制、显式才发送", () => {
+  it("OUTLIM-1: 未配置时不返回上限（不再有 8192 / 16384 兜底）", () => {
+    expect(resolveMaxOutputTokens({})).toEqual({ maxTokens: undefined, source: "unset" });
   });
 
-  it("OUTLIM-2: 显式配置优先（用户/智能体/槽位说了算），但仍受天花板约束", () => {
-    const p = fakeProvider([{ id: "gpt-4o", maxOutputTokens: 16384 }]);
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "gpt-4o", explicit: 2048 })).toMatchObject({
-      maxTokens: 2048,
-      source: "explicit",
-    });
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "gpt-4o", explicit: 999999 })).toMatchObject({
-      maxTokens: HARD_OUTPUT_CEILING,
-      source: "explicit",
-    });
+  it("OUTLIM-2: 显式值原样保留，不按模型目录/硬天花板改写", () => {
+    expect(resolveMaxOutputTokens({ explicit: 2048 })).toEqual({ maxTokens: 2048, source: "explicit" });
+    expect(resolveMaxOutputTokens({ explicit: 999999 })).toEqual({ maxTokens: 999999, source: "explicit" });
   });
 
-  it("OUTLIM-3: 目录里查不到（自定义模型）→ 用兜底值", () => {
-    const p = fakeProvider([{ id: "known" }]);
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "my-custom-model" })).toMatchObject({
-      maxTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-      source: "default",
-    });
-    expect(resolveMaxOutputTokens({ modelId: "no-provider" }).source).toBe("default");
+  it("OUTLIM-3: 空、0、负数、小数、字符串垃圾都按未配置处理", () => {
+    for (const value of [undefined, null, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "", "abc"]) {
+      expect(normalizeMaxOutputTokens(value), String(value)).toBeUndefined();
+    }
+    expect(normalizeMaxOutputTokens("2048")).toBe(2048);
   });
 
-  it("OUTLIM-4: 被 API 拒绝 → 自动折半降档并**记住**（下一次直接用它）", () => {
-    const p = fakeProvider([{ id: "strict-model", maxOutputTokens: 65536 }]);
-    const first = resolveMaxOutputTokens({ provider: p, modelId: "strict-model" });
-    expect(first.maxTokens).toBe(65536);
-
-    const learned = noteOutputLimitRejection("strict-model", first.maxTokens);
-    expect(learned).toBe(32768);
-    expect(getLearnedOutputLimit("strict-model")).toBe(32768);
-
-    // 学到之后优先级高于目录（避免重复踩坑）
-    expect(resolveMaxOutputTokens({ provider: p, modelId: "strict-model" })).toMatchObject({
-      maxTokens: 32768,
-      source: "learned",
-      catalogMax: 65536,
-    });
-    // 继续被拒会继续降，但有下限（降到底时返回 undefined，表示"无法再降"）
-    let v: number | undefined = 32768;
-    for (let i = 0; i < 20 && v !== undefined; i++) v = noteOutputLimitRejection("strict-model", v);
-    expect(getLearnedOutputLimit("strict-model")).toBeGreaterThanOrEqual(1024);
-    expect(v, "降到下限后应返回 undefined（调用方改为不发送 max_tokens）").toBeUndefined();
+  it("OUTLIM-4: 全局设置生效；显式上限优先于全局设置", () => {
+    seedSettings({ maxTokens: 12345 });
+    expect(getConfiguredMaxOutputTokens()).toBe(12345);
+    expect(resolveRequestMaxTokens()).toBe(12345);
+    expect(resolveRequestMaxTokens(2048)).toBe(2048);
   });
 
-  it("OUTLIM-5: 拒绝判定要保守 —— 只有 400/422 + 提到 max_tokens + 像「值不合法」才算", () => {
-    expect(isOutputLimitRejection(400, '{"error":{"message":"Invalid max_tokens: must be less than 8192"}}')).toBe(true);
-    expect(isOutputLimitRejection(422, "max_output_tokens out of range")).toBe(true);
-    // 其它 400（例如内容审核、字段缺失）不能被当成上限问题反复重试
-    expect(isOutputLimitRejection(400, "content filtered")).toBe(false);
-    expect(isOutputLimitRejection(429, "rate limit")).toBe(false);
-    expect(isOutputLimitRejection(500, "max_tokens invalid")).toBe(false);
-    // 提到了 max_tokens 但不像是"值不合法" → 不判定
-    expect(isOutputLimitRejection(400, "max_tokens is missing")).toBe(false);
+  it("OUTLIM-5: 默认 OpenAI 兼容请求不发送 max_tokens；设置后发送全局上限", async () => {
+    const provider = makeProvider();
+    let bodies = mockChatCompletion();
+
+    seedSettings({});
+    await provider.complete({ model: "test-model", messages: [{ role: "user", content: "hi" }] });
+    expect(bodies[0], "默认请求里不应出现 max_tokens").not.toHaveProperty("max_tokens");
+
+    bodies = mockChatCompletion();
+    seedSettings({ maxTokens: 777 });
+    await provider.complete({ model: "test-model", messages: [{ role: "user", content: "hi" }] });
+    expect(bodies[0].max_tokens).toBe(777);
+
+    bodies = mockChatCompletion();
+    await provider.complete({ model: "test-model", messages: [{ role: "user", content: "hi" }], maxTokens: 321 });
+    expect(bodies[0].max_tokens, "调用方显式值应高于全局设置").toBe(321);
   });
 
-  it("OUTLIM-6: 主链路真的接上了（引擎按模型解析、provider 会自动降档重试）", () => {
+  it("OUTLIM-6: 主链路和协议层不再有自动上限兜底", () => {
     const index = read("src/core/llm/index.ts");
-    expect(index).toMatch(/resolveMaxOutputTokens\(\{/);
-    expect(index, "不再用写死的 4096 兜底").not.toMatch(/maxOutputTokens:[^\n]*\|\| 4096/);
-    expect(index, "ultra 模式也不能硬抬超过模型上限").toMatch(/resolveMaxOutputTokens\(\{[\s\S]{0,240}explicit: Math\.max\(/);
-    const provider = read("src/core/llm/provider.ts");
-    expect(provider).toMatch(/isOutputLimitRejection\(response\.status, probe\)/);
-    expect(provider).toMatch(/noteOutputLimitRejection\(request\.model, request\.maxTokens\)/);
-    // 降档后必须真的重发一次请求
-    expect(provider).toMatch(/retryBody\.max_tokens = next/);
-  });
+    const loop = read("src/core/llm/agentic-loop.ts");
+    const protocols = read("src/core/llm/aicodewith-protocols.ts");
+    const ollama = read("src/core/llm/ollama-provider.ts");
 
-  it("OUTLIM-7: 目录查找兼容三种形状（findModelConfig / config.models / models）", () => {
-    const viaMethod = fakeProvider([{ id: "a", maxOutputTokens: 111 }]);
-    expect(lookupCatalogModel(viaMethod, "a")?.maxOutputTokens).toBe(111);
-    const viaList = { id: "x", models: [{ id: "b", maxOutputTokens: 222 }] } as any;
-    expect(lookupCatalogModel(viaList, "b")?.maxOutputTokens).toBe(222);
-    const viaConfig = { id: "y", config: { models: [{ id: "c", maxOutputTokens: 333 }] } } as any;
-    expect(lookupCatalogModel(viaConfig, "c")?.maxOutputTokens).toBe(333);
-    expect(lookupCatalogModel(undefined, "a")).toBeUndefined();
+    expect(index, "getLLMEngine 不能再默认 8192").not.toMatch(/maxTokens:\s*DEFAULT_MAX_OUTPUT_TOKENS/);
+    expect(index, "ultra 模式不能再自动抬高 maxOutputTokens").not.toMatch(/explicit:\s*Math\.max\(/);
+    expect(loop, "循环配置不能再默认 4096").not.toMatch(/maxOutputTokens:\s*4096/);
+    expect(protocols, "Anthropic/Gemini 协议不能再回退 8192").not.toMatch(/request\.maxTokens\s*\?\?\s*8192/);
+    expect(ollama, "Ollama 不能再回退 4096").not.toMatch(/request\.maxTokens\s*\?\?\s*4096/);
   });
 });
 

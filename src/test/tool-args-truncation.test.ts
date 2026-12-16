@@ -78,13 +78,14 @@ describe("工具参数截断守卫（第 66 波）", () => {
     expect(types).toMatch(/argsParseError\?: string/);
   });
 
-  it("ARGS-6: 输出上限不再是硬编码 4096（第 67 波起改为按模型动态解析）", () => {
+  it("ARGS-6: 输出上限默认不发送（不再硬编码 4096/8192）", () => {
     const index = read("src/core/llm/index.ts");
-    // 第 66 波：先把它从 4096 提出来成为常量；第 67 波：真正解析交给 resolveMaxOutputTokens（按模型目录取值）。
     expect(index, "index 不应再写死 4096 兜底").not.toMatch(/maxOutputTokens:[^\n]*(\|\||\?\?)\s*4096/);
-    expect(index, "创建循环时按模型解析").toMatch(/resolveMaxOutputTokens\(\{/);
+    expect(index, "创建循环时只接显式配置").toMatch(/maxOutputTokens:\s*resolveMaxOutputTokens\(\{/);
+    expect(index, "不能再给引擎塞默认 8192").not.toMatch(/maxTokens:\s*DEFAULT_MAX_OUTPUT_TOKENS/);
     const limits = read("src/core/llm/model-output-limit.ts");
-    expect(limits).toMatch(/DEFAULT_MAX_OUTPUT_TOKENS\s*=\s*8192/);
+    expect(limits).not.toMatch(/DEFAULT_MAX_OUTPUT_TOKENS\s*=\s*8192/);
+    expect(limits).toMatch(/resolveRequestMaxTokens/);
     /*
      * 第 102 轮：原来这里还有一条对 `src/core/llm/processor.ts` 的字符串断言
      * （"processor 不应再写死 4096"）。那个文件已作为**孤儿实现**删除 ——

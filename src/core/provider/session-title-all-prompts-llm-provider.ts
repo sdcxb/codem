@@ -21,7 +21,6 @@ export const sessionTitleAllPromptsLlmProvider: Plugin = (ctx: any) => {
               { role: 'system', content: 'Summarize the conversation into a short title (max 6 words). Reply with ONLY the title.' },
               { role: 'user', content: txt.slice(0, 500) },
             ],
-            maxTokens: 30,
           })
           const title = typeof result === 'string' ? result : (result?.content || result?.text || '')
           return title.trim().replace(/^["']|["']$/g,'')

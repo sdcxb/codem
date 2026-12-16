@@ -59,4 +59,39 @@ describe("parseProviderUsage 缓存口径", () => {
     expect(u.uncachedInputTokens).toBe(0);
     expect(u.cacheHitTokens).toBe(150);
   });
+
+  it("Gemini：thoughts 计入 completion 并单独保留 reasoning；cachedContentTokenCount 进入缓存桶", () => {
+    const u = parseProviderUsage({
+      promptTokenCount: 1518,
+      candidatesTokenCount: 1054,
+      thoughtsTokenCount: 49,
+      cachedContentTokenCount: 500,
+      totalTokenCount: 2621,
+    });
+    expect(u.promptTokens).toBe(1518);
+    expect(u.completionTokens, "思考 token 必须计入输出计费").toBe(1103);
+    expect(u.reasoningTokens).toBe(49);
+    expect(u.cacheReadTokens).toBe(500);
+    expect(u.cacheReported).toBe(true);
+    expect(u.uncachedInputTokens).toBe(1018);
+    expect(u.totalTokens).toBe(2621);
+  });
+
+  it("OpenAI / Anthropic 已包含在 completion 内的 reasoning 不再重复相加", () => {
+    const openai = parseProviderUsage({
+      prompt_tokens: 10,
+      completion_tokens: 112,
+      completion_tokens_details: { reasoning_tokens: 109 },
+    });
+    expect(openai.completionTokens, "OpenAI completion 已含 reasoning").toBe(112);
+    expect(openai.reasoningTokens).toBe(109);
+
+    const anthropic = parseProviderUsage({
+      input_tokens: 10,
+      output_tokens: 20,
+      output_tokens_details: { thinking_tokens: 12 },
+    });
+    expect(anthropic.completionTokens).toBe(20);
+    expect(anthropic.reasoningTokens).toBe(12);
+  });
 });

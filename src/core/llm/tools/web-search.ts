@@ -25,6 +25,7 @@
 import type { ToolDef, ToolExecuteResult } from "../tools";
 import { getSettingJSON } from "../../storage/settings";
 import { fetchWithTimeout } from "../../utils/fetch-with-timeout";
+import { resolveRequestMaxTokens } from "../model-output-limit";
 import {
   deepseekSearch,
   readDeepSeekWebConfig,
@@ -139,6 +140,7 @@ async function searchWithLLM(
     headers["Authorization"] = `Bearer ${apiKey}`;
   }
 
+  const maxTokens = resolveRequestMaxTokens();
   const response = await fetchWithTimeout(url, {
     method: "POST",
     headers,
@@ -155,7 +157,7 @@ async function searchWithLLM(
         { role: "user", content: query },
       ],
       temperature: 0.3,
-      max_tokens: 1000,
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     }),
   });
 
@@ -441,4 +443,3 @@ export function createWebSearchTool(): ToolDef {
     },
   };
 }
-

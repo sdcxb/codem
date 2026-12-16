@@ -15,6 +15,7 @@ import type { LLMMessage, ContentBlock } from "../storage/message";
 import { redactSecrets } from "../utils/redact";
 import { fetchWithTimeout } from "../utils/fetch-with-timeout";
 import { recordCatalogRejection, recordCatalogSuccess } from "./catalog-health";
+import { resolveRequestMaxTokens } from "./model-output-limit";
 
 // ========== Vision System Prompt ==========
 
@@ -244,6 +245,7 @@ export class VisionProxy {
       headers["Authorization"] = `Bearer ${config.apiKey}`;
     }
 
+    const maxTokens = resolveRequestMaxTokens();
     const response = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers,
@@ -264,7 +266,7 @@ export class VisionProxy {
             ],
           },
         ],
-        max_tokens: 1000,
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         stream: false,
       }),
     });
@@ -380,7 +382,6 @@ export function getVisionProxy(): VisionProxy {
   }
   return visionProxyInstance;
 }
-
 
 
 

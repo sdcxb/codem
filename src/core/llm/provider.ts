@@ -19,6 +19,7 @@ import type { Context } from "../cordis/src/index.ts";
 import { createIdleTimeout } from "./idle-tracker";
 import {
   aggregateStream,
+  anthropicNativeMaxOutputTokens,
   classifyAICodeWithModel,
   decorateAICodeWithModel,
   isAICodeWithChatModel,
@@ -48,7 +49,7 @@ import { OllamaProvider } from "./ollama-provider";
 import { ReplayAdapter } from "./replay-adapter";
 import { redactSecrets } from "../utils/redact";
 import { debugLog } from "../debug";
-import { isOutputLimitRejection, noteOutputLimitRejection } from "./model-output-limit";
+import { resolveRequestMaxTokens } from "./model-output-limit";
 import { recordCatalogRejection, recordCatalogSuccess } from "./catalog-health";
 // ========== Request-level timeout budget (对标 DSH request_timeout_seconds) ==========
 // DSH 的 SDK 层为每个 RPC 请求设置 deadline（request_timeout_seconds），超时抛
@@ -213,6 +214,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
             id: sm.id,
             name: staticMatch?.name || sm.id,
             contextWindow: staticMatch?.contextWindow || inferContextWindow(sm.id),
+            // 仅保留为模型能力元数据；请求是否发送 max_tokens 由 model-output-limit 统一决定。
             maxOutputTokens: staticMatch?.maxOutputTokens || 16384,
             supportsTools: staticMatch?.supportsTools ?? true,
             supportsStreaming: staticMatch?.supportsStreaming ?? true,
@@ -256,6 +258,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
   async complete(request: LLMRequest): Promise<LLMResponse> {
     const baseUrl = (this.config.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const maxTokens = resolveRequestMaxTokens(request.maxTokens);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
@@ -279,7 +282,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
           messages: messages.map((m) => this.toAPIMessage(m)),
           tools: request.tools?.length ? request.tools.map((t) => this.toAPITool(t)) : undefined,
           temperature: request.temperature ?? 0.7,
-          ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}), // 不传时 API 使用默认最大值
+          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}), // 未配置时不传，交给模型自身能力
           stream: false,
           // E2: Reasoning effort (OpenAI o-series / DeepSeek R1 etc.)
           /**
@@ -362,6 +365,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
   async *stream(request: LLMRequest): AsyncGenerator<StreamEvent, void, unknown> {
     const baseUrl = (this.config.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const maxTokens = resolveRequestMaxTokens(request.maxTokens);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
@@ -404,8 +408,8 @@ export class OpenAICompatibleProvider implements LLMProvider {
         return effort ? { reasoning_effort: effort } : {};
       })(),
     };
-    if (request.maxTokens) {
-      bodyObj.max_tokens = request.maxTokens;
+    if (maxTokens !== undefined) {
+      bodyObj.max_tokens = maxTokens;
     }
     let body = JSON.stringify(bodyObj);
     debugLog("provider", `stream: id=${this.id} baseUrl=${this.config.baseUrl} url=${url} model:`, request.model, "msgs:", request.messages.length, "tools:", tools?.length || 0);
@@ -424,28 +428,6 @@ export class OpenAICompatibleProvider implements LLMProvider {
     } finally {
       // 连接已建立：解除连接阶段超时，流式阶段沿用 idle timeout + 外部 abort signal
       cleanup();
-    }
-
-    // 第 67 波：**输出上限被 API 拒绝时自动降档并重试一次**（用户不需要去设置里手调）。
-    // 触发条件保守：400/422 + 明确提到 max_tokens + 像是"值不合法/超限"。
-    // 降档值会被进程内记住（`noteOutputLimitRejection`），后续任何会话都不会重复踩同一个坑。
-    if (!response.ok && request.maxTokens) {
-      const probe = await response.clone().text().catch(() => "");
-      if (isOutputLimitRejection(response.status, probe)) {
-        const next = noteOutputLimitRejection(request.model, request.maxTokens);
-        const retryBody = { ...bodyObj } as any;
-        if (next) retryBody.max_tokens = next;
-        else delete retryBody.max_tokens;
-        console.warn(
-          `[Provider] max_tokens=${request.maxTokens} 被 ${response.status} 拒绝，自动重试一次（max_tokens=${next ?? "(不发送)"}）`,
-        );
-        const retrySignal = withRequestTimeout(request.abortSignal, STREAM_CONNECT_TIMEOUT_MS, "LLM streaming request (max_tokens retry)");
-        try {
-          response = await fetch(url, { method: "POST", headers, body: JSON.stringify(retryBody), signal: retrySignal.signal });
-        } finally {
-          retrySignal.cleanup();
-        }
-      }
     }
 
     if (!response.ok) {
@@ -1109,6 +1091,18 @@ export class AICodeWithProvider extends OpenAICompatibleProvider {
   override async *stream(request: LLMRequest): AsyncGenerator<StreamEvent, void, unknown> {
     const protocol = classifyAICodeWithModel(request.model)?.protocol;
     if (protocol === "anthropic") {
+      /**
+       * 原生 Anthropic 在省略 max_tokens 时默认 8192；已知模型由 streamAnthropic
+       * 显式发送模型最大输出。未知 Claude 走 OpenAI 兼容端点（不传 max_tokens，
+       * 由网关按模型能力处理），避免出现新的隐藏 8192 上限。
+       */
+      if (
+        resolveRequestMaxTokens(request.maxTokens) === undefined
+        && anthropicNativeMaxOutputTokens(request.model) === undefined
+      ) {
+        yield* super.stream(request);
+        return;
+      }
       yield* streamAnthropic(this.config, request);
       return;
     }
@@ -1238,9 +1232,9 @@ export function createDefaultProviders(ctx?: Context): ProviderRegistry {
       { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro (AI Code With)", contextWindow: 1000000, maxOutputTokens: 384000, supportsTools: true, supportsStreaming: true },
       { id: "glm-5.3", name: "GLM-5.3 (AI Code With)", contextWindow: 200000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true },
       { id: "kimi-k3", name: "Kimi K3 (AI Code With)", contextWindow: 256000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true },
-      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6 (AI Code With)", contextWindow: 200000, maxOutputTokens: 64000, supportsTools: true, supportsStreaming: true },
-      { id: "claude-opus-4-6", name: "Claude Opus 4.6 (AI Code With)", contextWindow: 200000, maxOutputTokens: 32000, supportsTools: true, supportsStreaming: true },
-      { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5 (AI Code With)", contextWindow: 200000, maxOutputTokens: 32000, supportsTools: true, supportsStreaming: true },
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6 (AI Code With)", contextWindow: 200000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true },
+      { id: "claude-opus-4-6", name: "Claude Opus 4.6 (AI Code With)", contextWindow: 200000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true },
+      { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5 (AI Code With)", contextWindow: 200000, maxOutputTokens: 64000, supportsTools: true, supportsStreaming: true },
       { id: "gemini-3-pro-preview", name: "Gemini 3 Pro (AI Code With)", contextWindow: 1000000, maxOutputTokens: 65536, supportsTools: true, supportsStreaming: true },
       { id: "gemini-3.1-pro-preview", name: "Gemini 3.1 Pro (AI Code With)", contextWindow: 1000000, maxOutputTokens: 65536, supportsTools: true, supportsStreaming: true },
     ],

@@ -167,8 +167,6 @@ export function makeEngineCompleter(engine: LLMEngine): PlannerComplete {
       ],
       temperature: 0,
       stream: false,
-      // 12 个阶段 + 验收的 JSON 可能比较长；给足输出预算（不是"预算上限"，是单次调用长度）
-      maxTokens: 8192,
     });
     return String(response?.content ?? "");
   };

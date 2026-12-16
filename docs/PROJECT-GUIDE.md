@@ -1,7 +1,7 @@
 # Codem 项目完整说明
 
 > **用途**：本文件是 Codem 的**历史总览**（项目全貌 / 架构 / 文件关联 / 版本历史）。
-> 创建：2026-07-23 ｜ **最后更新：2026-12-15（v1.18.27 已发布）** ｜ 仓库：`github.com/sdcxb/codem`（`master`）
+> 创建：2026-07-23 ｜ **最后更新：2026-12-16（v1.18.28 已发布）** ｜ 仓库：`github.com/sdcxb/codem`（`master`）
 >
 > ★ **2026-10-26 重编**：当前状态与分维度文档已迁到 **`docs/project-guide/README.md`**。
 > 新会话请先读 `docs/project-guide/00-AGENT-HANDBOOK.md`；本文件保留为历史总览，正文“当前状态”仍是 1.16.305 口径。
@@ -1116,6 +1116,7 @@ Rust 后端 (lib.rs):
 
 | 版本 | 日期 | 主要内容 |
 |------|------|---------|
+| v1.18.28 | 2026-12-16 | 模型输出上限默认不限制；AI Code With 费用口径与每日预算；Gemini 4 系统指令修复 |
 | v1.18.27 | 2026-12-15 | 完整会话导航轨道；5M 首次升级全程响应并显示进度；修复首次升级误报的失败横幅 |
 | v1.18.26 | 2026-12-13 | 折叠/虚拟卸载的历史 turn 仍保留右侧导航点，位置不再挤顶 |
 | v1.18.25 | 2026-12-13 | 右侧消息导航圆点在虚拟列表会话点击不跳转的修复 |
@@ -2442,4 +2443,3 @@ Phase 10（G20-G36 开局设置 + 机制补全 + 体验补全）：
 - **Rust 新增 command**：`http_download_ext`（长超时下载）、`extract_zip`（zip-slip 安全解压）。
 - **发布产物**：`scripts\build-zvec-runtime.ps1` → `codem-zvec-win-x64.zip`（单合并包 ~125MB = 裁剪运行时 `runtime/zg/` + 模型 `models/`，MIT 可再分发；裁剪剔除 llama-cpp/onnx-web，保留 *.wasm 供 tree-sitter 解析）；随 Release 上传供市场卡片一次下载/导入。
 - 详细集成说明见本地 `docs/ZVEC-GREP.md`（按 .gitignore 约定不入公开仓库）。
-

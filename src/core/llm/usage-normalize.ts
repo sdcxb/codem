@@ -23,6 +23,8 @@ export interface NormalizedUsage {
   promptTokens: number
   completionTokens: number
   totalTokens: number
+  /** 单独上报的 reasoning / thinking token（已包含在 completionTokens 中，勿重复相加） */
+  reasoningTokens?: number
   /**
    * 命中缓存的输入 token。**仅在 provider 实际上报时存在** ——
    * 「没上报」与「上报 0」必须可区分（见 `token-tracker.ts` 里
@@ -60,16 +62,38 @@ function firstValid(values: unknown[]): number | undefined {
 }
 
 export function parseProviderUsage(raw: Record<string, any>): NormalizedUsage {
-  const promptTotal = finiteNonNegative(raw.prompt_tokens)
+  const promptTotal = firstValid([raw.prompt_tokens, raw.promptTokenCount])
   /** Anthropic 的 `input_tokens` 是未命中输入（缓存桶不包含在里面） */
   const anthropicInput = finiteNonNegative(raw.input_tokens)
+  /**
+   * Gemini 的 `candidatesTokenCount` **不含** thinking，`thoughtsTokenCount` 单独给；
+   * 而 OpenAI / DeepSeek 的 completion_tokens、Anthropic 的 output_tokens 已经包含各自
+   * 的 reasoning/thinking 部分。这里把 Gemini 的思考加回 completion，其他厂商只记录拆分，
+   * 避免同一批 token 被计费两次。
+   */
+  const geminiCandidates = finiteNonNegative(raw.candidatesTokenCount)
+  const reasoning = firstValid([
+    raw.thoughtsTokenCount,
+    raw.output_tokens_details && typeof raw.output_tokens_details === "object"
+      ? (raw.output_tokens_details as Record<string, unknown>).thinking_tokens
+      : undefined,
+    raw.completion_tokens_details && typeof raw.completion_tokens_details === "object"
+      ? (raw.completion_tokens_details as Record<string, unknown>).reasoning_tokens
+      : undefined,
+  ])
   // Anthropic 的完成 token 叫 `output_tokens`；OpenAI / DeepSeek 用 `completion_tokens`
-  const completion = finiteNonNegative(raw.completion_tokens) ?? finiteNonNegative(raw.output_tokens) ?? 0
+  const baseCompletion = finiteNonNegative(raw.completion_tokens)
+    ?? finiteNonNegative(raw.output_tokens)
+    ?? 0
+  const completion = geminiCandidates !== undefined
+    ? geminiCandidates + (reasoning ?? 0)
+    : baseCompletion + (raw.thoughtsTokenCount !== undefined ? (reasoning ?? 0) : 0)
 
   const details = raw.prompt_tokens_details
   const cacheRead = firstValid([
     raw.prompt_cache_hit_tokens,
     raw.cache_read_input_tokens,
+    raw.cachedContentTokenCount,
     details && typeof details === "object" ? details.cached_tokens : undefined,
     raw.cached_tokens,
   ])
@@ -92,6 +116,7 @@ export function parseProviderUsage(raw: Record<string, any>): NormalizedUsage {
     promptTokens,
     completionTokens: completion,
     totalTokens: promptTokens + completion,
+    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
   }
 
   const readKnown = cacheRead !== undefined || explicitMiss !== undefined
@@ -125,6 +150,7 @@ export function toTokenUsage(nu: NormalizedUsage): TokenUsage {
     promptTokens: nu.promptTokens,
     completionTokens: nu.completionTokens,
     totalTokens: nu.totalTokens,
+    ...(nu.reasoningTokens !== undefined ? { reasoningTokens: nu.reasoningTokens } : {}),
     cacheReported: nu.cacheReported === true,
     ...(nu.cacheHitTokens !== undefined ? { cacheHitTokens: nu.cacheHitTokens } : {}),
     ...(nu.cacheReadTokens !== undefined ? { cacheReadTokens: nu.cacheReadTokens } : {}),

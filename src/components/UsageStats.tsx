@@ -38,6 +38,97 @@ function parseLimitInput(raw: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * 按模型 / 供应商的每日限额编辑区。
+ * 只承载编辑（名称 + 美元上限）；真正的判定在 CostTracker.getBudgetExceeded，
+ * 并在 AgenticLoop 每轮请求前统一执行。
+ */
+function BudgetMapEditor({
+  title,
+  hint,
+  namePlaceholder,
+  value,
+  onChange,
+  testId,
+}: {
+  title: string;
+  hint: string;
+  namePlaceholder: string;
+  value: Record<string, number | null> | undefined;
+  onChange: (next: Record<string, number | null>) => void;
+  testId: string;
+}) {
+  const [draftName, setDraftName] = useState("");
+  const [draftLimit, setDraftLimit] = useState("");
+  const map = value ?? {};
+  const entries = Object.entries(map);
+  const add = () => {
+    const name = draftName.trim();
+    const limit = parseLimitInput(draftLimit);
+    if (!name || limit === null) return;
+    onChange({ ...map, [name]: limit });
+    setDraftName("");
+    setDraftLimit("");
+  };
+  return (
+    <div className="usage-stat-card usage-stat-card--limit" data-testid={testId}>
+      <div className="usage-stat-label usage-limit-label">{title}</div>
+      <div className="usage-limit-note">{hint}</div>
+      {entries.map(([name, limit]) => (
+        <div className="usage-limit-input-row" key={name}>
+          <span className="usage-limit-unit">{name}</span>
+          <span className="usage-limit-currency">$</span>
+          <input
+            type="number"
+            step="0.5"
+            min="0"
+            value={limit ?? ""}
+            onChange={(e) => onChange({ ...map, [name]: parseLimitInput(e.target.value) })}
+            className="usage-limit-input"
+            aria-label={`${title} ${name}`}
+          />
+          <button
+            type="button"
+            className="sp-btn sp-btn--sm sp-btn--secondary"
+            onClick={() => {
+              const next = { ...map };
+              delete next[name];
+              onChange(next);
+            }}
+            aria-label={`删除 ${title} ${name}`}
+          >
+            删除
+          </button>
+        </div>
+      ))}
+      <div className="usage-limit-input-row">
+        <input
+          type="text"
+          value={draftName}
+          onChange={(e) => setDraftName(e.target.value)}
+          placeholder={namePlaceholder}
+          className="usage-limit-input"
+          aria-label={`${title} 名称`}
+        />
+        <span className="usage-limit-currency">$</span>
+        <input
+          type="number"
+          step="0.5"
+          min="0"
+          value={draftLimit}
+          onChange={(e) => setDraftLimit(e.target.value)}
+          placeholder="每日上限"
+          className="usage-limit-input"
+          aria-label={`${title} 限额`}
+        />
+        <button type="button" className="sp-btn sp-btn--sm sp-btn--secondary" onClick={add}>
+          添加
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
@@ -217,6 +308,10 @@ export function UsageStats({ onClose }: UsageStatsProps) {
               <span className="usage-stat-label">输出 Tokens</span>
               <span className="usage-stat-value">{stats.totalOutputTokens.toLocaleString()}</span>
             </div>
+            <div className="usage-stat-card" data-testid="usage-reasoning-tokens">
+              <span className="usage-stat-label">推理 Tokens（含在输出内）</span>
+              <span className="usage-stat-value">{(stats.totalReasoningTokens ?? 0).toLocaleString()}</span>
+            </div>
             <div className="usage-stat-card">
               <span className="usage-stat-label">平均耗时</span>
               <span className="usage-stat-value">{formatDuration(stats.averageDuration)}</span>
@@ -295,6 +390,9 @@ export function UsageStats({ onClose }: UsageStatsProps) {
                 <div className="usage-record-meta">
                   <span>{formatTime(record.timestamp)}</span>
                   <span>{record.inputTokens}→{record.outputTokens} tokens</span>
+                  {record.reasoningTokens !== undefined && (
+                    <span>推理 {record.reasoningTokens.toLocaleString()}</span>
+                  )}
                   <span>{formatDuration(record.duration)}</span>
                   {record.toolCalls > 0 && <span className="usage-record-tools"><Wrench size={16} /> {record.toolCalls}</span>}
                 </div>
@@ -309,7 +407,8 @@ export function UsageStats({ onClose }: UsageStatsProps) {
         {activeTab === "limits" && limits && (
           <div className="usage-limits">
             <div className="usage-limits-hint">
-              默认全部不限。只有你显式填写限额后才会生效；每会话限额会停止 Agent 循环，每日/总额用于提示。
+              默认全部不限。填写的限额会在下一轮模型请求前检查；达到后当前 Agent 循环停止。
+              按模型/供应商的限额使用今日累计，名称支持 modelId 或 provider/modelId。
             </div>
 
             {/* Per-session limit */}
@@ -383,6 +482,23 @@ export function UsageStats({ onClose }: UsageStatsProps) {
               </div>
               <div className="usage-limit-note">所有时间的总费用上限，默认不限</div>
             </div>
+
+            <BudgetMapEditor
+              title="按模型每日限额"
+              hint="只限制指定模型（可填 modelId 或 provider/modelId）的今日累计费用。"
+              namePlaceholder="模型 ID"
+              value={limits.perModelDaily}
+              onChange={(perModelDaily) => setLimits({ ...limits, perModelDaily })}
+              testId="usage-model-daily-limits"
+            />
+            <BudgetMapEditor
+              title="按供应商每日限额"
+              hint="按 provider（如 aicodewith、deepseek）限制今日累计费用。"
+              namePlaceholder="供应商 ID"
+              value={limits.perProviderDaily}
+              onChange={(perProviderDaily) => setLimits({ ...limits, perProviderDaily })}
+              testId="usage-provider-daily-limits"
+            />
 
             {/* Usage progress bars */}
             <div className="usage-progress-block">

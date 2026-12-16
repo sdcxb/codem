@@ -1,6 +1,6 @@
-# Codem 项目文档集（2026-12-15 更新）
+# Codem 项目文档集（2026-12-16 更新）
 
-> **基线**：`master` @ 代码提交见 `git log -1`（v1.18.27 已发布）｜ 文档集提交见 `git log -1` ｜ 版本 **1.18.27**（2026-12-15 发布，GitHub `Latest`）
+> **基线**：`master` @ 代码提交见 `git log -1`（v1.18.28 已发布）｜ 文档集提交见 `git log -1` ｜ 版本 **1.18.28**（2026-12-16 发布，GitHub `Latest`）
 > **用途**：把「长期演进后散落在 170+ 份文档里的现状」重新收拢成一套**可交接、可核查、可分维度阅读**的文档。
 > **适用对象**：人类开发者、任何大模型 / Agent 平台、以及未来的维护会话。
 
@@ -12,11 +12,11 @@
 
 - 前端 `src/` 约 **41.6 万行**（其中 `src/test/` 约 17.7 万行），`App.tsx` 单文件 6432 行；
 - Rust 侧 `src-tauri/src` 约 **2.15 万行**，`lib.rs` 单文件 7883 行；
-- SQLite **40 张实表** + FTS + 审计表；Tauri **118 个命令注解**；
-- `src/core/` **61 个子域**，`src/components/` 160 个顶层组件 + 6 个子目录；
-- **1068 文件 / 10890 用例（10872 通过、18 跳过、0 失败；2026-12-15 实测）**（见 `09-CURRENT-STATE.md`）。
+- SQLite **46 张实表** + FTS + 审计表；Tauri **139 个命令注解**；
+- `src/core/` **64 个子域**，`src/components/` 160 个顶层组件 + 6 个子目录；
+- **1069 文件 / 10901 用例（10883 通过、18 跳过、0 失败；2026-12-16 实测）**（见 `09-CURRENT-STATE.md`）。
 
-旧文档的问题不是“少”，而是**多且互相矛盾**：`docs/PROJECT-GUIDE.md` 有 823 KB，仍以 1.16.305 的口径写“当前状态”；`AGENTS.md` 已更新到 1.18.27 的版本/测试数与文档指针，但详细状态仍以本套为准；`docs/GAP-LIST.md` 的版本记录停在 1.16.305；`docs/NEW-SESSION-START.md` 已于 2026-12-15 重写为短入口；`docs/HANDOVER-2026-10-17.md` 停在 1.16.329。新会话读旧文档仍可能拿到过期结论。
+旧文档的问题不是“少”，而是**多且互相矛盾**：`docs/PROJECT-GUIDE.md` 有 823 KB，仍以 1.16.305 的口径写“当前状态”；`AGENTS.md` 已更新到 1.18.28 的版本/测试数与文档指针，但详细状态仍以本套为准；`docs/GAP-LIST.md` 的版本记录停在 1.16.305；`docs/NEW-SESSION-START.md` 已于 2026-12-15 重写为短入口；`docs/HANDOVER-2026-10-17.md` 停在 1.16.329。新会话读旧文档仍可能拿到过期结论。
 
 这套文档的原则是：**一份文档只回答一类问题；所有“当前”结论都标日期与基线；代码/测试优先于文档**。
 
@@ -99,16 +99,16 @@
 
 ---
 
-## 4. 当前事实基线（2026-12-15）
+## 4. 当前事实基线（2026-12-16）
 
 | 项 | 值 | 怎么核 |
 |---|---|---|
-| 版本 | **1.18.27**（2026-12-15 发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` / `latest.json` |
-| 发布 | GitHub `Codem v1.18.27` = `Latest`（2026-12-15） | `gh release list --limit 1` |
-| HEAD | 以 `git log -1` 为准（v1.18.27 已发布） | `git rev-parse --short HEAD` |
-| 分支 | `master`；v1.18.27 已提交并推送 | `git status -sb` |
-| TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-13 实测 exit 0） |
-| 全量测试 | **1068 文件 / 10890 用例（10872 通过、18 跳过、0 失败；2026-12-15 实测）** | `npx vitest run`（2026-12-15 实测） |
+| 版本 | **1.18.28**（2026-12-16 发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` / `latest.json` |
+| 发布 | GitHub `Codem v1.18.28` = `Latest`（2026-12-16） | `gh release list --limit 1` |
+| HEAD | 以 `git log -1` 为准（v1.18.28 已发布） | `git rev-parse --short HEAD` |
+| 分支 | `master`；v1.18.28 已提交并推送 | `git status -sb` |
+| TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-16 实测 exit 0） |
+| 全量测试 | **1069 文件 / 10901 用例（10883 通过、18 跳过、0 失败；2026-12-16 实测）** | `npx vitest run`（2026-12-16 实测） |
 | 已知失败 | **0** | 见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node **24.19.0** / npm **11.17.0** / rustc **1.97.1** | `node -v` 等 |
 | 工作区 | 干净（仅 `.codem/` 运行时文件未跟踪） | `git status --porcelain` |

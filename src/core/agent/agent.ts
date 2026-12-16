@@ -362,7 +362,6 @@ Output ONLY the title, no quotes, no explanation.`,
         { tool: "*", action: "deny" },
       ],
       maxSteps: 1,
-      maxTokens: 50,
       modelSlot: "memory",
     });
 
@@ -380,7 +379,6 @@ Keep it under 200 words.`,
         { tool: "*", action: "deny" },
       ],
       maxSteps: 1,
-      maxTokens: 500,
       modelSlot: "memory",
     });
 

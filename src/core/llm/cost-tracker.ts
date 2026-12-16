@@ -4,6 +4,7 @@ import { getTelemetry } from "../telemetry/telemetry";
 import { reportPersistFailure } from "../storage/persist-failure";
 // R7：按天聚合（限额/统计）走**本地日**，与用户日历一致
 import { localDateString } from "../time/local-time";
+import { AICODEWITH_MODEL_COSTS } from "./aicodewith-prices";
 
 // ========== Cost Types ==========
 /**
@@ -31,12 +32,15 @@ export interface ModelCost {
   inputCostPer1k: number;
   outputCostPer1k: number;
   cacheCostPer1k?: number;
+  /** 写缓存单价（Anthropic 的 cache_creation；缺省按 input 单价） */
+  cacheWriteCostPer1k?: number;
   /** 分档费率：命中"输入总量 > inputTokensAbove"的**最高**档（请求级，不分段） */
   tiers?: Array<{
     inputTokensAbove: number;
     inputCostPer1k: number;
     outputCostPer1k: number;
     cacheCostPer1k?: number;
+    cacheWriteCostPer1k?: number;
   }>;
 }
 
@@ -55,7 +59,12 @@ export interface ModelCost {
 export function pickCostRates(
   costInfo: ModelCost,
   totalInputTokens: number,
-): { inputCostPer1k: number; outputCostPer1k: number; cacheCostPer1k?: number } {
+): {
+  inputCostPer1k: number;
+  outputCostPer1k: number;
+  cacheCostPer1k?: number;
+  cacheWriteCostPer1k?: number;
+} {
   if (!costInfo.tiers || costInfo.tiers.length === 0) return costInfo;
   const matched = [...costInfo.tiers]
     .sort((a, b) => b.inputTokensAbove - a.inputTokensAbove)
@@ -71,6 +80,8 @@ export interface UsageRecord {
   provider: string;
   inputTokens: number;
   outputTokens: number;
+  /** 单独上报的 reasoning/thinking token（已包含在 outputTokens 中） */
+  reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   /**
@@ -109,6 +120,8 @@ export interface SessionCost {
   totalCost: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  /** 单独上报的 reasoning/thinking token 累计（已包含在 totalOutputTokens 中） */
+  totalReasoningTokens: number;
   totalDuration: number;
   apiCalls: number;
   toolCalls: number;
@@ -131,6 +144,7 @@ export interface SessionCost {
     cost: number;
     inputTokens: number;
     outputTokens: number;
+    reasoningTokens?: number;
     calls: number;
     /** 该模型在本会话内的读缓存累计 */
     cacheReadTokens: number;
@@ -139,6 +153,18 @@ export interface SessionCost {
     /** 该模型是否有过上报缓存字段的调用 */
     cacheReported: boolean;
   }>;
+}
+
+export type BudgetScope = "perSession" | "perDay" | "total" | "perModelDaily" | "perProviderDaily";
+
+/** 当前已触发/越过的预算项；AgenticLoop 用它停止本轮，避免继续烧钱。 */
+export interface BudgetViolation {
+  scope: BudgetScope;
+  label: string;
+  spent: number;
+  limit: number;
+  model?: string;
+  provider?: string;
 }
 
 export interface CostTrackerConfig {
@@ -170,6 +196,10 @@ export interface CostTrackerConfig {
     perDay?: number | null;
     /** Maximum total cost（`null` = 不限） */
     total?: number | null;
+    /** 按模型的每日限额（key = modelId 或 `provider/modelId`；`null`/缺省 = 不限） */
+    perModelDaily?: Record<string, number | null>;
+    /** 按 provider 的每日限额（key = providerId；`null`/缺省 = 不限） */
+    perProviderDaily?: Record<string, number | null>;
   };
 }
 
@@ -182,10 +212,14 @@ const DEFAULT_CONFIG: CostTrackerConfig = {
     perSession: null,
     perDay: null,
     total: null,
+    perModelDaily: {},
+    perProviderDaily: {},
   },
 };
 
 // ========== Model Cost Database ==========
+// 通用模型的平费率表；AI Code With 的渠道参考价在 aicodewith-prices.ts，
+// 由 resolveCostInfo(provider=...) 优先解析（同名 Claude/Gemini 在不同渠道单价不同）。
 const MODEL_COSTS: Record<string, ModelCost> = {
   // OpenAI
   "gpt-4o": { modelId: "gpt-4o", provider: "openai", inputCostPer1k: 0.0025, outputCostPer1k: 0.01 },
@@ -232,6 +266,7 @@ function normalizeModelBreakdown(raw: unknown): SessionCost["modelBreakdown"] {
       cost: Number(value?.cost) || 0,
       inputTokens: Number(value?.inputTokens) || 0,
       outputTokens: Number(value?.outputTokens) || 0,
+      reasoningTokens: Number(value?.reasoningTokens) || 0,
       calls: Number(value?.calls) || 0,
       cacheReadTokens: Number(value?.cacheReadTokens) || 0,
       cacheWriteTokens: Number(value?.cacheWriteTokens) || 0,
@@ -247,6 +282,7 @@ function normalizeSessionCost(value: any, id: string): SessionCost {
     totalCost: Number(value?.totalCost) || 0,
     totalInputTokens: Number(value?.totalInputTokens) || 0,
     totalOutputTokens: Number(value?.totalOutputTokens) || 0,
+    totalReasoningTokens: Number(value?.totalReasoningTokens) || 0,
     totalDuration: Number(value?.totalDuration) || 0,
     apiCalls: Number(value?.apiCalls) || 0,
     toolCalls: Number(value?.toolCalls) || 0,
@@ -330,7 +366,7 @@ export class CostTracker {
     /** 普通对话不传（= chat）；压缩调用显式传 "compaction" */
     kind?: "chat" | "compaction";
   }): UsageRecord {
-    const cost = this.calculateCost(params.model, params.usage);
+    const cost = this.calculateCost(params.model, params.usage, params.provider);
 
     /**
      * 缓存桶落库：**只在 provider 真报了对应字段时才写键**（缺报 ≠ 0，
@@ -359,6 +395,9 @@ export class CostTracker {
       provider: params.provider,
       inputTokens: params.usage.promptTokens,
       outputTokens: params.usage.completionTokens,
+      ...(params.usage.reasoningTokens !== undefined
+        ? { reasoningTokens: params.usage.reasoningTokens }
+        : {}),
       ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
       ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
       cacheReported: reported,
@@ -371,7 +410,7 @@ export class CostTracker {
     };
 
     /** 第 184 波（G4）：表外模型必须**显式标记**，不许让 0 被读成「免费」 */
-    if (!this.isCostKnown(params.model)) {
+    if (!this.isCostKnown(params.model, params.provider)) {
       (record as UsageRecord & { costUnknown?: boolean }).costUnknown = true;
     }
 
@@ -413,15 +452,16 @@ export class CostTracker {
    * · 表外模型**仍然返回 0**（我们**不编价格**），但调用方必须用 `isCostKnown()`
    *   区分"真的是 0 成本"与"我们不知道价格" —— 见 `recordUsage` 里的 `costUnknown`。
    */
-  calculateCost(model: string, usage: TokenUsage): number {
-    const costInfo = this.resolveCostInfo(model);
+  calculateCost(model: string, usage: TokenUsage, provider?: string): number {
+    const costInfo = this.resolveCostInfo(model, provider);
     if (!costInfo) return 0;
 
     // 缓存计价：未命中输入按 inputCostPer1k，命中输入按 cacheCostPer1k
     // （DeepSeek 缓存命中输入显著更便宜——成本精确性对标 dsh billed input 口径）
     const cacheRead = usage.cacheReadTokens ?? usage.cacheHitTokens ?? 0;
+    const cacheWrite = usage.cacheWriteTokens ?? 0;
     const uncachedInput = Math.max(0, usage.promptTokens - cacheRead);
-    const totalInput = uncachedInput + cacheRead;
+    const totalInput = uncachedInput + cacheRead + cacheWrite;
 
     /**
      * 分档（请求级）：取**输入总量**满足的最高档。见 `pickCostRates` 的注释与判据。
@@ -429,16 +469,27 @@ export class CostTracker {
     const rates = pickCostRates(costInfo, totalInput);
 
     const cacheRate = rates.cacheCostPer1k ?? rates.inputCostPer1k;
+    const cacheWriteRate = rates.cacheWriteCostPer1k ?? rates.inputCostPer1k;
     const inputCost =
       (uncachedInput / 1000) * rates.inputCostPer1k +
-      (cacheRead / 1000) * cacheRate;
+      (cacheRead / 1000) * cacheRate +
+      (cacheWrite / 1000) * cacheWriteRate;
     const outputCost = (usage.completionTokens / 1000) * rates.outputCostPer1k;
 
     return inputCost + outputCost;
   }
 
-  /** 解析模型对应的计价率（含前缀匹配）；表外返回 null */
-  private resolveCostInfo(model: string): ModelCost | null {
+  /**
+   * 解析模型对应的计价率。
+   *
+   * 优先级：AI Code With 渠道参考价（按 provider 精确匹配）→ 通用模型价目表（精确/前缀）。
+   * 表外返回 null（未知 ≠ 免费）。
+   */
+  private resolveCostInfo(model: string, provider?: string): ModelCost | null {
+    if (provider === "aicodewith" || provider?.toLowerCase() === "aicodewith") {
+      const channelCost = AICODEWITH_MODEL_COSTS[model];
+      if (channelCost) return channelCost;
+    }
     const exact = MODEL_COSTS[model];
     if (exact) return exact;
     // Try prefix match for model variants (e.g. deepseek-chat -> deepseek-chat)
@@ -461,8 +512,8 @@ export class CostTracker {
    * 数字仍然是 0（我们不编价格），但"未知"这个事实必须**可被判据与界面读到**。
    * 见过的表外模型会记进 `uncostedModels`，供一次性提醒与诊断使用。
    */
-  isCostKnown(model: string): boolean {
-    const known = this.resolveCostInfo(model) !== null;
+  isCostKnown(model: string, provider?: string): boolean {
+    const known = this.resolveCostInfo(model, provider) !== null;
     if (!known && model) this.uncostedModels.add(model);
     return known;
   }
@@ -487,6 +538,7 @@ export class CostTracker {
         totalCost: 0,
         totalInputTokens: 0,
         totalOutputTokens: 0,
+        totalReasoningTokens: 0,
         totalDuration: 0,
         apiCalls: 0,
         toolCalls: 0,
@@ -502,6 +554,7 @@ export class CostTracker {
     sessionCost.totalCost += record.cost;
     sessionCost.totalInputTokens += record.inputTokens;
     sessionCost.totalOutputTokens += record.outputTokens;
+    sessionCost.totalReasoningTokens += record.reasoningTokens ?? 0;
     sessionCost.totalDuration += record.duration;
     sessionCost.apiCalls++;
     sessionCost.toolCalls += record.toolCalls;
@@ -521,6 +574,7 @@ export class CostTracker {
         cost: 0,
         inputTokens: 0,
         outputTokens: 0,
+        reasoningTokens: 0,
         calls: 0,
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
@@ -532,6 +586,7 @@ export class CostTracker {
     modelBreakdown.cost += record.cost;
     modelBreakdown.inputTokens += record.inputTokens;
     modelBreakdown.outputTokens += record.outputTokens;
+    modelBreakdown.reasoningTokens = (modelBreakdown.reasoningTokens ?? 0) + (record.reasoningTokens ?? 0);
     modelBreakdown.calls++;
     modelBreakdown.cacheReadTokens += record.cacheReadTokens ?? 0;
     modelBreakdown.cacheWriteTokens += record.cacheWriteTokens ?? 0;
@@ -540,32 +595,11 @@ export class CostTracker {
 
   /** Check cost limits */
   private checkLimits(record: UsageRecord) {
-    const { limits } = this.config;
-
-    if (limits.perSession) {
-      const sessionCost = this.sessionCosts.get(record.sessionId);
-      if (sessionCost && sessionCost.totalCost > limits.perSession) {
-        console.warn(`[CostTracker] Session cost limit exceeded: $${sessionCost.totalCost.toFixed(4)} > $${limits.perSession}`);
-      }
-    }
-
-    if (limits.perDay) {
-      // R7：**按天**的口径必须与用户日历一致（旧写法取 UTC 日 ⇒ 本地 00:00–08:00 的花费算进前一天）
-      const today = localDateString(new Date());
-      const dayCost = this.records
-        .filter((r) => localDateString(new Date(r.timestamp)) === today)
-        .reduce((sum, r) => sum + r.cost, 0);
-
-      if (dayCost > limits.perDay) {
-        console.warn(`[CostTracker] Daily cost limit exceeded: $${dayCost.toFixed(4)} > $${limits.perDay}`);
-      }
-    }
-
-    if (limits.total) {
-      const totalCost = this.records.reduce((sum, r) => sum + r.cost, 0);
-      if (totalCost > limits.total) {
-        console.warn(`[CostTracker] Total cost limit exceeded: $${totalCost.toFixed(4)} > $${limits.total}`);
-      }
+    const violation = this.getBudgetExceeded(record.sessionId, record.model, record.provider);
+    if (violation) {
+      console.warn(
+        `[CostTracker] ${violation.label} exceeded: $${violation.spent.toFixed(4)} >= $${violation.limit} (${violation.scope})`,
+      );
     }
   }
 
@@ -595,6 +629,71 @@ export class CostTracker {
     return this.records
       .filter((r) => localDateString(new Date(r.timestamp)) === today)
       .reduce((sum, r) => sum + r.cost, 0);
+  }
+
+  /** 今日某个模型的累计费用（按当前本地日历日；用于单模型每日预算） */
+  getTodayCostByModel(model: string): number {
+    const today = localDateString(new Date());
+    return this.records
+      .filter((r) => r.model === model && localDateString(new Date(r.timestamp)) === today)
+      .reduce((sum, r) => sum + r.cost, 0);
+  }
+
+  /** 今日某个 provider 的累计费用（用于按供应商每日预算） */
+  getTodayCostByProvider(provider: string): number {
+    const today = localDateString(new Date());
+    return this.records
+      .filter((r) => r.provider === provider && localDateString(new Date(r.timestamp)) === today)
+      .reduce((sum, r) => sum + r.cost, 0);
+  }
+
+  /**
+   * 返回**第一个**已达到的预算项（没有则 null）。
+   *
+   * 所有字段都是 `null`/0/缺省 = 不限。AgenticLoop 在每轮请求前调用，
+   * 避免继续发起新的调用；CostTracker 在落完账后也调用它写告警。
+   * `perModelDaily` 同时接受 `modelId` 与 `provider/modelId` 两种 key。
+   */
+  getBudgetExceeded(sessionId: string, model?: string, provider?: string): BudgetViolation | null {
+    const limits = this.config.limits;
+    const sessionCost = this.sessionCosts.get(sessionId)?.totalCost ?? 0;
+    const checks: BudgetViolation[] = [
+      { scope: "perSession", label: "每会话限额", spent: sessionCost, limit: limits.perSession ?? 0 },
+      { scope: "perDay", label: "每日限额", spent: this.getTodayCost(), limit: limits.perDay ?? 0 },
+      { scope: "total", label: "总限额", spent: this.getTotalCost(), limit: limits.total ?? 0 },
+    ];
+
+    const modelLimit = model
+      ? (limits.perModelDaily?.[model] ?? (provider ? limits.perModelDaily?.[`${provider}/${model}`] : undefined))
+      : undefined;
+    if (model && modelLimit) {
+      checks.push({
+        scope: "perModelDaily",
+        label: `模型每日限额（${model}）`,
+        spent: this.getTodayCostByModel(model),
+        limit: modelLimit,
+        model,
+        ...(provider ? { provider } : {}),
+      });
+    }
+
+    if (provider) {
+      const providerLimit = limits.perProviderDaily?.[provider];
+      if (providerLimit) {
+        checks.push({
+          scope: "perProviderDaily",
+          label: `供应商每日限额（${provider}）`,
+          spent: this.getTodayCostByProvider(provider),
+          limit: providerLimit,
+          provider,
+        });
+      }
+    }
+
+    for (const check of checks) {
+      if (check.limit > 0 && check.spent >= check.limit) return check;
+    }
+    return null;
   }
 
   /**
@@ -635,6 +734,7 @@ export class CostTracker {
     totalSessions: number;
     totalInputTokens: number;
     totalOutputTokens: number;
+    totalReasoningTokens: number;
     totalDuration: number;
     averageCostPerCall: number;
     averageDuration: number;
@@ -660,6 +760,11 @@ export class CostTracker {
     const totalSessions = new Set(this.records.map((r) => r.sessionId)).size;
     const totalInputTokens = this.records.reduce((sum, r) => sum + r.inputTokens, 0);
     const totalOutputTokens = this.records.reduce((sum, r) => sum + r.outputTokens, 0);
+    // 与 uncostedCalls / cache 桶同源：用不裁剪的会话累计，避免历史窗口裁掉推理 token。
+    const totalReasoningTokens = Array.from(this.sessionCosts.values()).reduce(
+      (sum, s) => sum + (Number(s.totalReasoningTokens) || 0),
+      0,
+    );
     const totalDuration = this.records.reduce((sum, r) => sum + r.duration, 0);
 
     /**
@@ -702,6 +807,7 @@ export class CostTracker {
       totalSessions,
       totalInputTokens,
       totalOutputTokens,
+      totalReasoningTokens,
       totalDuration,
       averageCostPerCall: this.records.length > 0 ? totalCost / this.records.length : 0,
       averageDuration: this.records.length > 0 ? totalDuration / this.records.length : 0,
@@ -802,4 +908,3 @@ export function getCostTracker(): CostTracker {
   }
   return instance;
 }
-

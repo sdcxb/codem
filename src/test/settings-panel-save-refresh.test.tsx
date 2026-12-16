@@ -234,4 +234,35 @@ describe("provider 卡片「保存并刷新模型」= 真保存 + 真刷新（�
       "刷新结果必须落进 codem-dynamic-models",
     ).toBe(true);
   });
+
+  it("MAX-OUT-1：最大输出 Tokens 默认留空；填写后保存落库，清空恢复“不限制”", async () => {
+    seedSettings();
+    render(createElement(SettingsPanel, { onClose: () => {} }));
+    await act(async () => {});
+
+    const input = screen.getByPlaceholderText("留空 = 不限制（默认）") as HTMLInputElement;
+    expect(input.value, "默认必须留空（不限制）").toBe("");
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "4096" } });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    });
+    await waitFor(() => expect(
+      getSettingJSON<{ maxTokens?: number }>(SETTINGS_KEY, {}).maxTokens,
+      "填写值必须落库",
+    ).toBe(4096));
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "" } });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    });
+    await waitFor(() => expect(
+      getSettingJSON<{ maxTokens?: number }>(SETTINGS_KEY, {}).maxTokens,
+      "清空后必须回到不限制",
+    ).toBeUndefined());
+  });
 });

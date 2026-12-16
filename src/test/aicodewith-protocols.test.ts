@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StreamEvent } from "../core/llm/types";
 import {
+  anthropicNativeMaxOutputTokens,
   classifyAICodeWithModel,
   streamAnthropic,
   streamGemini,
@@ -78,6 +79,10 @@ describe("AICODEWITH-4 Anthropic Messages", () => {
     expect((init.headers as Record<string, string>)["x-api-key"]).toBe("sk-acw-test");
     expect((init.headers as Record<string, string>)["anthropic-version"]).toBe("2023-06-01");
     const body = JSON.parse(String(init.body));
+    expect(
+      body.max_tokens,
+      "原生 Anthropic 省略 max_tokens 会默认 8192；已知模型改发模型自身的最大输出",
+    ).toBe(128000);
     /**
      * 提示缓存默认开（`codem-context-config.promptCache` 缺键 = true）⇒ system 从字符串
      * 变成「一个 text block + cache_control」的数组。断点位置与开关的判据在
@@ -93,6 +98,30 @@ describe("AICODEWITH-4 Anthropic Messages", () => {
     const toolEnd = events.find((e) => e.type === "tool_use_end") as any;
     expect(toolEnd).toMatchObject({ id: "tool_1", name: "read", input: { path: "a.txt" } });
     expect(events.at(-1)).toEqual({ type: "end", finishReason: "tool_use" });
+  });
+
+  it("Anthropic 原生协议：已知模型补模型最大输出，避免隐藏的 8192 默认上限", async () => {
+    expect(anthropicNativeMaxOutputTokens("claude-haiku-4-5-20251001")).toBe(64000);
+    expect(anthropicNativeMaxOutputTokens("claude-opus-5-5")).toBe(128000);
+    expect(anthropicNativeMaxOutputTokens("claude-unknown-future")).toBeUndefined();
+
+    const fetchMock = vi.fn(async () => sseResponse([
+      `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+      `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}`,
+      `event: message_stop\ndata: {"type":"message_stop"}`,
+    ]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await collect(streamAnthropic(
+      { apiKey: "sk-acw-test", baseUrl: "https://api.aicodewith.ai/v1" },
+      {
+        model: "claude-haiku-4-5-20251001",
+        messages: [{ id: "u", role: "user", content: "hi" }],
+      },
+    ));
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body));
+    expect(body.max_tokens, "Haiku 4.5 的 API 上限是 64000（不是协议默认 8192）").toBe(64000);
   });
 
   it("历史 assistant 的 OpenAI 形状 tool_calls 必须转成 tool_use（否则 tool_result 孤立，模型重发调用）", async () => {
@@ -169,10 +198,60 @@ describe("AICODEWITH-5 Gemini", () => {
     expect(url).toBe("https://api.aicodewith.ai/gemini_cli/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer sk-acw-test");
     const body = JSON.parse(String(init.body));
+    expect(body.generationConfig?.maxOutputTokens, "默认不限制输出：Gemini 请求不应带 maxOutputTokens").toBeUndefined();
     const geminiParts = body.contents.flatMap((c: any) => c.parts);
     expect(geminiParts.find((p: any) => p.functionResponse)?.functionResponse.name).toBe("read");
     expect(body.tools[0].functionDeclarations[0].name).toBe("read");
     expect(events.find((e) => e.type === "text_delta")?.text).toBe("你好");
     expect(events.find((e) => e.type === "tool_use_end")).toMatchObject({ name: "read", input: { path: "a.txt" } });
+  });
+
+  it("Gemini 4：网关忽略 systemInstruction，系统指令改内联进首条 user 内容", async () => {
+    const fetchMock = vi.fn(async () => sseResponse([
+      `data: {"candidates":[{"content":{"parts":[{"text":"好"}]},"finishReason":"STOP"}]}`,
+    ]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await collect(streamGemini(
+      { apiKey: "sk-acw-test", baseUrl: "https://api.aicodewith.ai/v1" },
+      {
+        model: "gemini-4-carbon",
+        messages: [
+          { id: "s", role: "system", content: "你是文档写作助手" },
+          { id: "u", role: "user", content: "写一篇产品说明" },
+        ],
+      },
+    ));
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body));
+    expect(body.systemInstruction, "Gemini 4 不再依赖被忽略的 systemInstruction").toBeUndefined();
+    const firstUserText = body.contents[0].parts.map((p: any) => p.text || "").join("\n");
+    expect(firstUserText).toContain("你是文档写作助手");
+    expect(firstUserText).toContain("写一篇产品说明");
+  });
+
+  it("Gemini usageMetadata：thoughts 计入输出并保留 reasoning / cache 桶", async () => {
+    const fetchMock = vi.fn(async () => sseResponse([
+      `data: {"candidates":[{"content":{"parts":[{"text":"好"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1518,"candidatesTokenCount":1054,"thoughtsTokenCount":49,"cachedContentTokenCount":500,"totalTokenCount":2621}}`,
+    ]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events = await collect(streamGemini(
+      { apiKey: "sk-acw-test", baseUrl: "https://api.aicodewith.ai/v1" },
+      {
+        model: "gemini-3-pro-preview",
+        messages: [{ id: "u", role: "user", content: "hi" }],
+      },
+    ));
+    const usage = events.find((e) => e.type === "usage") as any;
+    expect(usage.usage).toMatchObject({
+      promptTokens: 1518,
+      completionTokens: 1103,
+      totalTokens: 2621,
+      reasoningTokens: 49,
+      cacheReadTokens: 500,
+      cacheReported: true,
+    });
   });
 });

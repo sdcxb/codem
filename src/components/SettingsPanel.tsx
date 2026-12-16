@@ -12,6 +12,7 @@ import { getMiMoAuth } from "../core/auth/mimo";
 import type { LoginResult } from "../core/auth/mimo";
 import { useAppStore } from "../store";
 import { inferContextWindow } from "../core/llm/provider";
+import { normalizeMaxOutputTokens } from "../core/llm/model-output-limit";
 import {
   getSettingJSON,
   setSettingJSON,
@@ -166,6 +167,8 @@ interface Settings {
   model: string;
   /** 当前模型来源（同名模型可能来自多个 provider；选择时与 model 一起落库） */
   provider?: string;
+  /** 用户全局输出上限；留空 / 未配置 = 不限制（仅受模型自身能力限制） */
+  maxTokens?: number;
   fontSize: number;
   language: Language;
   providers: ProviderKey[];
@@ -414,6 +417,10 @@ export function SettingsPanel({
           // 推断失败就保持原值，用户重新选一次即可
         }
       }
+      // 旧设置里可能存了字符串或非法值；展示与落库都以正整数为准，留空 = 不限制。
+      const normalizedMaxTokens = normalizeMaxOutputTokens(parsed.maxTokens);
+      if (normalizedMaxTokens === undefined) delete parsed.maxTokens;
+      else parsed.maxTokens = normalizedMaxTokens;
       setSettings({ ...defaultSettings, ...parsed });
     }
 
@@ -523,6 +530,11 @@ export function SettingsPanel({
     }
     if (Array.isArray((fresh as { providers?: unknown }).providers) && !dirty.has("providers")) {
       merged.providers = (fresh as { providers: ProviderKey[] }).providers;
+    }
+    if (typeof (fresh as { maxTokens?: unknown }).maxTokens === "number" && !dirty.has("maxTokens")) {
+      const freshMaxTokens = normalizeMaxOutputTokens((fresh as { maxTokens?: unknown }).maxTokens);
+      if (freshMaxTokens === undefined) delete merged.maxTokens;
+      else merged.maxTokens = freshMaxTokens;
     }
     return merged;
   };
@@ -1795,6 +1807,35 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                   {lang === "zh" ? <span className="sp-row--gap-tight sp-row"><SettingsIcon size={16} /> 配置方案</span> : <span className="sp-row--gap-tight sp-row"><SettingsIcon size={16} /> Profiles</span>}
                 </button>
               </div>
+            </div>
+          </div>
+
+          <div className="setting-group">
+            <label>{lang === "zh" ? "最大输出 Tokens" : "Max output tokens"}</label>
+            <input
+              type="number"
+              min={1}
+              step={1}
+              className="sp-input"
+              value={settings.maxTokens ?? ""}
+              placeholder={lang === "zh" ? "留空 = 不限制（默认）" : "Empty = unlimited (default)"}
+              onChange={(e) => {
+                const raw = e.target.value;
+                dirtyLocalFields.current.add("maxTokens");
+                if (raw.trim() === "") {
+                  setSettings({ ...settings, maxTokens: undefined });
+                  return;
+                }
+                const next = Number(raw);
+                if (Number.isSafeInteger(next) && next > 0) {
+                  setSettings({ ...settings, maxTokens: next });
+                }
+              }}
+            />
+            <div className="sp-hint">
+              {lang === "zh"
+                ? "默认不限制，仅受模型自身能力限制；填写后作为未单独配置上限的智能体/调用方的输出上限。"
+                : "Unlimited by default (only the model's own limit). A value caps agents/callers that do not set their own output limit."}
             </div>
           </div>
 
@@ -4286,5 +4327,3 @@ function CodeGraphSettingsSection({ lang }: { lang: ReturnType<typeof useLang> }
     </div>
   );
 }
-
-

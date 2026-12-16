@@ -47,7 +47,6 @@ class SpawnInProcessManager {
           { role: 'user', content: task.config.message },
         ],
         model: task.config.model || 'mimo-auto',
-        maxTokens: task.config.maxTokens || 2048,
       })
 
       task.status = 'completed'

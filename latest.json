@@ -1,15 +1,15 @@
 {
-  "version": "1.18.27",
-  "notes": "完整会话导航轨道；5M 首次升级全程响应并显示进度；修复首次升级误报的失败横幅",
-  "pub_date": "2026-12-15T08:22:45Z",
+  "version": "1.18.28",
+  "notes": "模型输出上限默认不限制；AI Code With 费用口径与每日预算；Gemini 4 系统指令修复",
+  "pub_date": "2026-12-16T07:28:44Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2FiRDZHTnpuT1oza2tjellrQllhRDZqRW9QNVFONkV5SVVyYXplWEZtSVMxb0VaMW4xODY5ZVJGTDN3UjF6K1l2a0lQc3VScHVYZUZaeWl6RmZIVndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzIyOTYyCWZpbGU6Q29kZW1fMS4xOC4yN194NjQtc2V0dXAuZXhlClhEdkZOdnhCWkVPcHBYem5FRytlOFVPZkZpbENMa3RtOEdmNGQ2YjVvMy9JaFNxSmQ3eEF4bGtRZE00WEppRit6Mm5wMG9nT0tHWXRYcnBUbG45YUN3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.27/Codem_1.18.27_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2FmY2VPNmlqUEZFdFpYdDlrMXcxbXpOZCtmSjVsUmovcUtvZm82OEhMRU5iY1gzTVVUd0JmbW5CR2RyTEN2a2YyL3poVGxsWmJPU25xYWN6MHdRdUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDA2MTE2CWZpbGU6Q29kZW1fMS4xOC4yOF94NjQtc2V0dXAuZXhlCkxtMldNOFAyVGlTUG9XOTdaUXRhdXRaa2QzRXQvaWc3eXltTVg0T0ZKcnhudzF6MFBVSUJydzlxYUg5VVlmNUpZWUNwVUg4K1JMVTIrYWFmcWFhR0F3PT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.28/Codem_1.18.28_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2FiRDZHTnpuT1oza2tjellrQllhRDZqRW9QNVFONkV5SVVyYXplWEZtSVMxb0VaMW4xODY5ZVJGTDN3UjF6K1l2a0lQc3VScHVYZUZaeWl6RmZIVndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzIyOTYyCWZpbGU6Q29kZW1fMS4xOC4yN194NjQtc2V0dXAuZXhlClhEdkZOdnhCWkVPcHBYem5FRytlOFVPZkZpbENMa3RtOEdmNGQ2YjVvMy9JaFNxSmQ3eEF4bGtRZE00WEppRit6Mm5wMG9nT0tHWXRYcnBUbG45YUN3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.27/Codem_1.18.27_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2FmY2VPNmlqUEZFdFpYdDlrMXcxbXpOZCtmSjVsUmovcUtvZm82OEhMRU5iY1gzTVVUd0JmbW5CR2RyTEN2a2YyL3poVGxsWmJPU25xYWN6MHdRdUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDA2MTE2CWZpbGU6Q29kZW1fMS4xOC4yOF94NjQtc2V0dXAuZXhlCkxtMldNOFAyVGlTUG9XOTdaUXRhdXRaa2QzRXQvaWc3eXltTVg0T0ZKcnhudzF6MFBVSUJydzlxYUg5VVlmNUpZWUNwVUg4K1JMVTIrYWFmcWFhR0F3PT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.28/Codem_1.18.28_x64-setup.exe"
     }
   }
 }

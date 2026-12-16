@@ -118,6 +118,15 @@ export interface TokenUsage {
   cacheReported?: boolean;
   /** 未命中缓存的输入 token = promptTokens - cacheReadTokens（命中率分母） */
   uncachedInputTokens?: number;
+  /**
+   * provider 单独上报的 reasoning / thinking token。
+   *
+   * 与 `completionTokens` 的关系：**已包含在 completionTokens 里**，这里只是拆分展示与计价诊断，
+   * 绝不能再加一次（否则思考 token 会被重复计费）。Gemini 用 `thoughtsTokenCount` 上报；
+   * OpenAI / DeepSeek 的 `completion_tokens_details.reasoning_tokens`、Anthropic 的
+   * `output_tokens_details.thinking_tokens` 也按同一口径保留。
+   */
+  reasoningTokens?: number;
 }
 
 // ========== Message Types ==========

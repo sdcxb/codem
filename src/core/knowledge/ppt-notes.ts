@@ -53,7 +53,6 @@ export async function generateSpeakerNotes(
       { id: `user-${Date.now()}`, role: 'user', content: userPrompt },
     ],
     temperature: 0.7,
-    maxTokens: 800,
   };
 
   const response = await provider.complete(request);

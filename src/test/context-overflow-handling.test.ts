@@ -23,7 +23,7 @@ import {
   parseContextOverflowNumbers,
   describeContextOverflow,
 } from "../core/llm/provider-errors";
-import { resolveMaxOutputTokens, inferFamilyOutputLimit, HARD_OUTPUT_CEILING } from "../core/llm/model-output-limit";
+import { resolveMaxOutputTokens } from "../core/llm/model-output-limit";
 
 const ROOT = join(__dirname, "..", "..");
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
@@ -98,17 +98,9 @@ describe("上下文超限识别（第 69 波）", () => {
     expect(loop).toMatch(/lastIterationTextChars/);
   });
 
-  it("OFLOW-7: 带思考的模型拿不到「目录值」时，按**模型族**给合理上限（不再一律 8192）", () => {
-    // 事故里的模型 id 是 deepseek-flash（目录里只有 deepseek-v4-flash，查不到 → 以前落到 8192）
-    const r = resolveMaxOutputTokens({ modelId: "deepseek-flash" });
-    expect(r.source).toBe("family");
-    expect(r.maxTokens).toBe(HARD_OUTPUT_CEILING);
-    expect(r.note, "要说明为什么给这么大").toMatch(/DeepSeek|思考/);
-    // 推理系同样给足
-    expect(inferFamilyOutputLimit("deepseek-reasoner")?.maxTokens).toBe(HARD_OUTPUT_CEILING);
-    expect(inferFamilyOutputLimit("o3")?.maxTokens).toBe(HARD_OUTPUT_CEILING);
-    // 未知模型仍然走保守兜底
-    expect(inferFamilyOutputLimit("some-unknown-model")).toBeUndefined();
-    expect(resolveMaxOutputTokens({ modelId: "some-unknown-model" }).source).toBe("default");
+  it("OFLOW-7: 未配置上限时不再按模型族/目录自动塞 max_tokens", () => {
+    // 事故里的模型 id 是 deepseek-flash（目录里只有 deepseek-v4-flash）；现在一律不猜上限。
+    expect(resolveMaxOutputTokens({})).toEqual({ maxTokens: undefined, source: "unset" });
+    expect(resolveMaxOutputTokens({ explicit: 2048 })).toEqual({ maxTokens: 2048, source: "explicit" });
   });
 });
