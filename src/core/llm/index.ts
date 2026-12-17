@@ -56,6 +56,7 @@ import { createSubagentToolCallRecorder } from "../subagent/tool-call-recorder";
 import { SessionRecoveryService, getSessionRecoveryService } from "../recovery/recovery";
 import { resolveTeamIdForSession } from "../memory/team-memory";
 import { AgenticLoop, type LoopEvent } from "./agentic-loop";
+import { applyRequestImageBudget } from "./request-image-budget";
 import { describeTurnOutcome } from "./turn-outcome";
 import { CostTracker, getCostTracker } from "./cost-tracker";
 import * as MessageStorage from "../storage/message";
@@ -4020,11 +4021,12 @@ scope 只有两个取值，按这条事实**跨不跨对话**来判：
       role: "system" as const,
       content: systemPrompt,
     });
+    const budgetedForkMessages = applyRequestImageBudget(forkedMessages).messages;
 
     try {
       const response = await provider.complete({
         model: resolved.modelId,
-        messages: forkedMessages,
+        messages: budgetedForkMessages,
         temperature: options?.temperature ?? 0.3,
         stream: false,
         /*

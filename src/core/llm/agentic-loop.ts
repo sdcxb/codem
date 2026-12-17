@@ -50,6 +50,7 @@ import {
   type PermissionResult,
 } from "../permission/permission";
 import { getVisionProxy } from "./vision-proxy";
+import { applyRequestImageBudget } from "./request-image-budget";
 import { getSnapshotService } from "../snapshot/snapshot";
 import { debugLog, warnOnce } from "../debug";
 import { buildFamilyReminder } from "./task-keyword-search";
@@ -5424,7 +5425,21 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
           status: "connecting",
         } as any;
       }
-      const processedMessages = visionResult.messages;
+      /**
+       * Native-vision routes send image blocks verbatim, so a long conversation
+       * with many user images can replay a very large base64 body and hit the
+       * provider's 413 limit.  Apply a request-only budget after the vision
+       * proxy: non-vision routes have already turned images into text, while
+       * native-vision routes drop only the oldest images over budget.  Stored
+       * history and the UI remain unchanged.
+       */
+      const imageBudget = applyRequestImageBudget(visionResult.messages);
+      if (imageBudget.omittedImages > 0) {
+        console.warn(
+          `[AgenticLoop] Request image payload exceeded budget; omitted ${imageBudget.omittedImages} oldest image(s) from this request (history unchanged).`,
+        );
+      }
+      const processedMessages = imageBudget.messages;
 
       /**
        * 计划上下文**不再拼进 system 前缀**（第 ? 波：前缀缓存 / KV cache 稳定性）。
