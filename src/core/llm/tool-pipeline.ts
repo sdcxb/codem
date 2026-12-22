@@ -769,6 +769,22 @@ export function findOutOfWorkspacePath(
   if (workdir && !isWithinPath(workdirResolved)) return workdir;
 
   const candidates: string[] = [];
+  /*
+   * `present` 的路径不在 `path`/`command` 里，而是 `files: [{ path }]`。
+   * 它声明了 accessScope:"workspace"，所以沙箱也必须看到这些路径；
+   * 否则“read 工作区外文件会被拒、present 却能验证并展示工作区外文件”
+   * 会把同一条边界拆成两套。
+   */
+  if (Array.isArray(args.files)) {
+    for (const item of args.files) {
+      if (typeof item === "string") {
+        if (item.trim()) candidates.push(item.trim());
+      } else if (item && typeof item === "object") {
+        const path = (item as { path?: unknown }).path;
+        if (typeof path === "string" && path.trim()) candidates.push(path.trim());
+      }
+    }
+  }
   // 命令文本：bash 的 `command`、run_code 的 `code`、workflow 的 `script` —— 都可能是 shell
   for (const key of ["command", "code", "script"]) {
     const raw = args[key];

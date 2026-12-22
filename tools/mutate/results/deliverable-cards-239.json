@@ -1,0 +1,185 @@
+{
+  "wave": "deliverable-cards-239",
+  "description": "DSH 风格逐轮交付卡片（第 239 波）：present 工具注册/文件校验、成功与非成功的过滤、逐轮合并缓存刷新、超过 4 个折叠、MessageBubble 的回合结束门控、file-mentions 的 path 参数与 present 路径、沙箱扫描 files[].path —— 8 条变异",
+  "runAt": "2026-12-22T07:41:07.233Z",
+  "specFingerprint": "1d1f972daf2b198f7e6e43375db68de759d2401e",
+  "files": [
+    "src/core/llm/tools.ts",
+    "src/core/llm/tools/present.ts",
+    "src/utils/deliverables.ts",
+    "src/components/TurnDeliverables.tsx",
+    "src/components/MessageBubble.tsx",
+    "src/components/assistant-group-merge.ts",
+    "src/utils/file-mentions.ts",
+    "src/core/llm/tool-pipeline.ts"
+  ],
+  "tests": [
+    "src/test/present-tool.test.ts",
+    "src/test/turn-deliverables.test.tsx",
+    "src/test/chat-merge-cache.test.ts",
+    "src/test/file-mentions.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 present 工具没有注册",
+      "why": "PRESENT-2：没有注册入口，模型永远看不到 / 调不到交付工具",
+      "patches": [
+        {
+          "file": "src/core/llm/tools.ts",
+          "from": "  registry.register(createPresentTool());",
+          "to": "  void createPresentTool;"
+        }
+      ],
+      "tests": [
+        "src/test/present-tool.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 3454
+    },
+    {
+      "id": "MUT-2 present 不校验文件是否存在",
+      "why": "PRESENT-2：交付卡片只能指向真实存在的文件；缺失路径必须失败",
+      "patches": [
+        {
+          "file": "src/core/llm/tools/present.ts",
+          "from": "    if (!(await exists(absPath))) return `File not found: ${absPath}`;",
+          "to": "    if (false && !(await exists(absPath))) return `File not found: ${absPath}`;"
+        }
+      ],
+      "tests": [
+        "src/test/present-tool.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 3438
+    },
+    {
+      "id": "MUT-3 卡片数据把失败的 present 也算进去",
+      "why": "DELIVERABLE-DATA：只有成功工具结果才能生成卡片；失败结果绝不展示",
+      "patches": [
+        {
+          "file": "src/utils/deliverables.ts",
+          "from": "    if (toolName !== \"present\" || tc.status !== \"done\") continue;",
+          "to": "    if (toolName !== \"present\") continue;"
+        }
+      ],
+      "tests": [
+        "src/test/turn-deliverables.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2920
+    },
+    {
+      "id": "MUT-4 超过 4 个不折叠",
+      "why": "DELIVERABLE-CARD：DSH 卡片默认最多 4 个，多出的按需展开",
+      "patches": [
+        {
+          "file": "src/components/TurnDeliverables.tsx",
+          "from": "  const visible = expanded ? deliverables : deliverables.slice(0, MAX_VISIBLE);",
+          "to": "  const visible = deliverables;"
+        }
+      ],
+      "tests": [
+        "src/test/turn-deliverables.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2896
+    },
+    {
+      "id": "MUT-5 流式期间就展示卡片（DSH 语义变成过程中插入）",
+      "why": "DELIVERABLE-INTEGRATION：卡片在回合收尾出现，不在流式过程中提前插入",
+      "patches": [
+        {
+          "file": "src/components/MessageBubble.tsx",
+          "from": "      {turnSettled && deliverables.length > 0 && <TurnDeliverables deliverables={deliverables} />}",
+          "to": "      {deliverables.length > 0 && <TurnDeliverables deliverables={deliverables} />}"
+        }
+      ],
+      "tests": [
+        "src/test/turn-deliverables.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2878
+    },
+    {
+      "id": "MUT-6 合并缓存忽略 present 的 metadata 变化",
+      "why": "CHAT-MERGE：present 从 running→done 或说明更新时合并对象不换引用 ⇒ 卡片不出现/吃旧缓存",
+      "patches": [
+        {
+          "file": "src/components/assistant-group-merge.ts",
+          "from": "      presentSig += `|${tc.id}:${tc.status}:${JSON.stringify(tc.metadata?.deliverables ?? null)}`;",
+          "to": "      presentSig += \"\";"
+        }
+      ],
+      "tests": [
+        "src/test/chat-merge-cache.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 1990
+    },
+    {
+      "id": "MUT-7 文件提及又只认 file_path，忽略 Codem 的 path",
+      "why": "FILE-MENTIONS：Codem 自有工具的路径参数是 path；忽略它会让最终回答里的文件名不可点击",
+      "patches": [
+        {
+          "file": "src/utils/file-mentions.ts",
+          "from": "    for (const key of [\"path\", \"file_path\"] as const) {",
+          "to": "    for (const key of [\"file_path\"] as const) {"
+        }
+      ],
+      "tests": [
+        "src/test/file-mentions.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 1981
+    },
+    {
+      "id": "MUT-8 沙箱不扫描 present 的 files[].path",
+      "why": "PRESENT-3：present 声明了 workspace 边界，沙箱必须和 read/write 看同一份路径",
+      "patches": [
+        {
+          "file": "src/core/llm/tool-pipeline.ts",
+          "from": "  if (Array.isArray(args.files)) {",
+          "to": "  if (false && Array.isArray(args.files)) {"
+        }
+      ],
+      "tests": [
+        "src/test/present-tool.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 3568
+    }
+  ]
+}

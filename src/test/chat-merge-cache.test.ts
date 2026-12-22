@@ -66,4 +66,35 @@ describe("CHAT-MERGE：合并气泡引用稳定", () => {
     for (let i = 0; i < 400; i++) mergeAssistantGroup([msg("a1", `内容-${i}`)]);
     expect(mergeAssistantGroup([msg("a1", "最终")]).content).toContain("最终");
   });
+
+  it("present 的 metadata 更新 ⇒ 合并对象必须换新引用（交付卡片不能吃旧缓存）", () => {
+    const call = (description: string) => ({
+      id: "p1",
+      tool: "present",
+      args: {},
+      status: "done" as const,
+      metadata: {
+        deliverables: [
+          {
+            path: "C:\\repo\\out\\report.md",
+            name: "report.md",
+            relativePath: "out/report.md",
+            description,
+          },
+        ],
+      },
+    });
+    const group = (description: string) => [
+      msg("a1", "先说明"),
+      msg("a2", "最终回答", { toolCalls: [call(description)] } as Partial<Message>),
+    ];
+    const first = mergeAssistantGroup(group("旧说明"));
+    const cached = mergeAssistantGroup(group("旧说明"));
+    expect(cached).toBe(first);
+
+    const changed = mergeAssistantGroup(group("新说明"));
+    expect(changed).not.toBe(first);
+    const metadata = changed.toolCalls?.[0]?.metadata as any;
+    expect(metadata.deliverables[0].description).toBe("新说明");
+  });
 });

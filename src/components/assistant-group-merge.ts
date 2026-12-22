@@ -83,16 +83,26 @@ function groupKey(group: Message[]): string {
   let fileCount = 0;
   let reasoningChars = 0;
   let firstContentChars = 0;
+  let presentSig = "";
   for (let i = 0; i < group.length; i++) {
     const m = group[i];
     toolCount += m.toolCalls?.length ?? 0;
     fileCount += m.generatedFiles?.length ?? 0;
     reasoningChars += m.reasoning?.length ?? 0;
     if (i === 0) firstContentChars = m.content?.length ?? 0;
+    /**
+     * 交付卡片来自工具调用的 metadata，不走正文。即使成员正文/工具数/状态都没变，
+     * present 结果从 running 变 done、或说明被更新时，合并对象也必须换新引用；
+     * 否则缓存会把旧卡片继续挂在界面上（或一直不出现）。
+     */
+    for (const tc of m.toolCalls ?? []) {
+      if (tc.tool !== "present") continue;
+      presentSig += `|${tc.id}:${tc.status}:${JSON.stringify(tc.metadata?.deliverables ?? null)}`;
+    }
   }
   return (
     group.map((m) => m.id).join("|") +
-    `#${firstContentChars},${last.content?.length ?? 0},${last.status ?? ""},${toolCount},${fileCount},${reasoningChars}`
+    `#${firstContentChars},${last.content?.length ?? 0},${last.status ?? ""},${toolCount},${fileCount},${reasoningChars}${presentSig}`
   );
 }
 

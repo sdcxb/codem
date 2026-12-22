@@ -70,6 +70,8 @@ import type { ToolCallCardProps } from "./ToolCallCard";
 import { StatsLine } from "./StatsLine";
 import { TurnStatus } from "./TurnStatus";
 import { ReasoningRow } from "./ReasoningRow";
+import { TurnDeliverables } from "./TurnDeliverables";
+import { deliverablesFromToolCalls } from "../utils/deliverables";
 
 const DEFAULT_USER_CONFIG: UserConfig = {
   name: "",
@@ -445,8 +447,15 @@ function DesktopToolSection({ message, initialExpanded }: { message: MessageLike
   const lang = useLang();
   const [toolsExpanded] = useState(initialExpanded);
   const toolCalls = message.toolCalls ?? [];
+  /**
+   * 成功的 present 调用已经变成下面的交付卡片，不再重复显示为普通工具卡；
+   * 失败的 present 仍按工具错误展示，便于用户看到模型错在哪。
+   */
+  const deliverables = deliverablesFromToolCalls(toolCalls);
+  const visibleToolCalls = toolCalls.filter((tc) => !(tc.tool === "present" && tc.status === "done"));
+  const turnSettled = message.status !== "streaming" && message.status !== "pending";
   // B9: Detect note operation tools for prominent display
-  const noteOps = toolCalls.filter(tc =>
+  const noteOps = visibleToolCalls.filter(tc =>
     ['create_note', 'edit_note', 'link_notes', 'delete_note'].includes(tc.tool)
   );
   const hasNoteOps = noteOps.length > 0;
@@ -504,36 +513,39 @@ function DesktopToolSection({ message, initialExpanded }: { message: MessageLike
         </div>
       )}
       {/* SlotBridge 消费 conversation.node.tool slot — fallback 到 ToolCallGroup */}
-      <SlotBridge
-        name="conversation.node.tool"
-        fallback={ToolCallGroup}
-        items={toolCalls.map((tc): ToolCallCardProps => {
-          // 支持新旧工具名
-          const isSubagent = tc.tool === "spawn_subagent" || tc.tool === "subagent";
-          let agentName = isSubagent ? (tc.args?.name || tc.args?.description) as string : null;
-          if (!agentName && isSubagent && tc.result && tc.result.length < 200_000) {
-            const nameMatch = tc.result.match(/(?:子智能体|Sub-agent|后台子智能体)\s*([^\.\s,]+)/);
-            if (nameMatch) agentName = nameMatch[1];
-          }
-          const displayName = isSubagent
-            ? `${agentName || (getLang() === "zh" ? "子智能体" : "Sub-agent")}`
-            : tc.tool;
-          const rawSummary = tc.args
-            ? (tc.args.query || tc.args.file || tc.args.path || tc.args.title || tc.args.command || tc.args.prompt || tc.args.description || "")
-            : "";
-          return {
-            toolName: displayName,
-            toolArgs: tc.args ? JSON.stringify(tc.args, null, 2) : undefined,
-            toolResult: toolResultForDisplay(tc.result),
-            status: tc.status as "running" | "done" | "error",
-            duration: (tc.metadata as any)?.duration,
-            argsSummary: typeof rawSummary === "string" && rawSummary ? rawSummary : undefined,
-            metadata: tc.metadata as Record<string, any> | undefined,
-          };
-        })}
-        title={`${toolCalls.length} ${S.bubble.toolCalls[lang]}`}
-        defaultExpanded={toolsExpanded}
-      />
+      {visibleToolCalls.length > 0 && (
+        <SlotBridge
+          name="conversation.node.tool"
+          fallback={ToolCallGroup}
+          items={visibleToolCalls.map((tc): ToolCallCardProps => {
+            // 支持新旧工具名
+            const isSubagent = tc.tool === "spawn_subagent" || tc.tool === "subagent";
+            let agentName = isSubagent ? (tc.args?.name || tc.args?.description) as string : null;
+            if (!agentName && isSubagent && tc.result && tc.result.length < 200_000) {
+              const nameMatch = tc.result.match(/(?:子智能体|Sub-agent|后台子智能体)\s*([^\.\s,]+)/);
+              if (nameMatch) agentName = nameMatch[1];
+            }
+            const displayName = isSubagent
+              ? `${agentName || (getLang() === "zh" ? "子智能体" : "Sub-agent")}`
+              : tc.tool;
+            const rawSummary = tc.args
+              ? (tc.args.query || tc.args.file || tc.args.path || tc.args.title || tc.args.command || tc.args.prompt || tc.args.description || "")
+              : "";
+            return {
+              toolName: displayName,
+              toolArgs: tc.args ? JSON.stringify(tc.args, null, 2) : undefined,
+              toolResult: toolResultForDisplay(tc.result),
+              status: tc.status as "running" | "done" | "error",
+              duration: (tc.metadata as any)?.duration,
+              argsSummary: typeof rawSummary === "string" && rawSummary ? rawSummary : undefined,
+              metadata: tc.metadata as Record<string, any> | undefined,
+            };
+          })}
+          title={`${visibleToolCalls.length} ${S.bubble.toolCalls[lang]}`}
+          defaultExpanded={toolsExpanded}
+        />
+      )}
+      {turnSettled && deliverables.length > 0 && <TurnDeliverables deliverables={deliverables} />}
       {/* Subagent status polling — 支持 spawn_subagent (旧) 和 subagent (新) */}
       <div className="subagent-status-row">
       {toolCalls.filter(tc => {
@@ -756,4 +768,3 @@ export const MessageBubble = memo(function MessageBubble(props: MessageBubblePro
 });
 
 export type { MessageBubbleProps };
-

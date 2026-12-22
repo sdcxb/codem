@@ -69,7 +69,13 @@ import {
  * 2026-11-06：C06 的 `doc_ledger` 从常驻改为 defer（871 字符；它只在读写文档的
  * 任务里有动作可做，覆盖摘要已由尾部注入免费给出），常驻读数 30,939 → 30,067。
  */
-const TOOL_SCHEMA_CHAR_BUDGET = 31_000;
+/*
+ * 2026-12-22：新增常驻 `present`（交付卡片，1,061 字符）。
+ * 它是跨任务的最终输出入口；降级为 defer 会让模型交付前多一轮 tool_search，
+ * 因此常驻预算只上调这一项的成本：31,000 → 32,000；总预算 48,000 → 48,500。
+ * 后续新增工具仍应优先 defer / 压缩，不得把这个上调当成放行口子。
+ */
+const TOOL_SCHEMA_CHAR_BUDGET = 32_000;
 
 /** 技能描述总字符预算（2026-10-29 实测 2,068，留出再加两三个技能的余量） */
 const SKILL_CATALOG_CHAR_BUDGET = 3_000;
@@ -107,7 +113,7 @@ const DYNAMIC_TOOL_CHAR_BUDGET = 19_000;
  * 2026-10-29 实测 44,167；2026-11-06 修正口径后实测 45,841（预算仍为 48,000，
  * 没有上调 —— 先按 defer / 文案 / hint 压缩消化新增成本）。
  */
-const TOTAL_TOOL_CHAR_BUDGET = 48_000;
+const TOTAL_TOOL_CHAR_BUDGET = 48_500;
 
 const REPO_SKILLS_DIR = path.join(__dirname, "..", "core", "skills");
 

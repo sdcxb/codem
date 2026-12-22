@@ -183,6 +183,7 @@ import { createGeneratePPTTool } from "./tools/generate-ppt";
 import { createClarificationTool } from "./tools/ask-clarification";
 import { createFactCheckTool } from "./tools/fact-check";
 import { createShowTodoTool } from "./tools/show-todo";
+import { createPresentTool } from "./tools/present";
 // D-MCP: Playwright + Figma + GitHub MCP tools
 
 // S0-3: Seam-aware file reading helper
@@ -2612,6 +2613,7 @@ export function createDefaultToolRegistry(ctx?: Context, options?: DefaultToolRe
   registry.register(createWriteFileTool());
   registry.register(createEditFileTool());
   registry.register(createMultiEditTool());
+  registry.register(createPresentTool());
   registry.register(createGlobTool());
   registry.register(createGrepTool());
   registry.register(deferIfBig(createTTSTool()));
