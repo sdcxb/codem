@@ -1,7 +1,7 @@
 # AGENTS.md —— 快速操作规程（**当前文档集：`docs/project-guide/README.md`**）
 
 > ★★ **2026-10-26 起，先读 `docs/project-guide/00-AGENT-HANDBOOK.md`** ✓ —— 这是给任何 AI / Agent 平台的接手手册（开工清单 / 硬规则 / 基线 / 坑 / 任务路由）。
-> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.29**。
+> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.30**（本地构建候选，未发布）。
 >
 > ★★ 旧入口（仍可参考）：**先读 `docs/PROJECT-GUIDE.md` 开头的「从这里开始」一节** ✓ —— 那是本项目的**历史核心文档**，
 
@@ -17,9 +17,9 @@
 （所以仓库里**大量中文注释在解释"为什么"** ✓ —— 改动前先读注释，很多坑已经写在那里了 ✓）。
 
 - 仓库：`github.com/sdcxb/codem`（主分支 `master`）
-- 当前版本：**1.18.29**（AI Code With 请求级图片预算；修复长会话多图触发的 413）
+- 当前版本：**1.18.30**（本地构建候选，未发布；压缩循环/沙箱误报/目标规划超时 + DSH 风格逐轮交付卡片）
 - 1.18.24–1.18.29 包含：会话显示视图切换事实落库；存储错误静默聚合；5M 首次升级优化；右侧导航圆点修复与完整会话导航轨道；模型输出上限根治；Gemini 用量/费用、Gemini 4 系统指令与按模型/供应商每日预算；AI Code With 请求级图片预算。
-- 测试规模：**1070 个测试文件 / 10906 个用例**（10888 通过 / 18 skipped / 0 失败，见 `docs/project-guide/09-CURRENT-STATE.md`），`tsc` 零错误；Rust codem-db 295 passed / 1 ignored
+- 测试规模：**1074 个测试文件 / 10934 个用例**（10916 通过 / 18 skipped / 0 失败，见 `docs/project-guide/09-CURRENT-STATE.md`），`tsc` 零错误；Rust codem-db 295 passed / 1 ignored
   （个别计时敏感用例在全量并行满载下偶发抖动，单独跑必过 ⇒ 先单跑确认，别急着改代码 ✗）
 
 ## 1. 先读哪几个文件（按这个顺序）
@@ -48,7 +48,7 @@ src/core/environment/ 工作区变更追踪（file-change-tracker.ts）
 src/core/prompt/      系统提示词与外置模板
 src/core/knowledge/   知识与动画类小工具（字体/嵌入/PPT 生成等）
 src/components/       React 界面组件（含技能管理、设置面板、任务中心等）
-src/test/             1070 个测试文件（判据都写在这里）
+src/test/             1074 个测试文件（判据都写在这里）
 tools/eval/           评测口径（配对报告、去重）
 tools/audit/          结构审计（上报点分诊、可达性门禁等）
 .preview-shot/        评测脚手架与运行产物（**已被 .gitignore 忽略**，不进仓库）
@@ -60,7 +60,7 @@ docs/releases/        1.0 前 26 版发布说明（留档）
 ```powershell
 # 开发 / 检查 / 测试
 npx tsc --noEmit                        # 类型检查（必须 0 错误）
-npx vitest run                          # 全量测试（约 2.7 分钟；1070 文件 / 10906 用例）
+npx vitest run                          # 全量测试（约 2.7 分钟；1074 文件 / 10934 用例）
 npx vitest run src/test/<某个>.test.ts  # 单跑一个判据文件
 
 # 结构审计（动过上报点/新增未接线文件后要跑）
@@ -196,4 +196,3 @@ node .preview-shot\_gate-evidence.mjs                                  # 收尾�
   用 grep 检索关键词即可 ✓，不要通读 ✗。
 - **历史版本说明**：`docs/releases/<tag>.md`（1.0 前 26 版 ✓，与 GitHub Releases 同步 ✓）。
 - **改完就走完流程**：`tsc` 0 ✓ → 相关判据 + 全量测试 ✓ → 需要时真机验证（构建 + 静默安装 + 取日志）✓ → 提交推送 ✓。
-
