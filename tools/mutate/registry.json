@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "dark-restraint-238": "默认暗色皮肤克制配色：停止键从整块状态红改为中性深色面（悬停才露危险边界）；文档索引失败胶囊从中性胶囊 + 红点，不再铺粉色描边/文字",
     "compaction-loop-237": "压缩死循环与误判回归：GPT-6 动态窗口推断 400k 并升级旧 128k 缓存；单用户长 turn 的轮次保底受 token 预算约束；marker 写压缩发生时间且旧 marker 显式排除；沙箱按 shell token 与 workdir 解析（代码字符串里的 `..` 不误报、真实 `../` 逃逸仍拦）；目标深规划改流式聚合且恢复 8192 上限；水位 UNKNOWN 不再当 0%、已精简提示条收成一行",
     "batch-prune-log-only-232": "批次修剪**只进日志**（用户 2026-10-17 明确要求「不再报了这个提示了」）：`pruneBatches()` 丢弃撤销凭据后原来会 `reportAdvisory(\"memory.batchesPruned\", …)` 弹「部分批次不能再整批撤销」，但凭据**已经丢了**、用户没有可介入的动作 ⇒ 按 AGENTS §4 口径只进日志（`console.warn` 保留，文案仍是「这些批次里的条目仍然在，但不能再整批撤销」）。连带收口：`batchPruneAdvisoryAt` 字段删除、`BATCH_PRUNE_ADVISORY_INTERVAL_MS` 改名 `PRUNE_ADVISORY_INTERVAL_MS`（只剩拒绝记录那条 advisory 用），上报点登记表同步删条目（268 → 267）。判据 MA-24 改写（不是删掉）成**两向**：加回 advisory ⇒ 红；删掉那行 console.warn ⇒ 红",
     "demoted-signal-merge-leak-231": "独立审计三条（全部带判据 + 变异自证）：A1 降级要有可见信号 —— 待批准积压撞上限后候选被降级为对话级直接生效，此前用户侧一个字的提示都没有（代价只写在 pending-backlog.ts 注释里）⇒ 写入路径在条目上留 demotedFrom（原作用域），面板在「待批准」标题旁显示可点开的「本会话已自动降级 N 条（查看）」，点开列出标题/时间/原作用域并明写「已进入本会话上下文」；N 只走引擎 listBacklogDemotedForSession（只认 demotedFrom，不是 pending 数、也不是界面自己扫库）；待批准为空时信号也要独立出现。A2 合并取组内最严作用域 —— 旧写法 {...bodyOwner} 让同批合并条继承「正文最长」那条的 scope，一条 project + 一条 conversation 合并后可能变成对话级直接生效（合并把审批绕过去，无日志无上限）⇒ 改为 project > conversation 取最严，并把提升写进 merges[].scopePromoted、日志写「因合并提升为 project」。A3 只读副本复制失败不漏临时目录 —— 旧写法把 cleanup/记账放在复制循环之后，copyFileSync 一抛就漏一个 %TEMP%/codem-ro-db-*（审计实测漏过 jhxC72）⇒ 先记账再复制、catch 里当场清理后原样重抛；判据用可注入的 tmpRoot 在沙箱里断言零残留",
@@ -68,6 +69,7 @@
     "context-invariants-236": "第 236 波·不变量与 notes/memory：D3 自动 switch 不得调用 handoff_to_new_session；手动压缩 marker 拼 notes；混合检索语义权重。3 条变异（switch 调移交工具 / notes 置空 / 权重归零）"
   },
   "waves": [
+    "dark-restraint-238",
     "compaction-loop-237",
     "context-invariants-236",
     "context-p0-handoff-236",

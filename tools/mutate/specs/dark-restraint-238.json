@@ -1,0 +1,31 @@
+{
+  "description": "默认暗色皮肤克制配色：停止键改中性深色面（悬停才露危险边界）、文档索引失败胶囊改中性胶囊 + 红点，不再用高饱和粉红整块/描边 —— 2 条变异",
+  "mutations": [
+    {
+      "id": "MUT-1 停止键又整块使用状态红",
+      "why": "DARK-RESTRAINT-1：深色下 --error 作为整块按钮底是高饱和粉红，停止不是错误",
+      "patches": [
+        {
+          "file": "src/styles.css",
+          "from": ":root[data-theme=\"dark\"]:not([data-skin]) .cancel-btn {\n  background: var(--bg-tertiary) !important;",
+          "to": ":root[data-theme=\"dark\"]:not([data-skin]) .cancel-btn {\n  background: var(--error) !important;"
+        }
+      ],
+      "tests": ["src/test/dark-default-restraint.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 失败胶囊又用粉色 error-content 文字",
+      "why": "DARK-RESTRAINT-2：默认暗色下失败胶囊改成中性文字 + 红点，不再铺粉色描边/字",
+      "patches": [
+        {
+          "file": "src/styles.css",
+          "from": ":root[data-theme=\"dark\"]:not([data-skin]) .doc-index-chip.doc-index-bad {\n  color: var(--text-secondary);",
+          "to": ":root[data-theme=\"dark\"]:not([data-skin]) .doc-index-chip.doc-index-bad {\n  color: var(--error-content);"
+        }
+      ],
+      "tests": ["src/test/dark-default-restraint.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

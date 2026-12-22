@@ -3806,6 +3806,25 @@ display: block;
   background: var(--error-hover) !important;
 }
 
+/*
+ * 默认暗色皮肤：停止键不要用实心状态红。
+ *
+ * 状态红（#f85149）作为一整块按钮底在深色画布上会变成很抢眼的粉色块；
+ * 停止不是“错误”，用中性深色按钮 + 白色方块更克制，悬停才露出少量危险边界。
+ * 只作用默认皮肤（data-skin 缺失）；Hub / Dream 自带配色不在这里覆盖。
+ */
+:root[data-theme="dark"]:not([data-skin]) .cancel-btn {
+  background: var(--bg-tertiary) !important;
+  color: var(--text-primary) !important;
+  box-shadow: inset 0 0 0 1px var(--border-primary);
+}
+
+:root[data-theme="dark"]:not([data-skin]) .cancel-btn:is(:hover, :focus-visible) {
+  background: var(--bg-hover) !important;
+  color: var(--text-primary) !important;
+  box-shadow: inset 0 0 0 1px var(--error-border);
+}
+
 /* ========== Attachments ========== */
 .pending-attachments {
   display: flex;
@@ -3860,6 +3879,28 @@ display: block;
 .doc-index-chip.doc-index-bad {
   color: var(--error-content);
   border-color: currentColor;
+}
+
+/*
+ * 默认暗色皮肤：失败胶囊不要做成粉色描边 + 粉色字。
+ * 改为中性胶囊 + 一个红色状态点，文字保持普通次色；这样仍是可辨认的失败状态，
+ * 但不会在输入框上方形成一块高饱和提示。只覆盖默认暗色皮肤。
+ */
+:root[data-theme="dark"]:not([data-skin]) .doc-index-chip.doc-index-bad {
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border-color: var(--border-primary);
+}
+
+:root[data-theme="dark"]:not([data-skin]) .doc-index-chip.doc-index-bad::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--error);
+  vertical-align: 0.05em;
 }
 
 .doc-index-cancel {
