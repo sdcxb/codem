@@ -2576,6 +2576,18 @@ return loop.hasPendingGuidance();
           if (!m.contextWindow) {
             m.contextWindow = inferContextWindow(m.id);
             migrated = true;
+          } else if (m.contextWindow === 128000) {
+            /*
+             * 旧版本把未登记的 GPT-6 / DeepSeek / Gemini 等动态模型一律写成了
+             * 128k（旧 fallback）。仅“缺失”才回填的迁移永远修不到它们；
+             * 这里把仍然是旧 128k 兜底的缓存按当前推断升级，避免用户必须
+             * 重新刷新模型列表才不再过早压缩。
+             */
+            const inferred = inferContextWindow(m.id);
+            if (inferred !== 128000) {
+              m.contextWindow = inferred;
+              migrated = true;
+            }
           }
         }
         const provider = this.providers.get(providerId);

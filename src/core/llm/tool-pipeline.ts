@@ -694,10 +694,10 @@ export function findOutOfWorkspacePath(
   if (!cwd) return null;
   const sep = cwd.includes("/") && !cwd.includes("\\") ? "/" : "\\";
 
-  /** 把相对路径按 cwd 解析并折叠 `..` / `.`（文本层，不碰文件系统） */
-  const resolveAgainstCwd = (p: string): string => {
+  /** 把相对路径按 base 解析并折叠 `..` / `.`（文本层，不碰文件系统） */
+  const resolveAgainst = (p: string, basePath: string): string => {
     const normalized = p.replace(/\\/g, "/");
-    const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    const base = basePath.replace(/\\/g, "/").replace(/\/+$/, "");
     const parts = `${base}/${normalized.replace(/^\/+/, "")}`.split("/");
     const out: string[] = [];
     for (const part of parts) {
@@ -710,8 +710,65 @@ export function findOutOfWorkspacePath(
     return /^[A-Za-z]:/.test(joined) ? joined : joined;
   };
 
+  const isAbsoluteFsPath = (p: string): boolean =>
+    /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\") || p.startsWith("/");
+
+  const isWithinPath = (resolved: string): boolean => {
+    let within = false;
+    try {
+      within = isWithin(resolved, cwd) || isWithin(resolved.replace(/\//g, sep), cwd);
+    } catch {
+      // 判定器抛错 ⇒ 当作"拦不住"，放行（不因为沙箱自身的问题挡住正常调用）
+      within = true;
+    }
+    return within;
+  };
+
+  /**
+   * 只把**真正的 shell 参数**当路径候选。
+   *
+   * 旧实现用一条正则扫整个命令文本里任意含 `..` 的子串，导致：
+   * `node -e '...!r.path.includes("..")...'` 里的字符串字面量 `".."` 被当成
+   * 相对路径 ⇒ 按项目根解析成 `C:\` ⇒ 误报成沙箱逃逸（真机复现）。
+   * 引号里的整段脚本必须保持成一个 token；只有 token 本身是 `..` 或
+   * 含路径分隔符的 `..` 段时才继续判断。`HEAD..main` 这类 git 区间不命中。
+   */
+  const shellTokens = (text: string): string[] => {
+    const tokens: string[] = [];
+    let current = "";
+    let quote: "'" | '"' | null = null;
+    const flush = () => {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+    };
+    for (const ch of text) {
+      if (quote) {
+        if (ch === quote) quote = null;
+        else current += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (/\s|[;|&<>]/.test(ch)) {
+        flush();
+        continue;
+      }
+      current += ch;
+    }
+    flush();
+    return tokens;
+  };
+  const workdir = typeof args.workdir === "string" ? args.workdir.trim() : "";
+  const workdirResolved = workdir
+    ? (isAbsoluteFsPath(workdir) ? workdir : resolveAgainst(workdir, cwd))
+    : cwd;
+  if (workdir && !isWithinPath(workdirResolved)) return workdir;
+
   const candidates: string[] = [];
-  if (typeof args.workdir === "string" && args.workdir.trim()) candidates.push(args.workdir.trim());
   // 命令文本：bash 的 `command`、run_code 的 `code`、workflow 的 `script` —— 都可能是 shell
   for (const key of ["command", "code", "script"]) {
     const raw = args[key];
@@ -729,26 +786,29 @@ export function findOutOfWorkspacePath(
     for (const m of text.match(/(?:^|[\s"'=])(\/(?:tmp|etc|home|usr|var|dev|proc|sys|root|opt|mnt|media|srv|bin|sbin|lib|boot)\b[^\s;|&<>,"']*)/g) ?? []) {
       candidates.push(m.replace(/^[^\/]*/, "").replace(/[.,;:]+$/, ""));
     }
-    // 3) 含 `..` 的相对路径。
-    //
-    // ⚠️ **裸 `..` 也算候选**（真机实测抓到的漏洞）：第一版要求 token 里带 `/` 或 `\` 才当路径，
-    // 于是 `Get-ChildItem ..`（一条就能列出父目录 = 隔壁主仓库）**一路放行**。
-    // 不做正则会误报吗：`HEAD..main` 这类 git 区间会解析成"工作区内的相对名" ⇒ 仍然放行。
-    for (const m of text.match(/[^\s"'`;|&)<>,]*\.\.[^\s"'`;|&)<>,]*/g) ?? []) candidates.push(m);
+    // 3) 相对路径里的 `..` token（含裸 `..`）。必须按 shell token 判断：
+    //    `node -e 'includes("..")'` 的 `..` 在脚本字符串里，不是路径。
+    //    workdir 是子目录时，相对路径要按它解析，不能一律按项目根。
+    for (const token of shellTokens(text)) {
+      if (token === "..") candidates.push(token);
+      /*
+       * 脚本参数（如 `node -e '...'`）里可能夹着真实路径字面量：从代码 token
+       * 中只抽「带分隔符的 .. 相对路径」片段，避免把裸 `".."` 字符串或 spread
+       * 的 `...` 当路径；真实逃逸（`../../outside`）仍会抽出来拦截。
+      */
+      for (const embedded of token.match(/[^\s"'`;|&<>()=,]*\.\.[\\/][^\s"'`;|&<>()=,]*/g) ?? []) {
+        candidates.push(embedded);
+      }
+    }
   }
 
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const absolute = /^[A-Za-z]:[\\/]/.test(candidate) || candidate.startsWith("\\\\") || candidate.startsWith("/");
-    const resolved = absolute ? candidate.replace(/\\/g, "/") : resolveAgainstCwd(candidate);
-    let within = false;
-    try {
-      within = isWithin(resolved, cwd) || isWithin(resolved.replace(/\//g, sep), cwd);
-    } catch {
-      // 判定器抛错 ⇒ 当作"拦不住"，放行（不因为沙箱自身的问题挡住正常调用）
-      within = true;
-    }
-    if (!within) return candidate;
+    const absolute = isAbsoluteFsPath(candidate);
+    const resolved = absolute
+      ? candidate.replace(/\\/g, "/")
+      : resolveAgainst(candidate, workdirResolved);
+    if (!isWithinPath(resolved)) return candidate;
   }
   return null;
 }

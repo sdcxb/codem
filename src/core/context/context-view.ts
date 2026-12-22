@@ -227,11 +227,19 @@ export function contextCutoffExclusions(
   for (let i = 0; i < messages.length; i += 1) order.set(messages[i].id, i);
   const cutoffIndex = order.get(cutoffMessageId);
   if (cutoffIndex === undefined) return [];
-  const out: string[] = [];
-  for (const m of messagesToRemove) {
-    const index = order.get(m.id);
-    if (index !== undefined && index >= cutoffIndex) out.push(m.id);
-  }
+      const out: string[] = [];
+      for (const m of messagesToRemove) {
+        const index = order.get(m.id);
+        if (index === undefined) continue;
+        /*
+         * 压缩后的时间戳是「这次压缩发生的时间」，旧 marker 在按时间排序的
+         * 列表里可能排在 cutoff **之后**（但它在模型视图里位于待删前缀）。
+         * 只按 index >= cutoffIndex 会把它漏掉，read 侧就同时看到新旧两个
+         * marker（FC-D4f 真机形态）。所以旧 marker 无论落在 cutoff 哪一侧，
+         * 只要在本次待删集里就显式排除。
+         */
+        if (index >= cutoffIndex || CONTEXT_EPOCH_MARKER_ID.test(m.id)) out.push(m.id);
+      }
   return [...new Set(out)];
 }
 
@@ -378,14 +386,14 @@ export function applyContextCutoff<T extends ContextEpochMessageLike>(messages: 
     };
   }
 
-  /**
-   * marker 的时间戳是 `markerTs - 1`，通常**晚于**最近保留消息，所以它在数组里
-   * 往往排在 cutoff 之后；不能因此把 cutoff 当“异常”。统一规则：
-   * `[marker, ...cutoff 起的后缀（去掉 marker 自身与 excluded）]`。
-   *
-   * 这样无论 marker 在 cutoff 前还是后，模型都先看到摘要，再看到最近保留消息；
-   * cutoff 之前的历史被排除。
-   */
+      /**
+       * marker 的时间戳是压缩发生时间（可能排在 cutoff 之后，也可能在尾部窗口
+       * 之外），不能靠它在数组里的位置决定投影。统一规则：
+       * `[marker, ...cutoff 起的后缀（去掉 marker 自身与 excluded）]`。
+       *
+       * 这样无论 marker 在 cutoff 前还是后，模型都先看到摘要，再看到最近保留消息；
+       * cutoff 之前的历史被排除。
+       */
   const excluded = new Set(latest.epoch.excludedMessageIds);
   const tail = messages
     .slice(cutoffIndex)

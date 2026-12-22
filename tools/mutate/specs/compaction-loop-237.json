@@ -1,0 +1,161 @@
+{
+  "description": "压缩死循环与误判回归（第 237 波）：模型窗口按供应商目录推断并升级旧缓存、单用户长 turn 的轮次保底不得突破 token 预算、marker 使用压缩实际时间、旧 marker 显式排除、沙箱按 shell token/workdir 解析、目标规划流式聚合、水位读取未知与精简提示条收口 —— 12 条变异",
+  "mutations": [
+    {
+      "id": "MUT-1 GPT-6 动态模型又落回 128k 兜底",
+      "why": "CW-6：窗口被低估是 Codem 比 DSH 更激进压缩的直接来源之一",
+      "patches": [
+        {
+          "file": "src/core/llm/provider.ts",
+          "from": "  if (id.includes(\"gpt-5\") || id.includes(\"gpt-6\") || id.includes(\"gpt-7\")) return 400000;",
+          "to": "  if (id.includes(\"gpt-5\") || id.includes(\"gpt-6\") || id.includes(\"gpt-7\")) return 128000;"
+        }
+      ],
+      "tests": ["src/test/context-window-regression.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 旧缓存的 128k 模型不再升级（必须重新刷新模型才生效）",
+      "why": "ENG-5：升级后用户旧缓存里已经有 contextWindow=128000，只补缺失字段永远修不到",
+      "patches": [
+        {
+          "file": "src/core/llm/index.ts",
+          "from": "          } else if (m.contextWindow === 128000) {",
+          "to": "          } else if (false && m.contextWindow === 128000) {"
+        }
+      ],
+      "tests": ["src/test/engine-catalog-injection.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 单用户长 turn 的轮次保底无视 token 预算",
+      "why": "CG-10：保底覆盖整个视图时若自身超预算，压缩后仍满 ⇒ 下一轮再压（真机 31 次循环）",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "    if (floorCoversWholeView) {",
+          "to": "    if (false && floorCoversWholeView) {"
+        }
+      ],
+      "tests": ["src/test/compaction-gradient.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 marker 时间戳倒回保留集第一条消息",
+      "why": "CG-10：旧时间戳会让 marker 掉出尾部读取窗口，最新 epoch 找不到 ⇒ cutoff fail-open",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "    const markerTs = Math.max(\n      Date.now(),\n      (messages[messages.length - 1]?.timestamp ?? 0) + 1,\n    );",
+          "to": "    const markerTs = messagesToKeep[0]?.timestamp ?? Date.now();"
+        }
+      ],
+      "tests": ["src/test/compaction-gradient.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-5 待删集里的旧 marker 不再显式排除",
+      "why": "FC-D4f：marker 用压缩时间后，旧 marker 在时间序里可能排在 cutoff 之后，只按位置排除会双 marker",
+      "patches": [
+        {
+          "file": "src/core/context/context-view.ts",
+          "from": "        if (index >= cutoffIndex || CONTEXT_EPOCH_MARKER_ID.test(m.id)) out.push(m.id);",
+          "to": "        if (index >= cutoffIndex) out.push(m.id);"
+        }
+      ],
+      "tests": ["src/test/feature-context-fixes.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-6 沙箱又按文本 `..` 子串判定（引号里的字符串被当路径）",
+      "why": "SHLEAK-9：node -e 里的 includes(\"..\") 不应触发沙箱误报",
+      "patches": [
+        {
+          "file": "src/core/llm/tool-pipeline.ts",
+          "from": "      if (token === \"..\") candidates.push(token);",
+          "to": "      if (/\\.\\./.test(token)) candidates.push(\"..\");"
+        }
+      ],
+      "tests": ["src/test/sandbox-shell-path-leak.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-7 沙箱忽略代码参数里的真实 `../` 逃逸路径",
+      "why": "SHLEAK-12：修引号误报不能削弱安全性，真实逃逸仍要拦截",
+      "patches": [
+        {
+          "file": "src/core/llm/tool-pipeline.ts",
+          "from": "        candidates.push(embedded);",
+          "to": "        void embedded;"
+        }
+      ],
+      "tests": ["src/test/sandbox-shell-path-leak.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-8 相对路径又按项目根而不是 workdir 解析",
+      "why": "SHLEAK-10：项目子目录里的 ../other 仍在工作区内，不能误判成项目外的 ../other",
+      "patches": [
+        {
+          "file": "src/core/llm/tool-pipeline.ts",
+          "from": "      : resolveAgainst(candidate, workdirResolved);",
+          "to": "      : resolveAgainst(candidate, cwd);"
+        }
+      ],
+      "tests": ["src/test/sandbox-shell-path-leak.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-9 目标规划退回 120s 非流式 complete",
+      "why": "GOAL-PLAN：主循环流式正常而规划器走 complete，非流式整包响应超时",
+      "patches": [
+        {
+          "file": "src/core/goal/runtime.ts",
+          "from": "      typeof provider.stream === \"function\"",
+          "to": "      false && typeof provider.stream === \"function\""
+        }
+      ],
+      "tests": ["src/test/goal-runtime.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-10 目标规划去掉 maxTokens 上限（长 JSON 规划无界生成）",
+      "why": "GOAL-PLAN：1.18.28 去掉全局限制时连规划器专用上限一起删掉了",
+      "patches": [
+        {
+          "file": "src/core/goal/runtime.ts",
+          "from": "      maxTokens: Math.min(slot.maxTokens ?? 8192, 8192),",
+          "to": "      maxTokens: undefined,"
+        }
+      ],
+      "tests": ["src/test/goal-runtime.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-11 水位 UNKNOWN 又当成真实 0% / 0 tokens",
+      "why": "WB-17：隐藏状态未就绪时不能显示「占用 0%」，与面板真实 100% 矛盾",
+      "patches": [
+        {
+          "file": "src/components/WaterLevelBanner.tsx",
+          "from": "  const levelUnknown = level.source === \"unknown\" || level.authoritative === false;",
+          "to": "  const levelUnknown = false;"
+        }
+      ],
+      "tests": ["src/test/context-water-level-banner.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-12 已精简提示条又铺开半屏详情",
+      "why": "WB-9/WB-15：只因本轮被精简而显示时只留一行事实，详情在面板里",
+      "patches": [
+        {
+          "file": "src/components/WaterLevelBanner.tsx",
+          "from": "  const dropOnly = droppedThisTurn && !stableRiskVisible;",
+          "to": "  const dropOnly = false;"
+        }
+      ],
+      "tests": ["src/test/context-water-level-banner.test.tsx"],
+      "expectRed": true
+    }
+  ]
+}

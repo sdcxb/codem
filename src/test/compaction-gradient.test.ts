@@ -258,6 +258,38 @@ describe("CG：按距离分档的压缩（第 228 波）", () => {
     expect(marker, "并如实写出它覆盖多少条").toMatch(/更早的历史（\d+ 条，保真度最低/);
   });
 
+  it("CG-10（行为）：单 user 长 turn 的轮次保底不能把整个 turn 钉死", async () => {
+    /*
+     * 目标模式真机形态：只有一个 user 请求，后面 60 个 assistant 工具轮次；
+     * 轮次保底会覆盖整个视图。若它自身超过 keepBudget，旧实现每次都保留
+     * 整个 turn，cutoff 永远停在 u0，形成「压完马上又压」的死循环。
+     */
+    const messages = [
+      { id: "u0", role: "user", content: "启动目标模式", timestamp: 0 },
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `a${i}`,
+        role: "assistant",
+        content: "大".repeat(8_000),
+        timestamp: i + 1,
+      })),
+    ];
+    listMessagesMock.mockReturnValue(messages);
+    const loop = makeLoop() as never as { compactMessages: (s: string) => Promise<number> };
+    await loop.compactMessages("s-cg10");
+
+    const marker = createMessageMock.mock.calls[0][0];
+    const meta = marker.metadata?.contextEpoch;
+    const cutoffIndex = messages.findIndex((m) => m.id === meta?.cutoffMessageId);
+    expect(cutoffIndex, "cutoff 必须越过最初的 user turn，而不是永远停在 u0").toBeGreaterThan(0);
+    expect(meta?.keptCount, "单用户长 turn 要按 token 预算收缩，不能把 60 条保底全留下").toBeLessThan(
+      COMPACTION_MIN_KEEP_MAX,
+    );
+    expect(marker.timestamp, "marker 的时间不能倒回被保留的第一条消息").toBeGreaterThan(messages[0].timestamp);
+    expect(marker.timestamp, "marker 必须是这次压缩的时间，不能落在最新消息之前").toBeGreaterThan(
+      messages[messages.length - 1].timestamp,
+    );
+  });
+
   it("CG-7（结构棘轮）：三处接线都在（近端轮次保底 / 中间档 / 分块全覆盖）", () => {
     const loopSrc = readFileSync(path.resolve(__dirname, "../core/llm/agentic-loop.ts"), "utf8");
     const budgetSrc = readFileSync(path.resolve(__dirname, "../core/llm/compaction-budget.ts"), "utf8");

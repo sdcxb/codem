@@ -11,6 +11,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { TokenTracker } from "../core/llm/token-tracker";
+import { inferContextWindow } from "../core/llm/provider";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -157,6 +158,12 @@ describe("CW-06: 工具定义不双算 + 动态模型窗口推断", () => {
     expect(src).toContain("inferContextWindow(sm.id)");
     expect(src).toContain("function inferContextWindow");
     expect(src).toContain("deepseek") ;
+  });
+
+  it("未登记的 GPT-5/6 动态模型按 400k 推断（不要落到 128k 兜底）", () => {
+    expect(inferContextWindow("gpt-6.3-astra")).toBe(400000);
+    expect(inferContextWindow("gpt-5.6-sol")).toBe(400000);
+    expect(inferContextWindow("some-future-model")).toBe(128000);
   });
 
   it("getAgenticLoop 同步解析 contextWindow 并传给 AgenticLoop", () => {

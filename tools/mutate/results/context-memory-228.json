@@ -1,8 +1,8 @@
 {
   "wave": "context-memory-228",
   "description": "第 228 波（用户要求）：①压缩改成**按距离分档** —— 近端最近 3 轮绝不切断（token 收缩只许切更老的部分）、中间档走确定性结构化要点（不调 LLM）、更早的才交给 LLM 检查点且**分块全覆盖**（不再掐中段），连分块都装不下的最老部分降级成最低保真清单并明写出来；②记忆自动提取降噪与去自相矛盾 —— project 的例子不再列技术栈/目录/构建命令（守住与门槛的一致性）、每轮待批准上限 3→2、**名额只在真写出一条待批准条目时扣**（重复项与已拒绝项不再占名额）。",
-  "runAt": "2026-10-14T04:00:28.599Z",
-  "specFingerprint": "41de1a5dbed544af7afc2fc5c23842a5620fab00",
+  "runAt": "2026-12-22T06:46:36.115Z",
+  "specFingerprint": "ad9fd974a343c00d865d574782f33da3d0935f63",
   "files": [
     "src/core/llm/agentic-loop.ts",
     "src/core/llm/compaction-budget.ts",
@@ -21,7 +21,7 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "        const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);",
+          "from": "    const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);",
           "to": "        const floor = { minKeep: MIN_KEEP_MESSAGES, turnsCovered: 0, cappedByMax: false };"
         }
       ],
@@ -33,7 +33,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3661
+      "ms": 4304
     },
     {
       "id": "MUT-2 中间档被整个丢掉（那 20 条直接消失）",
@@ -53,7 +53,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3661
+      "ms": 4331
     },
     {
       "id": "MUT-3 分块装不下的部分**静默丢掉**（回到「掐中段」）",
@@ -73,7 +73,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3661
+      "ms": 4357
     },
     {
       "id": "MUT-4 标记不再写保真度（模型会把最低保真的清单当成完整事实）",
@@ -93,7 +93,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3846
+      "ms": 4361
     },
     {
       "id": "MUT-5 每轮待批准上限退回 3（用户的决策量回到上限）",
@@ -113,7 +113,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3629
+      "ms": 4512
     },
     {
       "id": "MUT-6 重复项又占名额（真缺陷回归：3 条重复把名额占满）",
@@ -133,7 +133,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3642
+      "ms": 4431
     },
     {
       "id": "MUT-7 提示词又拿「技术栈/目录约定/构建测试命令」当 project 的例子（自相矛盾回来了）",
@@ -153,7 +153,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3632
+      "ms": 4438
     },
     {
       "id": "MUT-8 手动压缩不按轮次保底（两处口径分叉）",
@@ -173,7 +173,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3646
+      "ms": 4315
     },
     {
       "id": "MUT-9 分块只摘要第一块（覆盖不全 = 又回到「后面的历史没人看」）",
@@ -193,7 +193,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3617
+      "ms": 4585
     },
     {
       "id": "MUT-10 反向对照：只改一行说明注释",
@@ -214,7 +214,7 @@
       "observedRed": false,
       "ok": true,
       "exitCode": 0,
-      "ms": 3440
+      "ms": 4479
     }
   ]
 }

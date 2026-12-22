@@ -176,6 +176,46 @@ describe("沙箱：shell 命令里的工作区外路径", () => {
     expect(handlerCalls, "URL 不是路径").toBe(1);
   });
 
+  it("SHLEAK-9: JS 代码字符串里的 `..` 不是路径（`node -e` 误报）", async () => {
+    sandbox(true);
+    const res = await runBash({
+      command: `node -e 'const ok = !"out/x".includes(".."); console.log(ok)'`,
+      workdir: WS,
+    });
+    expect(handlerCalls, "代码里的守卫字符串不应触发沙箱").toBe(1);
+    expect(res.output).toBe("SHOULD-NOT-RUN");
+  });
+
+  it("SHLEAK-10: 在子目录workdir里 `../other` 仍在工作区内 ⇒ 放行", async () => {
+    sandbox(true);
+    const res = await runBash({
+      command: "Get-Content ../other/file.txt",
+      workdir: `${WS}\\sub`,
+    });
+    expect(handlerCalls, "相对路径必须按 workdir 解析，不能按项目根解析").toBe(1);
+    expect(res.output).toBe("SHOULD-NOT-RUN");
+  });
+
+  it("SHLEAK-11: 子目录workdir里 `../../outside` 真逃出工作区 ⇒ 仍拒绝", async () => {
+    sandbox(true);
+    const res = await runBash({
+      command: "Get-Content ../../outside/file.txt",
+      workdir: `${WS}\\sub`,
+    });
+    expect(String(res.output)).toMatch(/Sandbox/);
+    expect(handlerCalls).toBe(0);
+  });
+
+  it("SHLEAK-12: 代码字符串里的真实相对逃逸路径仍拒绝（不能为修误报削弱安全）", async () => {
+    sandbox(true);
+    const res = await runBash({
+      command: `node -e 'require("node:fs").readFileSync("../../outside/secret.txt")'`,
+      workdir: `${WS}\\sub`,
+    });
+    expect(String(res.output)).toMatch(/Sandbox/);
+    expect(handlerCalls).toBe(0);
+  });
+
   it("SHLEAK-7: 沙箱**关闭**时（默认）工作区外的命令照旧放行 —— 不给普通用户加隐形墙", async () => {
     sandbox(false);
     for (const args of [

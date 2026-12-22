@@ -7,7 +7,7 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "        const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);",
+          "from": "    const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);",
           "to": "        const floor = { minKeep: MIN_KEEP_MESSAGES, turnsCovered: 0, cappedByMax: false };"
         }
       ],

@@ -52,10 +52,39 @@ vi.mock("../core/storage/domain-store", () => ({
 import { SqliteGoalStore, createMemoryGoalStore } from "../core/goal/store";
 import type { GoalStore } from "../core/goal/store";
 import { GoalRunner } from "../core/goal/runner";
-import { looksMultiPhaseRequest, maybeStartGoalMode } from "../core/goal/runtime";
+import { looksMultiPhaseRequest, makeEngineCompleter, maybeStartGoalMode } from "../core/goal/runtime";
 import type { GoalPlan, PlanPhase } from "../core/goal/types";
 
 const SESSION = "s-goal-runtime";
+
+describe("目标深规划调用", () => {
+  it("走流式聚合并保留 planner 专用 maxTokens（不再把整包响应交给 120s 非流式超时）", async () => {
+    let completeCalls = 0;
+    let seen: Record<string, unknown> | undefined;
+    const provider = {
+      isConfigured: () => true,
+      async complete() {
+        completeCalls += 1;
+        return { content: "{}", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+      },
+      async *stream(request: Record<string, unknown>) {
+        seen = request;
+        yield { type: "text_delta", text: '{"classification":"single-phase","reason":"x"}' };
+        yield { type: "end", finishReason: "stop" };
+      },
+    };
+    const engine = {
+      resolveSlot: () => ({ providerId: "goal-test", modelId: "goal-model" }),
+      providers: new Map([["goal-test", provider]]),
+    } as never;
+    const complete = makeEngineCompleter(engine);
+    const content = await complete({ system: "sys", user: "user" });
+    expect(content).toContain("single-phase");
+    expect(completeCalls, "规划器不应退回非流式 complete").toBe(0);
+    expect(seen?.stream).toBe(true);
+    expect(seen?.maxTokens, "恢复 planner 专用输出上限，避免 1.18.28 去掉后无限生成").toBe(8192);
+  });
+});
 
 function phase(key: string, order: number, dep: string[]): PlanPhase {
   return {
@@ -428,4 +457,3 @@ describe("GOAL-10 持久化：重启后读回来的目标/计划/阶段/证据�
     ).toThrow(/一个会话最多一个 active goal/);
   });
 });
-

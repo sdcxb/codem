@@ -391,6 +391,19 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
   const critical = level.level >= WATER_LEVEL.CRITICAL;
   const high = level.level >= WATER_LEVEL.HIGH;
   /**
+   * 读数未知时（隐藏状态/计数镜像尚未就绪）`level` 是 UNKNOWN_WATER_LEVEL
+   * (`used=0, available=0, percent=0`)；以前这里把它当成真实的 0% 打出来，
+   * 于是出现「横幅 0% / 面板 100%」的矛盾。未知应当说未知，不能编百分比或剩余 tokens。
+   */
+  const levelUnknown = level.source === "unknown" || level.authoritative === false;
+  /**
+   * 仅因「本轮真的丢过上下文」而显示时，压缩本身已经结束了 —— 只留一行事实，
+   * 不再把机制说明、丢弃明细铺成半屏；用户点「压缩 / 查看详情」再看数字。
+   * 真正到达 critical 时保留完整风险说明。
+   */
+  const droppedThisTurn = !!drop && (drop.droppedMessages > 0 || drop.strippedToolCalls > 0);
+  const dropOnly = droppedThisTurn && !stableRiskVisible;
+  /**
    * ## ⚠️ 第 191 波：标题必须说**真的**那件事（用户报告的「已用 1% 却显示压力偏高」）
    *
    * 提示条有两种独立的显示理由（风险到线 / 本轮真的丢过），而旧写法**只有一句标题**：
@@ -398,8 +411,15 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
    * （真机形态：1M 窗口的会话被印成「压力偏高（已用 1%）」—— 两个词同时为假）。
    * 现在标题按**真实理由**分档，且「压力」字样只在等级真的到线时出现。
    */
-  const droppedThisTurn = !!drop && (drop.droppedMessages > 0 || drop.strippedToolCalls > 0);
-  const title = critical
+  const title = levelUnknown
+    ? droppedThisTurn
+      ? zh
+        ? "本轮上下文已精简（占用重新计算中）"
+        : "Context was trimmed this turn (usage recalculating)"
+      : zh
+        ? "上下文占用正在重新计算…"
+        : "Context usage is recalculating…"
+    : critical
     ? zh
       ? `上下文即将满（已用 ${level.percent}%）`
       : `Context nearly full (${level.percent}% used)`
@@ -418,7 +438,7 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
 
   return (
     <div
-      className={`water-level-banner ${critical ? "is-critical" : "is-high"}`}
+      className={`water-level-banner ${critical ? "is-critical" : "is-high"}${dropOnly ? " is-compact" : ""}`}
       role="status"
       aria-live="polite"
       data-testid="water-level-banner"
@@ -441,11 +461,17 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
           B 项：把"会发生什么"说清楚。压缩/丢弃是**静默**发生在 `buildMessages` 里的，
           用户只感觉到"回答变差了"。这里写明机制，用户的判断才有依据。
         */}
-        <span className="water-level-detail">
-          {zh
-            ? `剩余约 ${remain.toLocaleString()} tokens。继续下去，最早的消息与工具结果会被逐步丢弃（这一步是静默的），回答质量会跟着下降 —— 不是模型变差了。`
-            : `About ${remain.toLocaleString()} tokens left. Beyond this point the oldest messages and tool results are dropped silently and answer quality degrades — the model is not getting worse.`}
-        </span>
+        {!dropOnly && (
+          <span className="water-level-detail">
+            {levelUnknown
+              ? zh
+                ? "上下文占用正在重新计算；完整数字以「压缩 / 查看详情」里的最近一次请求为准。"
+                : "Context usage is being recalculated. Open details for the latest request figures."
+              : zh
+                ? `剩余约 ${remain.toLocaleString()} tokens。继续下去，最早的消息与工具结果会被逐步丢弃（这一步是静默的），回答质量会跟着下降 —— 不是模型变差了。`
+                : `About ${remain.toLocaleString()} tokens left. Beyond this point the oldest messages and tool results are dropped silently and answer quality degrades — the model is not getting worse.`}
+          </span>
+        )}
         {/*
           2026-11-09：不再把「开新对话」当成水位出口。
           用户可见的只有压缩入口；会话连续由自动压缩/显式 segmentEpochs 负责。
@@ -462,7 +488,7 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
           剥离没有结果的 `tool_calls`），提示条给出**现在时**的事实：丢了几条、
           哪些工具的结果没了。这三个数字此前只存在于 `console.warn` 里。
         */}
-        {drop && (
+        {drop && !dropOnly && (
           <span className="water-level-drop" data-testid="water-level-drop">
             {zh
               ? `本轮已经发生：模型这一次收到的上下文里，较早的 ${drop.droppedMessages} 条消息被精简` +

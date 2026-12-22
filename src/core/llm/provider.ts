@@ -111,6 +111,13 @@ export function inferContextWindow(modelId: string): number {
   const id = modelId.toLowerCase();
   if (id.includes("claude")) return 200000;
   if (id.includes("gemini") || id.includes("deepseek") || id.includes("mimo")) return 1000000;
+  /*
+   * GPT-5+ 的未登记动态模型（尤其 AI Code With 的 gpt-6.3-astra）不能落到
+   * 最后那条 128k 兜底：DSH 对 GPT 家族按 400k 估算，而本机这两个产品的
+   * 压缩行为差异里有一大截就是窗口差。静态登记过的模型仍优先使用自己的
+   * contextWindow（见 fetchModelsFromServer 的 staticMatch）。
+   */
+  if (id.includes("gpt-5") || id.includes("gpt-6") || id.includes("gpt-7")) return 400000;
   if (id.includes("gpt-4o") || id.includes("gpt-4-turbo")) return 128000;
   if (id.includes("gpt-4")) return 8192;
   if (id.includes("gpt-3.5") || id.includes("gpt-35")) return 16385;

@@ -60,6 +60,8 @@ const levelBox = {
   percent: 0,
   level: 0,
   messageCount: 0,
+  source: "estimate",
+  authoritative: true,
 };
 
 vi.mock("../core/context/water-level", async (importOriginal) => {
@@ -140,7 +142,16 @@ function msg(i: number, role: "user" | "assistant", cjk: number) {
 
 beforeEach(() => {
   mockMessages = [];
-  Object.assign(levelBox, { used: 0, available: 115200, ratio: 0, percent: 0, level: 0, messageCount: 0 });
+  Object.assign(levelBox, {
+    used: 0,
+    available: 115200,
+    ratio: 0,
+    percent: 0,
+    level: 0,
+    messageCount: 0,
+    source: "estimate",
+    authoritative: true,
+  });
   delegateMock.mockReset();
   reportAdvisoryMock.mockReset();
   reportActionFailureMock.mockReset();
@@ -326,11 +337,11 @@ describe("第 122 轮 · 提示条可见性（不打开任何面板）", () => {
     });
     const el = queryByTestId("water-level-banner");
     expect(el, "本轮已经丢过上下文，提示条必须出现").not.toBeNull();
-    const drop = queryByTestId("water-level-drop")!;
-    const text = drop.textContent ?? "";
-    expect(text).toContain("7");
-    expect(text).toContain("bash×3");
-    expect(text).toContain("4");
+    expect(queryByTestId("water-level-title")!.textContent).toContain("精简");
+    expect(
+      queryByTestId("water-level-drop"),
+      "本轮已被精简时只保留一行事实；丢弃明细留在上下文详情里",
+    ).toBeNull();
     vis.__resetContextDrops();
   });
 });
@@ -404,7 +415,41 @@ describe("第 191 波 · 回执不许混进风险提示条（真机报的「已�
     expect(text, "也不许说「即将满」").not.toContain("即将满");
     expect(queryByTestId("water-level-title")!.textContent, "如实说「真的发生了什么」").toContain("精简");
     expect(text, "百分比仍然要给（但要标明是当前占用）").toContain("1%");
-    expect(queryByTestId("water-level-drop")).not.toBeNull();
+    expect(
+      queryByTestId("water-level-drop"),
+      "只因已精简而显示时只留一行事实，长段机制/丢弃明细不再铺半屏",
+    ).toBeNull();
+    vis.__resetContextDrops();
+  });
+
+  it("WB-17: 水位读数未知时不得把 UNKNOWN 的 0% / 0 tokens 当成真实值显示", async () => {
+    const vis = await import("../core/llm/context-visibility");
+    vis.__resetContextDrops();
+    Object.assign(levelBox, {
+      used: 0,
+      available: 0,
+      ratio: 0,
+      percent: 0,
+      level: 0,
+      source: "unknown",
+      authoritative: false,
+    });
+    const { queryByTestId } = banner();
+    await act(async () => {
+      vis.recordContextDrop(SESSION, {
+        droppedMessages: 12,
+        toolCounts: { bash: 2 },
+        strippedToolCallMessages: 1,
+        strippedToolCalls: 3,
+        foldSummaryInserted: true,
+      });
+      await Promise.resolve();
+    });
+    const title = queryByTestId("water-level-title")!.textContent ?? "";
+    expect(title).toContain("已精简");
+    expect(title).toContain("重新计算");
+    expect(title).not.toContain("0%");
+    expect(queryByTestId("water-level-banner")!.textContent).not.toContain("剩余约 0");
     vis.__resetContextDrops();
   });
 

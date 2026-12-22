@@ -13,6 +13,7 @@
  */
 
 import type { LLMEngine } from "../llm";
+import type { LLMRequest } from "../llm/types";
 import type { LoopEvent } from "../llm/agentic-loop";
 import type { PermissionRequest, PermissionResult } from "../permission/permission";
 import * as MessageStorage from "../storage/message";
@@ -22,6 +23,7 @@ import { buildGoalView } from "./context";
 import { emitGoalEvent, subscribeGoalEvents } from "./events";
 import type { PlannerComplete } from "./planner";
 import { planGoal } from "./planner";
+import { aggregateStream } from "../llm/aicodewith-protocols";
 import { getGoalStore } from "./store";
 import type { GoalStore } from "./store";
 import { GoalRunner } from "./runner";
@@ -159,15 +161,31 @@ export function makeEngineCompleter(engine: LLMEngine): PlannerComplete {
     if (!provider || typeof provider.complete !== "function" || provider.isConfigured?.() === false) {
       throw new Error(`模型不可用（provider=${slot.providerId}, model=${slot.modelId}）`);
     }
-    const response = await provider.complete({
+    const request: LLMRequest = {
       model: slot.modelId,
       messages: [
         { id: "goal-plan-system", role: "system", content: system },
         { id: "goal-plan-user", role: "user", content: user },
       ],
       temperature: 0,
-      stream: false,
-    });
+      /*
+       * 深规划仍是一次**有界**调用：恢复 planner 专用上限，避免 1.18.28
+       * 全局“默认不限制输出”把内部 JSON 规划也一起放开。
+       */
+      maxTokens: Math.min(slot.maxTokens ?? 8192, 8192),
+      stream: true,
+    };
+    /*
+     * 主循环能持续工作、规划却报 “LLM non-streaming request timed out”：
+     * 原因是规划器走 complete()（总超时 120s），而主循环走流式。
+     * 这里优先用流式聚合同一份请求；模型服务端正常流式返回时，不会再被
+     * “整包响应必须在 120s 内结束”误杀。极少数只实现 complete 的测试/适配器
+     * 才退回流式请求格式的非流式调用。
+     */
+    const response =
+      typeof provider.stream === "function"
+        ? await aggregateStream(provider.stream(request))
+        : await provider.complete({ ...request, stream: false });
     return String(response?.content ?? "");
   };
 }

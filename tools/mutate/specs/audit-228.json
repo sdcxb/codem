@@ -7,7 +7,7 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "        const chars = messageCharSizeForEstimate(m, recentResultIds);\n        return sum + estimateTokens(\"x\".repeat(chars));",
+          "from": "      const chars = messageCharSizeForEstimate(m, recentResultIds);\n      return estimateTokens(\"x\".repeat(chars));",
           "to": "        const contentOnly = typeof m?.content === \"string\" ? m.content.length : 0;\n        return sum + estimateTokens(\"x\".repeat(contentOnly));"
         }
       ],
@@ -68,8 +68,8 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "      const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep;\n      if (keepCount < floor) {",
-          "to": "      const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep;\n      if (false && keepCount < floor) {"
+          "from": "      const floor = Math.min(minKeep, compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep);\n      if (keepCount < floor) {",
+          "to": "      const floor = Math.min(minKeep, compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep);\n      if (false && keepCount < floor) {"
         }
       ],
       "tests": [

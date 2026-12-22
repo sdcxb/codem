@@ -8651,40 +8651,66 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
      * 现在用存储行口径的等价裁剪：保留最近 2 个结果完整，更早的只算头尾。
      */
     const recentResultIds = recentToolResultIds(messages as never[]);
-    const estimateKeepTokens = (count: number): number =>
-      messages.slice(-count).reduce((sum: number, m: any) => {
-        /**
-         * ★ 全量审计：多模态（content 是 ContentBlock[]）与工具结果都要算，
-         * 且**按将要发出的形态**算（陈旧工具结果只算头尾，与真实请求的裁剪同量级）。
-         */
-        const chars = messageCharSizeForEstimate(m, recentResultIds);
-        return sum + estimateTokens("x".repeat(chars));
-      }, 0);
+    /**
+     * 预先算好每条消息的估算 token，再做后缀前缀和：
+     * 保留条数收缩时会从 maxKeepCount 逐条往下试，逐次 `slice(-count).reduce()`
+     * 在几十万字符的单用户长 turn 上会变成 O(n²) 的字符串扫描。
+     */
+    const keepTokenSizes = messages.map((m: any) => {
+      /**
+       * ★ 全量审计：多模态（content 是 ContentBlock[]）与工具结果都要算，
+       * 且**按将要发出的形态**算（陈旧工具结果只算头尾，与真实请求的裁剪同量级）。
+       */
+      const chars = messageCharSizeForEstimate(m, recentResultIds);
+      return estimateTokens("x".repeat(chars));
+    });
+    const keepTokenPrefix: number[] = [0];
+    for (const size of keepTokenSizes) keepTokenPrefix.push((keepTokenPrefix[keepTokenPrefix.length - 1] ?? 0) + size);
+    const estimateKeepTokens = (count: number): number => {
+      const n = Math.max(0, Math.min(messages.length, Math.floor(count)));
+      return (keepTokenPrefix[messages.length] ?? 0) - (keepTokenPrefix[messages.length - n] ?? 0);
+    };
+    /**
+     * 轮次保底（最近 3 个 user turn）在**整个视图不足 3 个 user turn**时
+     * 会退化成「全部保留」——目标模式/长自主任务正是这种形态：
+     * 一个用户请求后面跟着几十个 assistant/tool 轮次。如果这个保底本身
+     * 已经超过 keepBudget，再保它就会每次都留下同样大的上下文，压完仍
+     * 100% ⇒ 下一轮再压，形成死循环。
+     *
+     * 只在这个「保底覆盖整个视图」的形态下把地板收到 token 预算内；普通
+     * 多轮对话最近 3 个 user turn 的保底语义保持不变。
+     */
+    const realMessages = messages.filter((m: any) => !isCompactionMarker(m));
+    const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);
+    if (floor.cappedByMax) {
+      console.warn(
+        `[compactMessages] 轮次保底被上限截断：最近 ${COMPACTION_MIN_KEEP_TURNS} 轮共 ${floor.turnsCovered} 条 > 上限 ` +
+          `${floor.minKeep} 条 ⇒ 按上限保留（否则保留集本身会超过窗口、压缩永远压不进）`,
+      );
+    }
+    let minKeep = floor.minKeep;
+    const floorCoversWholeView = floor.turnsCovered >= realMessages.length;
+    if (floorCoversWholeView) {
+      while (minKeep > MIN_KEEP_MESSAGES && estimateKeepTokens(minKeep) > keepBudget) {
+        minKeep -= 1;
+      }
+    }
+    if (minKeep < floor.minKeep) {
+      console.warn(
+        `[compactMessages] 轮次保底 ${floor.minKeep} 条的估算超过保留预算 ${keepBudget} tokens ⇒ 收到 ${minKeep} 条` +
+          "（保留集必须受 token 预算约束，否则会压完仍满、反复压缩）",
+      );
+    }
     const plan = planCompactionKeep({
       totalMessages: messages.length,
       desiredKeep: maxKeepCount,
       budget: keepBudget,
       /**
        * ★ 第 228 波：下限不再只是"4 条"，而是**"最近 N 轮"**（`compactionMinKeep`）。
-       * 于是 token 成半收缩最多压到"最近 3 轮的开头"，绝不会切进最近几轮
-       * （用户要求：对标"最近 5–6 轮 100% 保留"那套规律；极端超长轮次按上限 60 条截断并记日志）。
+       * 保底覆盖整个视图（长单用户 turn）且自身超出预算时，会按 token 预算收缩
+       * （见上面的 minKeep 计算），避免单用户长 turn 死循环；普通多轮不受影响。
        */
-      minKeep: (() => {
-        /**
-         * ★ 第 228 波审计（第三轮自查）：保底要在**真实消息**上数。
-         * 压缩标记也是 `role=user`（`isCompactionMarker` 就是这么判的）⇒ 把它算作一轮，
-         * "最近 3 轮"就会少算一整轮真实对话（保底偏小 ⇒ 该保的那一轮被切掉）。
-         */
-        const realMessages = messages.filter((m: any) => !isCompactionMarker(m));
-        const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES);
-        if (floor.cappedByMax) {
-          console.warn(
-            `[compactMessages] 轮次保底被上限截断：最近 ${COMPACTION_MIN_KEEP_TURNS} 轮共 ${floor.turnsCovered} 条 > 上限 ` +
-              `${floor.minKeep} 条 ⇒ 按上限保留（否则保留集本身会超过窗口、压缩永远压不进）`,
-          );
-        }
-        return floor.minKeep;
-      })(),
+      minKeep,
       estimate: estimateKeepTokens,
       align: (desired) => this.alignKeepBoundary(messages, desired),
       /* ★ 第 228 波审计：收缩必须走"向下对齐"的安全边界，否则保留集会从工具结果中间开始
@@ -8793,7 +8819,11 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       const realMessages = messages.filter(
         (m: any) => !staleSet.has(m.id) && !isCompactionMarker(m),
       );
-      const floor = compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep;
+      /*
+       * 与初始保底同一条口径：真实轮次保底不能超过已按 token 预算收缩后的 minKeep，
+       * 否则折叠旧标记后的“重夹”会把这次修复的 token 收缩又撤销。
+       */
+      const floor = Math.min(minKeep, compactionMinKeep(realMessages, MIN_KEEP_MESSAGES).minKeep);
       if (keepCount < floor) {
         const restored = realMessages.slice(-floor);
         const restoredIds = new Set(restored.map((m: any) => m.id));
@@ -9106,7 +9136,18 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       /* P1-1：会话笔记摘要（尾部；受 charBudget 约束，放不下会整段省略） */
       notesDigest,
     });
-    const markerTs = messagesToKeep[0]?.timestamp ?? Date.now();
+    /*
+     * Marker 的排序/选择时间是「这次压缩发生的时间」，不能复用保留集第一条消息的时间：
+     * - 单用户长 turn 里第一条长期是原始 user 消息，于是所有新 marker 都拿到同一个旧时间；
+     * - 新 marker 会因为时间戳太旧掉出 `readContextWindow` 的尾部窗口，读侧找不到最新
+     *   epoch，cutoff 就 fail-open（模型仍看到旧历史）——真机已复现成压缩死循环。
+     * 读侧的模型视图由 metadata.contextEpoch.cutoffMessageId 决定，不依赖 marker 的时间
+     * 排在最前；这里使用单调递增的真实时间即可。
+     */
+    const markerTs = Math.max(
+      Date.now(),
+      (messages[messages.length - 1]?.timestamp ?? 0) + 1,
+    );
     /**
      * ⚠️ 主键**必须**由 `nextCompactionMarkerId()` 生成，不能退回 `compact-${Date.now()}`。
      *
@@ -9143,7 +9184,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
         id: markerId,
         role: "user",
         content: markerContent,
-        timestamp: markerTs - 1,
+        timestamp: markerTs,
         status: "done",
         /* 上下文检查点：cutoff 按消息 id，读侧由 context-view 应用（G0 第 2 步） */
         ...((() => {

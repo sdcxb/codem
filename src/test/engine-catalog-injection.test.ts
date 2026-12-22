@@ -97,4 +97,22 @@ describe("引擎的模型注入范围（界面与引擎必须同源）", () => {
     expect(() => engine.loadDynamicModels()).not.toThrow();
     expect(dynamicIds(engine, "my-provider")).toEqual([]);
   });
+
+  it("ENG-5: 旧缓存里按 128k 兜底过的 GPT-6 动态模型会随推断升级（不必重新刷新）", () => {
+    setDynamicModels({
+      aicodewith: [
+        { id: "gpt-6.3-astra", name: "gpt-6.3-astra", contextWindow: 128000 },
+      ],
+    });
+    const engine = new LLMEngine();
+    engine.loadDynamicModels();
+    const model = ((engine.providers.get("aicodewith") as any)?.dynamicModels || []).find(
+      (m: any) => m.id === "gpt-6.3-astra",
+    );
+    expect(model?.contextWindow, "旧 128k 兜底不能在升级后继续生效").toBe(400000);
+    const persisted = JSON.parse(store.get("codem-dynamic-models")!) as {
+      aicodewith: Array<{ id: string; contextWindow?: number }>;
+    };
+    expect(persisted.aicodewith.find((m) => m.id === "gpt-6.3-astra")?.contextWindow).toBe(400000);
+  });
 });
