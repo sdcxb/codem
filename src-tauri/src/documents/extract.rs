@@ -51,24 +51,93 @@ impl Outcome {
     }
 }
 
-/// 按扩展名分派提取。任何错误都以 `failed` 语义返回（调用方写 DB 状态）。
-pub fn extract(path: &Path, sink: &mut dyn Sink) -> Result<Outcome, String> {
-    extract_from(path, sink, 0)
+/// 解析用于分派的扩展名。
+///
+/// ## 为什么不能只看 `path.extension()`
+///
+/// 上传 / 粘贴 / 拖拽的文件按 sha256 存进 `documents/blobs/<sha256>`（无扩展名）；
+/// 只读路径扩展名会把所有这类文件判成「不支持的文件类型 .」，图片也无法进入
+/// `needs_ocr`。真实文档名和 MIME 在入库时已经有了，按「路径 → 文件名 → MIME」
+/// 的顺序回退即可；PDF 续跑判断与图片渲染也必须用同一套解析结果。
+pub fn extension_for(
+    path: &Path,
+    name_hint: Option<&str>,
+    mime_hint: Option<&str>,
+) -> String {
+    if let Some(ext) = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    {
+        if !ext.is_empty() {
+            return ext;
+        }
+    }
+    if let Some(name) = name_hint {
+        if let Some(ext) = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        {
+            if !ext.is_empty() {
+                return ext;
+            }
+        }
+    }
+    if let Some(mime) = mime_hint {
+        let mime = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase();
+        let from_mime = match mime.as_str() {
+            "application/pdf" => "pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            "image/tiff" => "tiff",
+            "image/svg+xml" => "svg",
+            "text/markdown" => "md",
+            "text/plain" => "txt",
+            "text/csv" => "csv",
+            "text/tab-separated-values" => "tsv",
+            "application/json" => "json",
+            "application/xml" | "text/xml" => "xml",
+            "text/html" => "html",
+            "text/yaml" | "application/x-yaml" => "yaml",
+            _ => "",
+        };
+        if !from_mime.is_empty() {
+            return from_mime.to_string();
+        }
+    }
+    String::new()
 }
 
-/// 从第 `start_page` 页之后继续提取（仅 PDF 使用；其它格式忽略该参数）。
+/// 按扩展名分派提取。任何错误都以 `failed` 语义返回（调用方写 DB 状态）。
+pub fn extract(path: &Path, sink: &mut dyn Sink) -> Result<Outcome, String> {
+    extract_from_with_hint(path, sink, 0, None, None)
+}
+
+/// 带原始文件名/MIME 提示的提取入口。
+///
+/// blob 存储路径是 `blobs/<sha256>`，没有扩展名；调用方必须把原始 `name` 与 `mime`
+/// 传进来，否则图片/PDF/docx 等所有字节入口都会被误判为未知类型。
 ///
 /// `start_page` 来自 `document_ingest_state.pages_done`：续跑时已完成页不再重复解析，
 /// 分块流水线也以检查点的 offset/chunk_no 续写。
-pub fn extract_from(
+pub fn extract_from_with_hint(
     path: &Path,
     sink: &mut dyn Sink,
     start_page: i64,
+    name_hint: Option<&str>,
+    mime_hint: Option<&str>,
 ) -> Result<Outcome, String> {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let ext = extension_for(path, name_hint, mime_hint);
     match ext.as_str() {
         "txt" | "md" | "markdown" | "rst" | "log" | "csv" | "tsv" | "json" | "jsonl" | "yaml"
         | "yml" | "toml" | "ini" | "cfg" | "conf" | "xml" | "html" | "htm" | "sql" | "sh"
@@ -928,6 +997,45 @@ mod tests {
         assert_eq!(heading_level(Some("标题 3")), Some(3));
         assert_eq!(heading_level(Some("Normal")), None);
         assert_eq!(heading_level(None), None);
+    }
+
+    #[test]
+    fn extension_hint_resolves_extensionless_blob() {
+        let path = Path::new("C:/data/documents/blobs/5f4dcc3b5aa765d61d8327deb882cf99");
+        assert_eq!(extension_for(path, Some("clipboard.png"), Some("image/png")), "png");
+        assert_eq!(extension_for(path, Some("clipboard.png"), None), "png");
+        assert_eq!(extension_for(path, Some("no-extension"), Some("image/png")), "png");
+        assert_eq!(extension_for(path, None, Some("application/pdf")), "pdf");
+        assert_eq!(
+            extension_for(Path::new("C:/docs/README.MD"), Some("ignored.png"), Some("image/png")),
+            "md",
+            "真实文件路径的扩展名优先"
+        );
+    }
+
+    #[test]
+    fn extensionless_blob_image_becomes_needs_ocr_instead_of_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob-without-extension");
+        // 内容不是重点：图片分支只登记 scanned 页并等待视觉转录。
+        std::fs::write(&blob, b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut sink = Collect { blocks: vec![], pages: vec![] };
+        let outcome = extract_from_with_hint(
+            &blob,
+            &mut sink,
+            0,
+            Some("clipboard-1798005201892.png"),
+            Some("application/octet-stream"),
+        )
+        .expect("带原始文件名的 blob 图片必须能进入 OCR 分支");
+        assert_eq!(outcome.status, "needs_ocr");
+        assert_eq!(outcome.page_count, 1);
+        assert_eq!(sink.pages, vec![(1, "scanned".to_string())]);
+        assert!(outcome.error.unwrap_or_default().contains("图片待视觉转录"));
+        assert!(
+            extract(&blob, &mut Collect { blocks: vec![], pages: vec![] }).is_err(),
+            "不带名称提示的裸 blob 仍应拒绝，避免把无扩展名路径误判为某种格式"
+        );
     }
 
     #[test]

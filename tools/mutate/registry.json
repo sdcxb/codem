@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "doc-blob-extension-241": "文档索引入口：blob 路径无扩展名时按原始文件名 / MIME 分派提取与渲染（修复粘贴/上传图片被误判为不支持的文件类型）",
     "compaction-notice-240": "普通压缩无感 / 关键压缩每 5 次提示一次 / 上下文面板顶部收起按钮 / 每会话上下文窗口隔离（1M 会话不再沿用其他会话的 128k 假水位）",
     "deliverable-cards-239": "DSH 风格逐轮交付卡片：显式 present 工具（只接受存在的普通文件、最多 8 个、同路径去重、metadata.deliverables 是唯一数据源）+ MessageBubble 回合尾卡片（单/双列、'>4 折叠'、点击右侧预览、文件夹定位）+ 合并缓存按 present metadata 刷新 + 最终回答文件提及修复（path/present 路径）+ 沙箱扫描 files[].path",
     "dark-restraint-238": "默认暗色皮肤克制配色：停止键从整块状态红改为中性深色面（悬停才露危险边界）；文档索引失败胶囊从中性胶囊 + 红点，不再铺粉色描边/文字",

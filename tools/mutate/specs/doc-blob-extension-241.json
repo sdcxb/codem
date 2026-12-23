@@ -1,0 +1,61 @@
+{
+  "description": "文档索引入口：blob 路径无扩展名时用原始文件名 / MIME 分派提取与渲染（修复粘贴/上传图片被误判为“不支持的文件类型 .”）",
+  "mutations": [
+    {
+      "id": "MUT-1 丢掉 MIME 回退（无扩展名且无名提示的 blob 无法识别）",
+      "why": "extension_hint_resolves_extensionless_blob：MIME 回退（PDF 等）被去掉后，文件类型无法判定，判据必须红",
+      "patches": [
+        {
+          "file": "src-tauri/src/documents/extract.rs",
+          "from": "        if !from_mime.is_empty() {\n            return from_mime.to_string();\n        }",
+          "to": "        let _ = from_mime;"
+        }
+      ],
+      "tests": ["documents::extract::tests::extension_hint_resolves_extensionless_blob"],
+      "runner": "cargo",
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 丢掉文件名回退（blob 图片仅靠 MIME 仍可能被判未知）",
+      "why": "extensionless_blob_image_becomes_needs_ocr_instead_of_failed：原始文件名带 .png 但 MIME 为 generic 时，不能回退就会重新变成 failed",
+      "patches": [
+        {
+          "file": "src-tauri/src/documents/extract.rs",
+          "from": "    if let Some(name) = name_hint {\n        if let Some(ext) = Path::new(name)\n            .extension()\n            .map(|e| e.to_string_lossy().to_ascii_lowercase())\n        {\n            if !ext.is_empty() {\n                return ext;\n            }\n        }\n    }",
+          "to": "    let _ = name_hint;"
+        }
+      ],
+      "tests": ["documents::extract::tests::extensionless_blob_image_becomes_needs_ocr_instead_of_failed"],
+      "runner": "cargo",
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 视觉转录渲染丢掉原始名/MIME 回退",
+      "why": "blob_document_uses_registered_name_and_mime_for_render_dispatch：图片/PDF 的 OCR 渲染也必须用同一套扩展名解析，否则前面提取修好后仍在渲染阶段失败",
+      "patches": [
+        {
+          "file": "src-tauri/src/documents/mod.rs",
+          "from": "    extract::extension_for(source, Some(name), Some(mime))",
+          "to": "    String::new()"
+        }
+      ],
+      "tests": ["documents::tests::blob_document_uses_registered_name_and_mime_for_render_dispatch"],
+      "runner": "cargo",
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 反向对照：只加一行注释",
+      "why": "反向对照：行为不变时判据不许红",
+      "patches": [
+        {
+          "file": "src-tauri/src/documents/extract.rs",
+          "from": "pub fn extension_for(\n    path: &Path,",
+          "to": "// 反向对照：只加一行注释\npub fn extension_for(\n    path: &Path,"
+        }
+      ],
+      "tests": ["documents::extract::tests::extension_hint_resolves_extensionless_blob"],
+      "runner": "cargo",
+      "expectRed": false
+    }
+  ]
+}

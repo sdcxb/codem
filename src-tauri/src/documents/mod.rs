@@ -523,10 +523,9 @@ fn ingest_inner(
         .join("documents")
         .join("text")
         .join(format!("{sha}.txt.part"));
-    let is_pdf = path
-        .extension()
-        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf"))
-        .unwrap_or(false);
+    // blob 路径是 `<sha>`（无扩展名）；必须从原始文件名 / MIME 解析实际格式。
+    let effective_ext = extract::extension_for(&path, Some(&name), Some(&mime));
+    let is_pdf = effective_ext.eq_ignore_ascii_case("pdf");
     /*
      * 续跑条件（只对 PDF；其它格式没有页级检查点，幂等重跑）：
      * - 有检查点（pages_done/bytes_done > 0）；
@@ -573,8 +572,13 @@ fn ingest_inner(
         pipeline.progress_counter(),
     );
 
-    let extract_result: Result<Outcome, String> =
-        extract::extract_from(&path, &mut pipeline, resume_pages);
+    let extract_result: Result<Outcome, String> = extract::extract_from_with_hint(
+        &path,
+        &mut pipeline,
+        resume_pages,
+        Some(&name),
+        Some(&mime),
+    );
     let cancelled = cancel.load(Ordering::Relaxed);
 
     let outcome = match extract_result {
@@ -782,6 +786,13 @@ fn source_file_for_doc(docs: &DocumentsState, doc: &Value) -> Result<PathBuf, St
     Ok(path)
 }
 
+/// 文档源文件的格式扩展名：blob 路径无扩展名时回退到登记时的原始名 / MIME。
+fn document_source_extension(source: &Path, doc: &Value) -> String {
+    let name = doc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let mime = doc.get("mime").and_then(|v| v.as_str()).unwrap_or("");
+    extract::extension_for(source, Some(name), Some(mime))
+}
+
 /// 视觉转录：列出仍待 OCR 的页（仅 `scanned`/`mixed`）。
 #[tauri::command]
 pub fn documents_ocr_pending(
@@ -806,10 +817,8 @@ pub fn documents_render_page(
     let doc = codem_db::docs::get_document(&engine, &json!({ "id": document_id }))
         .map_err(|e| format!("文档不存在: {e}"))?;
     let source = source_file_for_doc(&docs, &doc)?;
-    let ext = source
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    // 图片/PDF 同样从 blob 路径读取，路径本身无扩展名；用文档登记时的原始名 / MIME。
+    let ext = document_source_extension(&source, &doc);
     if ext == "pdf" {
         let rendered = pdf::render_page_png(&source, page_no, max_width.unwrap_or(1400))?;
         return Ok(json!({
@@ -825,6 +834,10 @@ pub fn documents_render_page(
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
         _ => None,
     };
     let Some(media_type) = media_type else {
@@ -1006,5 +1019,18 @@ mod tests {
     fn guess_mime_covers_office() {
         assert!(guess_mime("a.docx").contains("wordprocessingml"));
         assert_eq!(guess_mime("a.pdf"), "application/pdf");
+    }
+
+    #[test]
+    fn blob_document_uses_registered_name_and_mime_for_render_dispatch() {
+        let blob = std::path::Path::new("C:/data/documents/blobs/5f4dcc3b5aa765d61d8327deb882cf99");
+        let image_doc = json!({
+            "kind": "paste",
+            "name": "clipboard-1798005201892.png",
+            "mime": "image/png",
+        });
+        assert_eq!(document_source_extension(blob, &image_doc), "png");
+        let mime_only = json!({ "kind": "paste", "name": "clipboard", "mime": "application/pdf" });
+        assert_eq!(document_source_extension(blob, &mime_only), "pdf");
     }
 }
