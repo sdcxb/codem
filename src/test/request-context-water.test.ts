@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { setStoragePort } from "../core/storage/port";
 import { createMessage, listMessages } from "../core/storage/message";
-import { readContextWaterLevel, __resetWaterLevelCache, readLastExactWater } from "../core/context/water-level";
+import {
+  readContextWaterLevel,
+  __resetWaterLevelCache,
+  readLastExactWater,
+  resolveSessionContextWindow,
+} from "../core/context/water-level";
 import {
   recordRequestContext,
   recordRequestPromptTokens,
@@ -24,6 +29,7 @@ describe("水位真实请求快照", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     __resetWaterLevelCache();
     __resetRequestContextForTests();
+    getTokenTracker().clearSessionContextWindows();
     setStoragePort(createFakeStoragePort({
       seed: {
         sessions: [{ id: S, project_id: "", title: "t", created_at: 0, last_message_at: 0, message_count: 0 }],
@@ -42,6 +48,7 @@ describe("水位真实请求快照", () => {
   afterEach(() => {
     setStoragePort(null);
     __resetRequestContextForTests();
+    getTokenTracker().clearSessionContextWindows();
     vi.restoreAllMocks();
   });
 
@@ -112,5 +119,27 @@ describe("水位真实请求快照", () => {
     const level = readContextWaterLevel(S);
     expect(level.used, "窗口快照不许把窗口的 promptTokens 当成整会话水位").not.toBe(1234);
     expect(level.source).not.toBe("exact");
+  });
+
+  it("WX-6: 会话 1M 窗口不被其他会话残留的全局 128k 覆盖（真机 140% 假警的根因）", () => {
+    const tracker = getTokenTracker();
+    tracker.setContextWindow(128_000); // 别的会话/子代理留下的全局值
+    tracker.setSessionContextWindow(S, 1_048_576);
+    expect(resolveSessionContextWindow(S), "按本会话 loop 登记的 1M 窗口读").toBe(1_048_576);
+
+    recordRequestContext({
+      sessionId: S,
+      visibleIds: ["m1"],
+      visibleFingerprint: fingerprint("m1", "真实请求消息"),
+      contextWindow: 1_048_576,
+      systemPrompt: "system",
+      tools: [],
+    });
+    recordRequestPromptTokens(S, 1234);
+    const level = readContextWaterLevel(S);
+    expect(level.source, "同窗口、同可见集才用真实请求值").toBe("exact");
+    expect(level.used).toBe(1234);
+    expect(level.available, "预算按 1M 算，不再按 115,200 算").toBeGreaterThan(1_000_000);
+    expect(level.level, "10% 左右不得报满").toBe(0);
   });
 });

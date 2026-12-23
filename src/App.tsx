@@ -444,6 +444,7 @@ import { PipelineNextStepDialog } from "./components/PipelineNextStepDialog";
 import { getAgentRegistry } from "./core/agent/agent";
 import type { ClarificationFormData } from "./core/llm/agentic-loop";
 import { describeTurnOutcome } from "./core/llm/turn-outcome";
+import { recordAutomaticCompaction } from "./core/context/compaction-notice";
 /**
  * 第 184 波（UI 审计 F1/F2/F3）：流式文本的**归属路由**与回合**收尾**抽成纯函数。
  * 判据见 `src/test/loop-stream-state-fixes.test.ts` —— 「在屏会话」从此**只有一份口径**。
@@ -1886,9 +1887,14 @@ abortControllersRef.current.clear();
       console.warn("[ModelChange] Failed to persist model:", e);
     }
   }, [currentMode]);
-const [compactionStatus, setCompactionStatus] = useState<{ active: boolean; messagesRemoved?: number; skipped?: boolean; skipReason?: string; sessionId?: string } | null>(null);
-/** ★ 全量审计（低）：压缩状态清除的代次（防止旧定时器清掉后发生的新状态） */
-const compactionStatusGeneration = useRef(0);
+/**
+ * 关键压缩提示：普通自动压缩完全不进 UI；只有会话累计到节拍（每 5 次成功压缩）
+ * 才设置一次。用户关闭/查看详情后清空，后续压缩继续静默。
+ */
+const [criticalCompactionNotice, setCriticalCompactionNotice] = useState<{
+  sessionId: string;
+  compactions: number;
+} | null>(null);
 /**
  * ★ 全量审计（中）：**手动压缩完成后重载聊天区** ——
  * 面板压缩会软删旧消息，但只有自动路径会 loadMessages；不重载时列表里那些消息还在（界面不一致）。
@@ -5088,23 +5094,27 @@ flushReasoningBuffer(session.id);
           }
 
           case "compaction_start": {
-            /* ★ 全量审计（高）：必须带会话归属 —— 三处横幅都按它筛，漏了就一条都不渲染（我的回归） */
-            /* ★ 全量审计（中）：开始也要自增代次，否则 3 秒前的旧定时器会把新开始的 active 清成 null */
-            compactionStatusGeneration.current += 1;
-            setCompactionStatus({ active: true, sessionId: session.id });
-            // P1-8: 宠物切到 waiting 状态 + 压缩提示气泡
-            getPet().setPetState("waiting");
-            getPet().showRawBubble("正在压缩上下文…", 5000);
+            // 普通自动压缩对用户无感：不弹横幅、不切宠物、不弹气泡。
             break;
           }
 
           case "compaction_end": {
             const removed = "messagesRemoved" in event ? event.messagesRemoved : 0;
-            /* ★ 第 228 波审计（第三轮）：被跳过（另一次压缩在跑）不许显示成"已压缩" */
             const skipped = "skipped" in event ? Boolean(event.skipped) : false;
-            /* ★ 全量审计：把**真实原因**带进状态（原来 5 种「没压成」共用一句「另一次压缩正在进行」） */
-            const skipReason = "skipReason" in event ? (event.skipReason as string | undefined) : undefined;
-            setCompactionStatus({ active: false, messagesRemoved: removed, skipped, skipReason, sessionId: session.id });
+            /*
+             * 只数**成功移除消息的自动压缩**。被跳过/无变化的不计入，
+             * 否则「压缩多次」的节拍会被无效尝试提前触发。
+             * 到达节拍后只置一次提示；后续压缩继续静默，直到下一次节拍。
+             */
+            if (!skipped && removed > 0) {
+              const decision = recordAutomaticCompaction(session.id);
+              if (decision.critical) {
+                setCriticalCompactionNotice({
+                  sessionId: session.id,
+                  compactions: decision.reached,
+                });
+              }
+            }
             // Reload messages from DB since old ones were soft-deleted by compaction.
             // Do NOT call saveMessages here — the UI store's message list is stale
             // (it still contains the pre-compaction messages), and writing it back
@@ -5117,20 +5127,6 @@ flushReasoningBuffer(session.id);
              * 所以这一句与 `addMessage` 同一条规则：只在查看本会话时做。
              */
             if (isViewingSession()) loadMessages(session.id);
-            // P1-8: 恢复宠物状态 + 压缩完成气泡
-            getPet().setPetState("idle");
-            if (removed > 0) {
-              getPet().showRawBubble(`已压缩 ${removed} 条消息`, 3000);
-            }
-            /**
-             * ★ 全量审计（低）：清除定时器要带**代次** ——
-             * 原来一个无登记的 setTimeout 会把**后发生**的 compaction_start 状态一起清掉
-             * （t0 结束 → t0+1s 又开始 → t0+3s 旧定时器把新的 active 清成 null）。
-             */
-            const generation = ++compactionStatusGeneration.current;
-            setTimeout(() => {
-              if (compactionStatusGeneration.current === generation) setCompactionStatus(null);
-            }, 3000);
             break;
           }
 
@@ -5904,8 +5900,6 @@ engineRef.current?.abort();
     const mainColumn = (
       <WorkspaceMainColumn
         lang={lang}
-        compactionStatus={compactionStatus}
-        uiSessionId={uiSessionId}
         activeNotebookId={activeNotebookId}
         activeNotebookName={activeNotebookName}
         onSaveAIResponseAsNote={handleSaveAIResponseAsNote}
@@ -5934,6 +5928,8 @@ engineRef.current?.abort();
           onModeChange: handleModeChange,
           projectPath: currentProject?.path,
           currentSessionId: currentSession?.id,
+          criticalCompactionNotice,
+          onDismissCriticalCompactionNotice: () => setCriticalCompactionNotice(null),
           onCitationClick: activeNotebookId ? handleCitationClick : undefined,
           onSourceClick: activeNotebookId ? handleSourceClick : undefined,
           notebookId: activeNotebookId || undefined,

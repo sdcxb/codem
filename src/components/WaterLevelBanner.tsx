@@ -1,6 +1,13 @@
 /**
  * 上下文水位的**常驻提示条**（第 122 轮）。
  *
+ * ## 2026-12-23：产品里改为“关键压缩提示”
+ *
+ * 用户实报：每次上下文接近水位都弹一条大横幅，普通压缩也弹，既打扰又占空间。
+ * 现在 ChatPanel 用 `mode="compaction-notice"`：普通自动压缩完全无感，只有同一会话
+ * 累计到 `COMPACTION_NOTICE_EVERY` 次成功压缩后，App 才下发 `criticalNotice` 显示一次；
+ * 用户关掉/查看详情后继续静默。`mode="water"` 的水位自动提示只保留给独立判据/旧调用。
+ *
  * ## 为什么必须有一个"不用打开面板就能看到"的水位提示
  *
  * 第 122 轮之前的现状（用户实际遇到的问题）：
@@ -60,11 +67,28 @@ export interface WaterLevelBannerProps {
   sessionId: string;
   /** 「查看上下文详情」→ 打开既有的 ContextMonitor 面板 */
   onOpenDetail: () => void;
+  /**
+   * `water`（默认）：原来的水位风险提示（保留给独立判据/旧调用）。
+   * `compaction-notice`：**只在关键压缩节拍**接收 App 下发的提示；普通水位不再自动打扰。
+   * 产品里的 ChatPanel 走 `compaction-notice`。
+   */
+  mode?: "water" | "compaction-notice";
+  /** App 在整个会话累计到关键压缩节拍时下发；只对当前会话显示一次 */
+  criticalNotice?: { sessionId?: string; compactions: number } | null;
+  /** 用户关闭/查看详情后由 App 清掉，之后普通压缩继续静默 */
+  onDismissCriticalNotice?: () => void;
 }
 
-export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerProps) {
+export function WaterLevelBanner({
+  sessionId,
+  onOpenDetail,
+  mode = "water",
+  criticalNotice = null,
+  onDismissCriticalNotice,
+}: WaterLevelBannerProps) {
   const lang = useLang();
   const zh = lang === "zh";
+  const noticesOnly = mode === "compaction-notice";
   /**
    * 水位来自**共享模块**（`core/context/water-level.ts`），与 `ContextMonitor` 面板
    * 同一个函数、同一对分子分母 —— 第 72 轮那次"进度条 21% + 压力等级 临界"的自相矛盾
@@ -124,11 +148,12 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
    */
   const visible = useMemo(() => {
     if (!sessionId) return false;
+    if (noticesOnly) return false;
     if (drop && (drop.droppedMessages > 0 || drop.strippedToolCalls > 0)) return true;
     if (!stableRiskVisible) return false;
     if (dismissedAt !== null && level.ratio < dismissedAt + RE_ALERT_DELTA) return false;
     return true;
-  }, [sessionId, stableRiskVisible, level.ratio, dismissedAt, drop]);
+  }, [sessionId, noticesOnly, stableRiskVisible, level.ratio, dismissedAt, drop]);
 
   const dismiss = useCallback(() => setDismissedAt(level.ratio), [level.ratio]);
 
@@ -336,6 +361,64 @@ export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerPr
       setBusy(null);
     }
   }, [busy, sessionId, createSession, zh]);
+
+  const activeCriticalNotice =
+    noticesOnly && criticalNotice && (!criticalNotice.sessionId || criticalNotice.sessionId === sessionId)
+      ? criticalNotice
+      : null;
+
+  /**
+   * 关键压缩提示：只在累计到节拍时出现一次。
+   * 不沿用上面两段水位文案——这里说的是「已经压过多次，细节被摘要替代」，
+   * 不是「马上要满，赶紧处理」。标题只留一行，详情交给用户主动打开的面板。
+   */
+  if (activeCriticalNotice) {
+    const count = Math.max(1, Math.floor(Number(activeCriticalNotice.compactions) || 1));
+    return (
+      <div
+        className="water-level-banner is-compact is-compaction-notice"
+        role="status"
+        aria-live="polite"
+        data-testid="compaction-critical-notice"
+        data-compactions={count}
+      >
+        <span className="water-level-icon" aria-hidden="true">
+          <AlertTriangle className="icon-md" />
+        </span>
+        <div className="water-level-body">
+          <div className="water-level-title">
+            {zh
+              ? `最近已自动压缩 ${count} 次，较早的对话细节可能已被摘要替代。`
+              : `Context was auto-compacted ${count} times recently; earlier details may have been summarized.`}
+          </div>
+        </div>
+        <div className="water-level-actions">
+          <button
+            type="button"
+            className="water-level-btn"
+            onClick={() => {
+              onDismissCriticalNotice?.();
+              onOpenDetail();
+            }}
+            title={zh ? "查看上下文详情" : "View context details"}
+          >
+            <Layers className="icon-sm" />
+            {zh ? "查看详情" : "Details"}
+          </button>
+          <button
+            type="button"
+            className="water-level-close"
+            onClick={() => onDismissCriticalNotice?.()}
+            aria-label={zh ? "关闭关键压缩提示" : "Dismiss compaction notice"}
+            title={zh ? "关闭关键压缩提示" : "Dismiss compaction notice"}
+            data-testid="compaction-critical-notice-close"
+          >
+            <X className="icon-sm" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!visible && !note) return null;
 

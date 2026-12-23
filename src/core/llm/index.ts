@@ -1069,6 +1069,15 @@ function readContextCompactionThreshold(): number {
       },
     );
 
+    // 会话级窗口：水位/上下文面板按**本会话**的模型窗口读取，不能被别的 loop 全局覆盖。
+    if (sessionId && contextWindow) {
+      try {
+        getTokenTracker().setSessionContextWindow(sessionId, contextWindow);
+      } catch {
+        /* 纯展示兜底，失败不影响循环 */
+      }
+    }
+
     // R5: 将 Cordis Context 传入 AgenticLoop
     if (this.ctx) loop.setContext(this.ctx);
 

@@ -215,6 +215,15 @@ export class TokenTracker {
 
   /** 模型上下文窗口大小 */
   private contextWindow: number;
+  /**
+   * 每会话的模型窗口。
+   *
+   * 全局 `contextWindow` 会被别的会话/子代理的 loop 覆盖；水位与上下文面板
+   * 读它就会把 1M 模型显示成上一个会话的 128k，进而出现「已经 140%，但这次
+   * 请求清单只有 10%」的自相矛盾。写侧在创建 loop / 运行 loop 时按 sessionId
+   * 记住真实窗口；读侧优先取该会话自己的值，拿不到才回退全局。
+   */
+  private sessionContextWindows = new Map<string, number>();
 
   constructor(contextWindow: number = 128000) {
     this.contextWindow = contextWindow;
@@ -428,11 +437,38 @@ export class TokenTracker {
       cacheReported: false,
     };
     this.history = [];
+    this.sessionContextWindows.clear();
   }
 
   /** 设置上下文窗口大小 */
   setContextWindow(size: number): void {
     this.contextWindow = size;
+  }
+
+  /**
+   * 记录某个会话当前模型窗口。每个会话一份，避免多个 loop 互相覆盖。
+   * 只接受有限正数；非法值不污染已有记录。
+   */
+  setSessionContextWindow(sessionId: string, size: number): void {
+    if (!sessionId) return;
+    const n = Math.floor(Number(size));
+    if (!Number.isFinite(n) || n <= 0) return;
+    this.sessionContextWindows.set(sessionId, n);
+    if (this.sessionContextWindows.size > 256) {
+      const oldest = this.sessionContextWindows.keys().next().value as string | undefined;
+      if (oldest) this.sessionContextWindows.delete(oldest);
+    }
+  }
+
+  /** 某会话记住的模型窗口；没有记录返回 0（让调用方决定回退）。 */
+  getSessionContextWindow(sessionId: string): number {
+    if (!sessionId) return 0;
+    return this.sessionContextWindows.get(sessionId) ?? 0;
+  }
+
+  /** 测试隔离：清空所有会话级窗口记录。 */
+  clearSessionContextWindows(): void {
+    this.sessionContextWindows.clear();
   }
 
   /** 当前生效的模型上下文窗口（token）。 */

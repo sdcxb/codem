@@ -8,7 +8,7 @@
  * 事实上右栏入参已经漂过一次（hub 少传三个字段）。所以判据分两层：
  *
  *   1. **运行时结构**：`WorkspaceFrame` 的三个分支各自把 sidebar / main / rightRail 摆到正确位置；
- *      `WorkspaceMainColumn` 的节点顺序与迁移前逐节点一致（压缩横幅 → 笔记本横幅 → 会话 → 终端 → 页签 → 游戏）；
+ *      `WorkspaceMainColumn` 的节点顺序与迁移前逐节点一致（笔记本横幅 → 会话 → 终端 → 页签 → 游戏）；
  *   2. **源码约束**：`App.tsx` 里这些块只能各出现一次（防回退到"再复制一份"）。
  *
  * 说明：这里不断言"像素一致"——那由批次账本里的布局指纹负责（2021 元素逐矩形相同）。
@@ -72,8 +72,6 @@ const node = (label: string) => <div data-testid={label} />;
 function mainColumnProps(overrides: Partial<WorkspaceMainColumnProps> = {}): WorkspaceMainColumnProps {
   return {
     lang: "zh",
-    compactionStatus: null,
-    uiSessionId: null,
     activeNotebookId: null,
     activeNotebookName: "",
     onSaveAIResponseAsNote: () => {},
@@ -152,19 +150,6 @@ describe("WorkspaceMainColumn：节点顺序与渲染条件", () => {
     expect(container.querySelector('[data-testid="slot-app.conversation"]')).toBeTruthy();
     expect(container.querySelector(".terminal-drawer")).toBeTruthy();
     expect(screen.getByTestId("terminal-node")).toBeTruthy();
-  });
-
-  it("压缩横幅只在 sessionId 与当前会话一致时出现", () => {
-    const { container, rerender } = render(
-      <WorkspaceMainColumn {...mainColumnProps({ uiSessionId: "s-1", compactionStatus: { sessionId: "s-2", active: true } })} />,
-    );
-    expect(container.querySelector(".compaction-banner")).toBeNull();
-
-    rerender(
-      <WorkspaceMainColumn {...mainColumnProps({ uiSessionId: "s-1", compactionStatus: { sessionId: "s-1", active: true } })} />,
-    );
-    expect(container.querySelector(".compaction-banner")).toBeTruthy();
-    expect(container.querySelector(".compaction-banner")!.textContent).toContain("正在压缩上下文");
   });
 
   it("笔记本横幅的三颗按钮都在（保存 / 返回工作区 / 关闭），关闭会清空三个状态", () => {

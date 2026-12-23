@@ -3,7 +3,7 @@
   "mutations": [
     {
       "id": "MUT-1 回执重新混进风险提示条（回到旧渲染）",
-      "why": "WB-10 / WB-12：只要有过一次回执就继续以『上下文压力偏高（已用 N%）』+ 两个按钮的形态渲染 —— 这正是真机上『水位已回到 1% 却还报警、且刚做完的动作看起来没做』的根因",
+      "why": "WB-11：只要有过一次回执就继续以『上下文压力偏高（已用 N%）』+ 完整风险按钮的形态渲染 —— 这正是真机上『刚做完的动作看起来没做』的根因",
       "patches": [
         {
           "file": "src/components/WaterLevelBanner.tsx",
@@ -15,13 +15,13 @@
       "expectRed": true
     },
     {
-      "id": "MUT-2 交接成功后取消『已处理』状态（回到 setDismissedAt(null)）",
-      "why": "WB-10：交接成功后提示条必须收起（记一笔 dismissed）；写回 null 等于把『用户已经处理过』抹掉 ⇒ 提示条继续留着",
+      "id": "MUT-2 普通水位在关键压缩模式下仍自动弹出（退回每次水位都打扰）",
+      "why": "CN-1：compaction-notice 模式下 90% 水位也不许自动显示；只有 App 下发的 criticalNotice 才显示",
       "patches": [
         {
           "file": "src/components/WaterLevelBanner.tsx",
-          "from": "      setDismissedAt(level.ratio);\n    } catch (e) {",
-          "to": "      setDismissedAt(null);\n    } catch (e) {"
+          "from": "    if (noticesOnly) return false;",
+          "to": "    if (false) return false;"
         }
       ],
       "tests": ["src/test/context-water-level-banner.test.tsx"],
@@ -59,8 +59,8 @@
       "patches": [
         {
           "file": "src/components/WaterLevelBanner.tsx",
-          "from": "export function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerProps) {",
-          "to": "// 反向对照：只加一行注释\nexport function WaterLevelBanner({ sessionId, onOpenDetail }: WaterLevelBannerProps) {"
+          "from": "export function WaterLevelBanner({\n  sessionId,\n  onOpenDetail,",
+          "to": "// 反向对照：只加一行注释\nexport function WaterLevelBanner({\n  sessionId,\n  onOpenDetail,"
         }
       ],
       "tests": ["src/test/context-water-level-banner.test.tsx"],

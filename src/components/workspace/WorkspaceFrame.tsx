@@ -4,7 +4,7 @@
  * ## 为什么会有这个文件
  *
  * 重构前 `App.tsx` 把**同一段主区**复制了三份（hub 5634–5765 / dream 5766–5888 / 默认 5889–6033）：
- * 压缩横幅 → 笔记本横幅 → `ChatPanel` → 终端抽屉 → 四个可选页签 → 游戏。
+ * 笔记本横幅 → `ChatPanel` → 终端抽屉 → 四个可选页签 → 游戏。
  * 三份去掉换行差异后**逐 token 相同**（读代码核对过），所以任何主界面改动都要改三遍，
  * 而且三份会逐渐漂移（右栏入参已经漂了一次，见下）。
  *
@@ -23,31 +23,18 @@
  */
 
 import type { ComponentProps, ReactNode } from "react";
-import { BookOpen, CheckCircle, FolderOpen, Save, Terminal, X } from "lucide-react";
+import { BookOpen, FolderOpen, Save, Terminal, X } from "lucide-react";
 import { SlotBridge } from "../../core/slots/SlotBridge";
 import { ChatPanel } from "../ChatPanel";
 import { HubLayout } from "../HubLayout";
 import { DreamLayout } from "../DreamLayout";
 import type { SkinId } from "../../core/theme/types";
 
-/** 压缩横幅的状态形状（与 App 里 `compactionStatus` 同源，只用到这几个字段） */
-interface CompactionBannerStatus {
-  sessionId?: string;
-  active: boolean;
-  skipped?: boolean;
-  skipReason?: string | null;
-  messagesRemoved?: number;
-}
-
 /** `ChatPanel` 的入参（直接复用组件类型，避免手抄 20 个字段时漏一个） */
 type ChatPanelProps = ComponentProps<typeof ChatPanel>;
 
 export interface WorkspaceMainColumnProps {
   lang: "zh" | "en";
-
-  /** 压缩横幅：只在"当前会话"上显示（判断条件原样搬过来） */
-  compactionStatus: CompactionBannerStatus | null;
-  uiSessionId: string | null;
 
   /** 笔记本模式横幅：原样搬 setters，保证点击行为逐条一致 */
   activeNotebookId: string | null;
@@ -77,7 +64,6 @@ export interface WorkspaceMainColumnProps {
  *
  * ```
  * div.main-area > div.panel-right > div.panel-content
- *   ├─ 压缩横幅（条件）
  *   ├─ 笔记本横幅（条件）
  *   ├─ ChatPanel（bottomTab 为 chat/terminal 时）
  *   ├─ 终端抽屉（bottomTab 为 terminal 时）
@@ -87,8 +73,6 @@ export interface WorkspaceMainColumnProps {
  */
 export function WorkspaceMainColumn({
   lang,
-  compactionStatus,
-  uiSessionId,
   activeNotebookId,
   activeNotebookName,
   onSaveAIResponseAsNote,
@@ -108,19 +92,6 @@ export function WorkspaceMainColumn({
     <div className="main-area">
       <div className="panel-right">
         <div className="panel-content">
-          {compactionStatus && compactionStatus.sessionId === uiSessionId && (
-            <div className={`compaction-banner ${compactionStatus.active ? "compaction-active" : "compaction-done"}`}>
-              {compactionStatus.active ? (
-                <><span className="compaction-spinner" /> 正在压缩上下文...</>
-              ) : (
-                compactionStatus.skipped ? (
-                  <div className="compaction-skipped-hint">{compactionStatus.skipReason ?? "当前没有可压缩的内容"}</div>
-                ) : (
-                  <><CheckCircle size={16} className="icon-inline-gap" /> 上下文已压缩{compactionStatus.messagesRemoved ? `（移除 ${compactionStatus.messagesRemoved} 条旧消息）` : ""}</>
-                )
-              )}
-            </div>
-          )}
           {activeNotebookId && (
             <div className="notebook-mode-banner">
               <span className="notebook-mode-icon"><BookOpen size={16} /></span>

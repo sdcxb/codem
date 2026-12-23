@@ -48,6 +48,35 @@ import { useAppStore } from "../../store";
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
 
 /**
+ * 当前会话的模型窗口。
+ *
+ * **不能直接读全局 `TokenTracker.contextWindow`**：它会被其他会话/子代理的
+ * loop 覆盖。2026-12-23 真机截图就是：请求清单按 1,048,576 算出 10%，而右侧
+ * 面板按全局残留的 128k 算出 140%，于是横幅一直喊「上下文即将满」。
+ *
+ * 优先级：
+ * 1. 该会话 loop 创建/运行后登记的窗口（`setSessionContextWindow`）；
+ * 2. 没有活动 loop 时，才使用全局窗口（旧路径/旧测试的兜底）；
+ * 3. 都拿不到再用 128k 兜底。
+ */
+export function resolveSessionContextWindow(sessionId: string): number {
+  if (!sessionId) return getTokenTracker().getContextWindow() || FALLBACK_CONTEXT_WINDOW;
+  try {
+    const own = getTokenTracker().getSessionContextWindow(sessionId);
+    if (Number.isFinite(own) && own > 0) return own;
+  } catch {
+    /* 时钟/端口异常不阻止回退 */
+  }
+  try {
+    const fromTracker = getTokenTracker().getContextWindow();
+    if (Number.isFinite(fromTracker) && fromTracker > 0) return fromTracker;
+  } catch {
+    /* 回退 128k */
+  }
+  return FALLBACK_CONTEXT_WINDOW;
+}
+
+/**
  * 水位的**唯一阈值来源**（与 `core/context/context.ts::PRESSURE_THRESHOLDS` 同源）。
  *
  * 这里不重新定义数字 —— 只给 `summarizeDisplayPressure` 算出的等级起名字，
@@ -227,7 +256,7 @@ export function readContextWaterLevel(sessionId: string): ContextWaterLevel {
       }
       return UNKNOWN_WATER_LEVEL;
     }
-    const contextWindow = getTokenTracker().getContextWindow() || FALLBACK_CONTEXT_WINDOW;
+    const contextWindow = resolveSessionContextWindow(sessionId);
     const overhead = requestOverheadTokens();
     const snapshot = readRequestContext(sessionId);
     const requestKey = snapshot ? `${snapshot.at}:${snapshot.promptTokens}` : "";

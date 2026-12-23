@@ -66,7 +66,7 @@ describe("CW-02: estimateMessagesTokens — baseline 不再忽略消息增长", 
 describe("CW-03: AgenticLoop — 模型感知窗口接入链路", () => {
   it("run() 开头调用 resolveModelContextWindow", () => {
     const src = readAgenticLoopSource();
-    expect(src).toContain("await this.resolveModelContextWindow()");
+    expect(src).toContain("await this.resolveModelContextWindow(sessionId)");
     expect(src).toContain("resolveModelContextWindow");
     expect(src).toContain("setContextWindow");
   });
@@ -81,6 +81,18 @@ describe("CW-03: AgenticLoop — 模型感知窗口接入链路", () => {
     const src = readAgenticLoopSource();
     expect(src).toContain("contextWindow?: number");
     expect(src).toContain("contextWindow: 128000");
+  });
+
+  it("CW-03b: 会话级窗口按 sessionId 记住，不被全局窗口覆盖", () => {
+    const tracker = new TokenTracker(128_000);
+    tracker.setSessionContextWindow("s-1m", 1_048_576);
+    tracker.setSessionContextWindow("s-400k", 400_000);
+    tracker.setContextWindow(128_000);
+    expect(tracker.getSessionContextWindow("s-1m")).toBe(1_048_576);
+    expect(tracker.getSessionContextWindow("s-400k")).toBe(400_000);
+    expect(tracker.getSessionContextWindow("missing")).toBe(0);
+    tracker.clearSessionContextWindows();
+    expect(tracker.getSessionContextWindow("s-1m")).toBe(0);
   });
 });
 

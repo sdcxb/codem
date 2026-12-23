@@ -40,11 +40,16 @@ import { acquireCompactionLock, releaseCompactionLock } from "../core/llm/compac
 /** 自动压缩阈值的兜底默认（与 AgenticLoop 默认值同源；设置面板那一档已接进引擎，这里只做兜底） */
 const ENGINE_COMPACTION_THRESHOLD = 0.8;
 
-import { getTokenTracker, estimateTokens } from "../core/llm/token-tracker";
+import { estimateTokens } from "../core/llm/token-tracker";
 import { pruneStaleToolResults } from "../core/llm/context-fold";
 import { getSettingJSON } from "../core/storage/settings";
 import { reportActionFailure, reportPersistFailure } from "../core/storage/persist-failure";
-import { FALLBACK_CONTEXT_WINDOW, readContextWaterLevel, readLastExactWater } from "../core/context/water-level";
+import {
+  FALLBACK_CONTEXT_WINDOW,
+  readContextWaterLevel,
+  readLastExactWater,
+  resolveSessionContextWindow,
+} from "../core/context/water-level";
 import { readLastCompletedRequest } from "../core/llm/request-context";
 import { buildContextEpochMetadata, contextCutoffExclusions } from "../core/context/context-view";
 /**
@@ -96,6 +101,8 @@ import { FullHistoryPanel } from "./FullHistoryPanel";
 interface ContextMonitorProps {
   sessionId: string;
   visible: boolean;
+  /** 顶部“收起”按钮：把右侧浮动面板关掉（由 ChatPanel 控制） */
+  onClose?: () => void;
 }
 
 // 默认 budget，让面板在无会话时也能显示。
@@ -579,7 +586,7 @@ export function manualCompact(sessionId: string): {
    */
   const markerId = nextCompactionMarkerId("manual");
   /* ★ 用户现场：压缩后要如实报出「压到什么水平」（折叠阶梯已在读路径上处理远处的工具输出） */
-  const windowForTarget = getTokenTracker().getContextWindow() || 128000;
+  const windowForTarget = resolveSessionContextWindow(sessionId);
   const availableForTarget = Math.max(16000, Math.round(windowForTarget * 0.9));
   const targetTokens = Math.floor(availableForTarget * 0.65);
   const keepTokensNow = () =>
@@ -682,7 +689,7 @@ export function manualCompact(sessionId: string): {
   }
 }
 
-export function ContextMonitor({ sessionId, visible }: ContextMonitorProps) {
+export function ContextMonitor({ sessionId, visible, onClose }: ContextMonitorProps) {
   /** 刷新入口的 ref（订阅在另一个 effect 里，不能把订阅塞进定时器 effect 的依赖） */
   const updateRef = useRef<() => void>(() => {});
 
@@ -1003,7 +1010,7 @@ export function ContextMonitor({ sessionId, visible }: ContextMonitorProps) {
           setBasisUsage(null);
         }
 
-        const contextWindow = getTokenTracker().getContextWindow() || DEFAULT_BUDGET.total;
+        const contextWindow = resolveSessionContextWindow(sessionId);
         setContextWindowTokens(contextWindow);
         /**
          * ★ 真机缺陷修复（第三处口径）：面板的"占用"必须与**引擎实际发出去的那一份**同一把尺子 ——
@@ -1288,7 +1295,7 @@ export function ContextMonitor({ sessionId, visible }: ContextMonitorProps) {
       const visible = listVisibleMessages(sessionId);
       setMessageCount(visible.length);
       const contextManager = getContextManager();
-      const contextWindow = getTokenTracker().getContextWindow() || DEFAULT_BUDGET.total;
+      const contextWindow = resolveSessionContextWindow(sessionId);
       const budgetTokens = summarizeModelContext(
         pruneStaleToolResults(visible as any[]),
         contextWindow,
@@ -1380,15 +1387,27 @@ export function ContextMonitor({ sessionId, visible }: ContextMonitorProps) {
       <div className="context-monitor-header">
         <span className="context-monitor-icon" aria-hidden="true" />
         <span>上下文状态{!sessionId && "（未选择会话）"}</span>
-        <button
-          className="context-history-open context-history-close"
-          style={{ marginLeft: "auto" }}
-          disabled={!sessionId}
-          onClick={() => setShowHistory(true)}
-          title="查看包含压缩前旧消息的完整历史（只读）"
-        >
-          完整历史
-        </button>
+        <div className="context-monitor-header-actions">
+          <button
+            className="context-history-open context-history-close"
+            disabled={!sessionId}
+            onClick={() => setShowHistory(true)}
+            title="查看包含压缩前旧消息的完整历史（只读）"
+          >
+            完整历史
+          </button>
+          {onClose && (
+            <button
+              className="context-history-open context-history-close"
+              onClick={onClose}
+              title="收起上下文面板"
+              aria-label="收起上下文面板"
+              data-testid="context-monitor-collapse"
+            >
+              收起
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="context-monitor-body">

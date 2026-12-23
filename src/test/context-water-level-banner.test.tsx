@@ -459,3 +459,64 @@ describe("第 191 波 · 回执不许混进风险提示条（真机报的「已�
     expect(queryByTestId("water-level-title")!.textContent).toContain("即将满");
   });
 });
+
+describe("关键压缩提示（普通压缩静默之后）", () => {
+  it("CN-1: 普通水位不再自动显示；只在关键压缩节拍出现一条可关闭提示", () => {
+    Object.assign(levelBox, { used: 81000, available: 115200, ratio: 0.92, percent: 92, level: 3 });
+    const onOpen = vi.fn();
+    const onDismiss = vi.fn();
+    const props = {
+      sessionId: SESSION,
+      onOpenDetail: onOpen,
+      mode: "compaction-notice" as const,
+      onDismissCriticalNotice: onDismiss,
+    };
+    const { queryByTestId, rerender } = render(
+      createElement(WaterLevelBanner, { ...props, criticalNotice: null }),
+    );
+    expect(queryByTestId("water-level-banner"), "90% 的普通水位不再自动打扰").toBeNull();
+    expect(queryByTestId("compaction-critical-notice")).toBeNull();
+
+    rerender(
+      createElement(WaterLevelBanner, {
+        ...props,
+        criticalNotice: { sessionId: SESSION, compactions: 5 },
+      }),
+    );
+    const el = queryByTestId("compaction-critical-notice");
+    expect(el, "关键压缩提示必须出现").not.toBeNull();
+    expect(el!.textContent).toContain("5 次");
+    expect(el!.getAttribute("data-compactions")).toBe("5");
+    fireEvent.click(queryByTestId("compaction-critical-notice-close")!);
+    expect(onDismiss, "关闭后由 App 清掉提示").toHaveBeenCalledTimes(1);
+  });
+
+  it("CN-2: 查看详情后关闭提示并打开上下文面板", () => {
+    const onOpen = vi.fn();
+    const onDismiss = vi.fn();
+    const { queryByTestId } = render(
+      createElement(WaterLevelBanner, {
+        sessionId: SESSION,
+        onOpenDetail: onOpen,
+        mode: "compaction-notice",
+        criticalNotice: { sessionId: SESSION, compactions: 5 },
+        onDismissCriticalNotice: onDismiss,
+      }),
+    );
+    fireEvent.click(queryByTestId("compaction-critical-notice")!.querySelector("button")!);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("CN-3: 关键压缩提示按会话过滤，别的会话不显示", () => {
+    const { queryByTestId } = render(
+      createElement(WaterLevelBanner, {
+        sessionId: SESSION,
+        onOpenDetail: () => {},
+        mode: "compaction-notice",
+        criticalNotice: { sessionId: "s-other", compactions: 5 },
+      }),
+    );
+    expect(queryByTestId("compaction-critical-notice")).toBeNull();
+  });
+});

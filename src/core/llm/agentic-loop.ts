@@ -2645,7 +2645,7 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     // from the provider and sync it into TokenTracker. Without this the
     // tracker keeps its 128k default, so 1M-window models (MiMo/DeepSeek/
     // Gemini) hit the 0.8 compaction threshold after only a few turns.
-    await this.resolveModelContextWindow();
+    await this.resolveModelContextWindow(sessionId);
 
     // R3-3.4: Crash repair — fix incomplete tool calls from previous session
     try {
@@ -8105,14 +8105,20 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
    * TokenTracker. Uses the provider's model list (dynamic + static).
    * Falls back to the configured default when the model is unknown.
    */
-  private async resolveModelContextWindow(): Promise<void> {
+  private async resolveModelContextWindow(sessionId?: string): Promise<void> {
     try {
       const model = this.config.model || (this.provider as any).id;
       const models = await this.provider.listModels();
       const match = models.find((m: any) => m.id === model);
       if (match?.contextWindow) {
         getTokenTracker().setContextWindow(match.contextWindow);
+        if (sessionId) getTokenTracker().setSessionContextWindow(sessionId, match.contextWindow);
         console.log(`[AgenticLoop] Model-aware context window: ${model} = ${match.contextWindow} tokens`);
+      } else if (sessionId && this.config.contextWindow) {
+        getTokenTracker().setSessionContextWindow(sessionId, this.config.contextWindow);
+        console.log(
+          `[AgenticLoop] Model-aware context window (config fallback): ${model} = ${this.config.contextWindow} tokens`,
+        );
       }
     } catch (e) {
       console.warn(`[AgenticLoop] Failed to resolve context window (keeping default):`, e);
