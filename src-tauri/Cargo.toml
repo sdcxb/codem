@@ -1,6 +1,6 @@
 [package]
 name = "codem"
-version = "1.18.30"
+version = "1.18.31"
 description = "Codem - AI Coding Assistant"
 authors = ["Codem"]
 license = "MIT"
@@ -84,4 +84,3 @@ tempfile = "3.27.0"
 [dependencies.tokio-util]
 version = "0.7"
 features = ["io"]
-

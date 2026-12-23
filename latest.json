@@ -1,15 +1,15 @@
 {
-  "version": "1.18.30",
-  "notes": "压缩循环、沙箱误报、目标规划超时、默认暗色配色；DSH 风格逐轮交付卡片",
-  "pub_date": "2026-12-22T07:50:50Z",
+  "version": "1.18.31",
+  "notes": "普通自动压缩静默；关键压缩每 5 次提示一次；上下文面板新增收起按钮",
+  "pub_date": "2026-12-23T03:24:12Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1JMVU5zdTdCcXV3ajJHYkZQRFBkQTk2eUxNa3JWQnhCRUxMeHpPdUtmV3lsZlY2OW56elU3Q2RIK2RxOGpicG5VN1JqNGFjNWRCMXd3UlR2K2ZxUUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTI1ODQ2CWZpbGU6Q29kZW1fMS4xOC4zMF94NjQtc2V0dXAuZXhlCmltbVZXVmRSY1c4dGJnenN3L0p6cDJ4bDlwdkV2czd2RDV6N1k2Q1gyNDJKREZlTENWcHkrZkFxUHJMZmI1djBVd294U25pVEcrOE5UdEZzSnpoVkF3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.30/Codem_1.18.30_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2NQRkRWYTVxNHBqRTlNTEpld0szYVJEUjNIZVdPSlpOenA3amlBcVJrY3p2TU9XRmJQdGVaVm82UmcvK1dock9DeXJtd1BSRzRucjR5dCt3eXBPT1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk2MjQ4CWZpbGU6Q29kZW1fMS4xOC4zMV94NjQtc2V0dXAuZXhlClltM3NkbTBVeDZocTMwWENIL3dITStpT0NzcEd6RXRSdDc0T21xNUlrTUkxWGhOOWNENnkwdmsxMWV2NW5HU0FjVFgyWThqbklxUG1SYzNQVjlCVEJRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.31/Codem_1.18.31_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1JMVU5zdTdCcXV3ajJHYkZQRFBkQTk2eUxNa3JWQnhCRUxMeHpPdUtmV3lsZlY2OW56elU3Q2RIK2RxOGpicG5VN1JqNGFjNWRCMXd3UlR2K2ZxUUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTI1ODQ2CWZpbGU6Q29kZW1fMS4xOC4zMF94NjQtc2V0dXAuZXhlCmltbVZXVmRSY1c4dGJnenN3L0p6cDJ4bDlwdkV2czd2RDV6N1k2Q1gyNDJKREZlTENWcHkrZkFxUHJMZmI1djBVd294U25pVEcrOE5UdEZzSnpoVkF3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.30/Codem_1.18.30_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2NQRkRWYTVxNHBqRTlNTEpld0szYVJEUjNIZVdPSlpOenA3amlBcVJrY3p2TU9XRmJQdGVaVm82UmcvK1dock9DeXJtd1BSRzRucjR5dCt3eXBPT1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk2MjQ4CWZpbGU6Q29kZW1fMS4xOC4zMV94NjQtc2V0dXAuZXhlClltM3NkbTBVeDZocTMwWENIL3dITStpT0NzcEd6RXRSdDc0T21xNUlrTUkxWGhOOWNENnkwdmsxMWV2NW5HU0FjVFgyWThqbklxUG1SYzNQVjlCVEJRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.31/Codem_1.18.31_x64-setup.exe"
     }
   }
 }

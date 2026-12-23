@@ -1,6 +1,6 @@
-# Codem 项目文档集（2026-12-22 更新）
+# Codem 项目文档集（2026-12-23 更新）
 
-> **基线**：`master` @ 代码提交见 `git log -1`（v1.18.30 本地构建，未发布）｜ 文档集提交见 `git log -1` ｜ 版本 **1.18.30**（2026-12-22，本地构建候选）
+> **基线**：`master` @ 代码提交见 `git log -1`（v1.18.31 已发布，GitHub Latest）｜ 文档集提交见 `git log -1` ｜ 版本 **1.18.31**（2026-12-23，稳定版）
 > **用途**：把「长期演进后散落在 170+ 份文档里的现状」重新收拢成一套**可交接、可核查、可分维度阅读**的文档。
 > **适用对象**：人类开发者、任何大模型 / Agent 平台、以及未来的维护会话。
 
@@ -14,9 +14,9 @@
 - Rust 侧 `src-tauri/src` 约 **2.15 万行**，`lib.rs` 单文件 7883 行；
 - SQLite **46 张实表** + FTS + 审计表；Tauri **139 个命令注解**；
 - `src/core/` **64 个子域**，`src/components/` 160 个顶层组件 + 6 个子目录；
-- **1074 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-22 实测）**（见 `09-CURRENT-STATE.md`）。
+- **1076 文件 / 10946 用例（10928 通过、18 跳过、0 失败；2026-12-23 实测）**（见 `09-CURRENT-STATE.md`）。
 
-旧文档的问题不是“少”，而是**多且互相矛盾**：`docs/PROJECT-GUIDE.md` 有 823 KB，仍以 1.16.305 的口径写“当前状态”；`AGENTS.md` 已更新到 1.18.30 的版本/测试数与文档指针，但详细状态仍以本套为准；`docs/GAP-LIST.md` 的版本记录停在 1.16.305；`docs/NEW-SESSION-START.md` 已于 2026-12-15 重写为短入口；`docs/HANDOVER-2026-10-17.md` 停在 1.16.329。新会话读旧文档仍可能拿到过期结论。
+旧文档的问题不是“少”，而是**多且互相矛盾**：`docs/PROJECT-GUIDE.md` 有 823 KB，仍以 1.16.305 的口径写“当前状态”；`AGENTS.md` 已更新到 1.18.31 的版本/测试数与文档指针，但详细状态仍以本套为准；`docs/GAP-LIST.md` 的版本记录停在 1.16.305；`docs/NEW-SESSION-START.md` 已于 2026-12-15 重写为短入口；`docs/HANDOVER-2026-10-17.md` 停在 1.16.329。新会话读旧文档仍可能拿到过期结论。
 
 这套文档的原则是：**一份文档只回答一类问题；所有“当前”结论都标日期与基线；代码/测试优先于文档**。
 
@@ -99,19 +99,19 @@
 
 ---
 
-## 4. 当前事实基线（2026-12-22）
+## 4. 当前事实基线（2026-12-23）
 
 | 项 | 值 | 怎么核 |
 |---|---|---|
-| 版本 | **1.18.30**（2026-12-22 本地构建，未发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
-| 发布 | 未发布（本地安装包验证用） | `gh release list --limit 1` |
-| HEAD | 以 `git log -1` 为准（1.18.30 版本提交） | `git rev-parse --short HEAD` |
-| 分支 | `master`；本地已提交，远端推送受网络阻塞 | `git status -sb` |
-| TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-22 实测 exit 0） |
-| 全量测试 | **1074 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-22 实测）** | `npx vitest run`（2026-12-22 实测） |
+| 版本 | **1.18.31**（2026-12-23 已发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
+| 发布 | 已发布（v1.18.31 为 GitHub `Latest`） | `gh release list --limit 1` |
+| HEAD | 以 `git log -1` 为准（1.18.31 发布提交） | `git rev-parse --short HEAD` |
+| 分支 | `master`；发布提交与 `origin/master` 同步 | `git status -sb` |
+| TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-23 实测 exit 0） |
+| 全量测试 | **1076 文件 / 10946 用例（10928 通过、18 跳过、0 失败；2026-12-23 实测）** | `npx vitest run`（2026-12-23 实测） |
 | 已知失败 | **0** | 见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node **24.19.0** / npm **11.17.0** / rustc **1.97.1** | `node -v` 等 |
-| 工作区 | 1.18.30 改动本地已提交；`.codem/` 运行时与本地评审材料未跟踪，发布前逐项核对 | `git status --porcelain` |
+| 工作区 | 1.18.31 发布提交已包含；`.codem/` 运行时与本地评审材料未跟踪，不参与发布 | `git status --porcelain` |
 | 数据根 | `%APPDATA%\com.codem.app\`；库 `codem-db-rust.bin` | `src-tauri/src/storage.rs` |
 
 > **1.18.8 的主线**：项目级文档索引 + 大规模向量检索（IVF/int8/外存）+ 跨文档证据；接入 AI Code With（一把 key 选 GPT/DeepSeek/GLM/Kimi）；修 OCR 冷启动误报与「暂停免费模型插件后仍能选免费模型」。
