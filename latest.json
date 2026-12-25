@@ -1,15 +1,15 @@
 {
-  "version": "1.18.34",
-  "notes": "亮色 v5 墨白画廊配色",
-  "pub_date": "2026-12-25T07:15:59Z",
+  "version": "1.18.35",
+  "notes": "文件预览布局修复、全屏预览与 HTML 默认浏览器打开；宠物气泡样式修复",
+  "pub_date": "2026-12-25T09:11:58Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ZjOFdSREFmMk8zSHhiTkJiWUJkRTgvdFl2STZRVDFFYkFUdjVlZnI2N2NPaTNXaC9XK3ZBUkF1T3dnN0gwT0hEMkxEbldCK2hneXFuZFdVRDJBTGdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTgyOTUxCWZpbGU6Q29kZW1fMS4xOC4zNF94NjQtc2V0dXAuZXhlCnhLcHVRTUdCM1V5Slc2NE1LaTBxUVdMbWtTUGs0VzIzVEZha0hyMFhiSTZlRXA2bEtTc05GNmtoVmlqMjdaUDNPMXloT3Z0VG1GZGZIckVGS1Y2aEFBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.34/Codem_1.18.34_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1RXMlpRNG9KRmYrUWtmRXg1ZmNaR09jdk04VFZaeXpvMXhrVXRWazRoT2Z0WnlINnVPWklZZTcxYWZzQnBlaENBS00yNEg0bGw4OW9ybWcwMWxBK1FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTg5OTEyCWZpbGU6Q29kZW1fMS4xOC4zNV94NjQtc2V0dXAuZXhlCnNyL3hqNDFra1BzNk1qbmZLZUM4QmpuSmh4QjM0TEtXd1oxSlc3d09FKzA2aHhBeGRNN2FCVStSamxkRDlJWU5IWUkyOTh2K1poWis4QlZBOEJCZUFBPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.35/Codem_1.18.35_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1ZjOFdSREFmMk8zSHhiTkJiWUJkRTgvdFl2STZRVDFFYkFUdjVlZnI2N2NPaTNXaC9XK3ZBUkF1T3dnN0gwT0hEMkxEbldCK2hneXFuZFdVRDJBTGdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTgyOTUxCWZpbGU6Q29kZW1fMS4xOC4zNF94NjQtc2V0dXAuZXhlCnhLcHVRTUdCM1V5Slc2NE1LaTBxUVdMbWtTUGs0VzIzVEZha0hyMFhiSTZlRXA2bEtTc05GNmtoVmlqMjdaUDNPMXloT3Z0VG1GZGZIckVGS1Y2aEFBPT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.34/Codem_1.18.34_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1RXMlpRNG9KRmYrUWtmRXg1ZmNaR09jdk04VFZaeXpvMXhrVXRWazRoT2Z0WnlINnVPWklZZTcxYWZzQnBlaENBS00yNEg0bGw4OW9ybWcwMWxBK1FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTg5OTEyCWZpbGU6Q29kZW1fMS4xOC4zNV94NjQtc2V0dXAuZXhlCnNyL3hqNDFra1BzNk1qbmZLZUM4QmpuSmh4QjM0TEtXd1oxSlc3d09FKzA2aHhBeGRNN2FCVStSamxkRDlJWU5IWUkyOTh2K1poWis4QlZBOEJCZUFBPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.35/Codem_1.18.35_x64-setup.exe"
     }
   }
 }
