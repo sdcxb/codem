@@ -120,12 +120,6 @@ onModeChange?: (mode: CollaborationMode) => void;
 projectPath?: string;
 /** Current session ID for per-session streaming state */
 currentSessionId?: string;
-/**
- * 关键自动压缩提示（由 App 的会话级计数在下发节拍触发）。
- * 普通压缩不传任何 UI 状态；这里只在“压过多次”时出现一次。
- */
-criticalCompactionNotice?: { sessionId?: string; compactions: number } | null;
-onDismissCriticalCompactionNotice?: () => void;
 /** Called when user clicks a citation in notebook mode */
 onCitationClick?: (sourceName: string) => void;
 /** Called when user clicks a source in the metadata-driven sources panel */
@@ -448,7 +442,7 @@ const VirtualChatList = React.forwardRef<VirtualChatListHandle, VirtualChatListP
   },
 );
 
-export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, sidebarOpen = true, onFork, onRegenerate, onEditAndResend, onEditAndRewind, onReEdit, sessionId, connected, model, onModelChange, mode = "cli", providerId = "mimo", collaborationMode = "default", onModeChange, projectPath, currentSessionId, criticalCompactionNotice, onDismissCriticalCompactionNotice, onCitationClick, onSourceClick, notebookId }: ChatPanelProps) {
+export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, sidebarOpen = true, onFork, onRegenerate, onEditAndResend, onEditAndRewind, onReEdit, sessionId, connected, model, onModelChange, mode = "cli", providerId = "mimo", collaborationMode = "default", onModeChange, projectPath, currentSessionId, onCitationClick, onSourceClick, notebookId }: ChatPanelProps) {
 
   const lang = useLang();
   /*
@@ -1941,8 +1935,6 @@ setStepTooltipLocked(false);
       <WaterLevelBanner
         sessionId={currentSession?.id || ""}
         mode="compaction-notice"
-        criticalNotice={criticalCompactionNotice ?? null}
-        onDismissCriticalNotice={onDismissCriticalCompactionNotice}
         onOpenDetail={() => {
           setShowContextMonitor(true);
           setShowAgentPanel(false);

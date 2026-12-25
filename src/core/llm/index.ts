@@ -434,9 +434,27 @@ export class LLMEngine {
   readonly settings: SettingsManager;
   readonly profileManager: ReturnType<typeof getModelProfileManager>;
 
-private agenticLoop: AgenticLoop | null = null;
-/** Per-session agentic loop pool for parallel execution */
-private loopPool: Map<string, AgenticLoop> = new Map();
+  private agenticLoop: AgenticLoop | null = null;
+  /** Per-session agentic loop pool for parallel execution */
+  private loopPool: Map<string, AgenticLoop> = new Map();
+  /**
+   * 后台无感软压缩的**显式启用**开关。
+   *
+   * 默认关：这类任务会在回合结束后延迟发一次摘要模型调用，属于桌面交互层的优化；
+   * 无界面的引擎测试/脚本不该凭空多出后台请求。Codem 主窗口取得 engine 后调用
+   * `setBackgroundCompactionEnabled(true)` 打开（见 App 的 engine 初始化）。
+   */
+  private backgroundCompactionEnabled = false;
+
+  /**
+   * 打开/关闭回合结束后的后台软压缩。
+   *
+   * 目前只由主窗口在 engine 可用后打开。关闭不会打断已经在途的后台任务；
+   * 下一次 `run()` 会照常取消它（见 AgenticLoop.run 入口）。
+   */
+  setBackgroundCompactionEnabled(enabled: boolean): void {
+    this.backgroundCompactionEnabled = enabled === true;
+  }
 
   /**
    * ★ 全量审计（中）：把**压缩阈值**这类循环级配置推给池里所有已存在的 loop。
@@ -1859,6 +1877,10 @@ Report earlier as well whenever a partial finding changes what that agent should
           this.extractMemoriesFromSession(sessionId, memoryProjectId, { force: true }).catch(() => {});
         }
       },
+      onBackgroundCompactionUsage: (usage) => {
+        /* 后台压缩发生在本回合记账之后：用它自己的独立桶补记一条压缩成本。 */
+        this.recordCompactionUsage({ sessionId, usage });
+      },
       onTurnComplete: () => {
         if (memoryEnabled) {
           /**
@@ -2099,6 +2121,30 @@ Report earlier as well whenever a partial finding changes what that agent should
           ? (loop as any).getState()?.compactionUsage
           : undefined;
       this.recordCompactionUsage({ sessionId, usage: compactionUsage });
+
+      /**
+       * 用户读完上一轮后，给后台一次「无感软压缩」的机会：
+       * - 只有主会话 loop 才排期（scoped 子代理不在这里）；
+       * - 失败/中止的回合不排期（避免用户刚点停止又触发一笔摘要）；
+       * - 计时器/取消由 AgenticLoop 自己管，UI 不会弹任何压缩提示。
+       */
+      const canSoftCompact =
+        outcome.kind === "completed" ||
+        outcome.kind === "stopped" ||
+        outcome.kind === "overflow";
+      if (
+        canSoftCompact &&
+        this.backgroundCompactionEnabled &&
+        !failure &&
+        this.loopPool.get(sessionId) === loop &&
+        typeof (loop as any).scheduleBackgroundCompaction === "function"
+      ) {
+        try {
+          loop.scheduleBackgroundCompaction(sessionId);
+        } catch (e) {
+          console.warn("[BackgroundCompaction] 排期失败（不影响本回合）:", e);
+        }
+      }
     }
   }
 

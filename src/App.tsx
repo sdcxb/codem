@@ -444,7 +444,6 @@ import { PipelineNextStepDialog } from "./components/PipelineNextStepDialog";
 import { getAgentRegistry } from "./core/agent/agent";
 import type { ClarificationFormData } from "./core/llm/agentic-loop";
 import { describeTurnOutcome } from "./core/llm/turn-outcome";
-import { recordAutomaticCompaction } from "./core/context/compaction-notice";
 /**
  * 第 184 波（UI 审计 F1/F2/F3）：流式文本的**归属路由**与回合**收尾**抽成纯函数。
  * 判据见 `src/test/loop-stream-state-fixes.test.ts` —— 「在屏会话」从此**只有一份口径**。
@@ -1888,14 +1887,6 @@ abortControllersRef.current.clear();
     }
   }, [currentMode]);
 /**
- * 关键压缩提示：普通自动压缩完全不进 UI；只有会话累计到节拍（每 5 次成功压缩）
- * 才设置一次。用户关闭/查看详情后清空，后续压缩继续静默。
- */
-const [criticalCompactionNotice, setCriticalCompactionNotice] = useState<{
-  sessionId: string;
-  compactions: number;
-} | null>(null);
-/**
  * ★ 全量审计（中）：**手动压缩完成后重载聊天区** ——
  * 面板压缩会软删旧消息，但只有自动路径会 loadMessages；不重载时列表里那些消息还在（界面不一致）。
  */
@@ -1982,6 +1973,8 @@ useEffect(() => {
     if (engine) {
       console.log(`[App] llmEngine acquired after ${retry * 100}ms`);
       engineRef.current = engine
+      /* 桌面主窗口启用：回合结束后在用户阅读回复的空档做后台软压缩（不弹提示）。 */
+      engine.setBackgroundCompactionEnabled?.(true)
       clearInterval(timer)
       // engine 可用后立即尝试 configureEngine — 从 DB 读取正确的 model/mode
       // 避免 UI 长时间显示 _initialModel 的错误默认值
@@ -5099,22 +5092,7 @@ flushReasoningBuffer(session.id);
           }
 
           case "compaction_end": {
-            const removed = "messagesRemoved" in event ? event.messagesRemoved : 0;
-            const skipped = "skipped" in event ? Boolean(event.skipped) : false;
-            /*
-             * 只数**成功移除消息的自动压缩**。被跳过/无变化的不计入，
-             * 否则「压缩多次」的节拍会被无效尝试提前触发。
-             * 到达节拍后只置一次提示；后续压缩继续静默，直到下一次节拍。
-             */
-            if (!skipped && removed > 0) {
-              const decision = recordAutomaticCompaction(session.id);
-              if (decision.critical) {
-                setCriticalCompactionNotice({
-                  sessionId: session.id,
-                  compactions: decision.reached,
-                });
-              }
-            }
+            /* 压缩完全无感：不计数、不弹关键提示、不设置任何横幅或气泡。 */
             // Reload messages from DB since old ones were soft-deleted by compaction.
             // Do NOT call saveMessages here — the UI store's message list is stale
             // (it still contains the pre-compaction messages), and writing it back
@@ -5928,8 +5906,6 @@ engineRef.current?.abort();
           onModeChange: handleModeChange,
           projectPath: currentProject?.path,
           currentSessionId: currentSession?.id,
-          criticalCompactionNotice,
-          onDismissCriticalCompactionNotice: () => setCriticalCompactionNotice(null),
           onCitationClick: activeNotebookId ? handleCitationClick : undefined,
           onSourceClick: activeNotebookId ? handleSourceClick : undefined,
           notebookId: activeNotebookId || undefined,

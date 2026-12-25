@@ -23,6 +23,11 @@ import { RetryExecutor, classifyError, getRetryExecutor, logRetry } from "../ret
 import { getTokenTracker, estimateTokens, estimateToolDefinitionTokens } from "./token-tracker";
 import { recordRequestContext, recordRequestPromptTokens, messageSetFingerprint } from "./request-context";
 import { readContextWaterLevel } from "../context/water-level";
+import {
+  BACKGROUND_COMPACTION_DELAY_MS,
+  createEmptyCompactionUsage,
+  shouldRunBackgroundCompaction,
+} from "../context/background-compaction";
 import { buildThreadNotesDigest, maybeBuildWaterNotesReminder } from "../context/thread-notes";
 // 第 191 波（O-48）：服务端前缀缓存的读数必须**可复核**（一行日志 + 判据）
 import { formatPromptCacheLog } from "./cache-percent";
@@ -501,6 +506,13 @@ export interface LoopConfig {
 
   /** (F1.2) Called after context compaction completes, for triggering memory extraction */
   onCompactionComplete?: () => void;
+  /**
+   * 用户无感的后台软压缩完成后，把这次**独立于主回合**的摘要用量交给引擎记账。
+   *
+   * 后台压缩跑在 `run()` 之外，引擎按回合记录 `state.compactionUsage` 的时机已经过去；
+   * 没有这个回调，摘要模型的花费会在成本面板里消失。
+   */
+  onBackgroundCompactionUsage?: (usage: TokenUsage) => void;
   /**
    * 工具结果**落库钩子**：在把 `tool_complete` 事件交给调用方**之前**同步调用。
    *
@@ -1038,6 +1050,10 @@ export class AgenticLoop {
   private config: LoopConfig;
   private state: LoopState;
   private abortController: AbortController | null = null;
+  /** 回合结束后延迟触发的后台软压缩（用户不弹提示、不等待）。 */
+  private backgroundCompactionTimer: ReturnType<typeof setTimeout> | null = null;
+  private backgroundCompactionInFlight: Promise<void> | null = null;
+  private backgroundCompactionAbort: AbortController | null = null;
   private currentSnapshotId: string | null = null;
   private lastCwd: string = "";
 
@@ -2505,6 +2521,14 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
     cwd: string,
     systemPrompt: string,
   ): AsyncGenerator<LoopEvent, LoopResult, unknown> {
+    /*
+     * 用户开始新一回合 ⇒ 取消上一回合留下的后台软压缩。
+     *
+     * 后台摘要与主循环共用这个实例的 state / provider；不能让它和新的请求并发。
+     * 还在延迟窗口里就直接清掉计时器（用户马上追问时不会白烧一次摘要）；已经发出
+     * 摘要请求就 abort 并等它退出 DB 提交区。等待的是「取消」，不是等摘要做完。
+     */
+    await this.cancelBackgroundCompaction();
     this.abortController = new AbortController();
     /*
      * 新的回合 = 新的派发闸门：执行器的中止标志只在这里复位。
@@ -8482,7 +8506,134 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
     }
   }
 
-  private async compactMessages(sessionId: string): Promise<number> {
+  /**
+   * 取消上一回合留下的后台软压缩。
+   *
+   * 计时器还没到点 ⇒ 直接清掉，一次摘要都不花。
+   * 摘要请求已发出 ⇒ 只等它被 abort 退出并发区/提交区，不等待摘要做完。
+   */
+  private async cancelBackgroundCompaction(): Promise<void> {
+    if (this.backgroundCompactionTimer) {
+      clearTimeout(this.backgroundCompactionTimer);
+      this.backgroundCompactionTimer = null;
+    }
+    const inFlight = this.backgroundCompactionInFlight;
+    if (!inFlight) return;
+    this.backgroundCompactionAbort?.abort();
+    try {
+      await inFlight;
+    } catch {
+      /* 后台任务内部已收敛错误；这里只等它释放实例状态 */
+    }
+  }
+
+  /**
+   * 回合结束后排一次后台软压缩（用户名场面不弹任何提示）。
+   *
+   * 只有主仓库的引擎会话才会调用；计时器/在途任务每个 AgenticLoop 单飞。
+   * 真正开始前还会按当前水位做一次门控（见 `shouldRunBackgroundCompaction`）——
+   * 回合结束后水位可能变化，排期时不提前决定。
+   */
+  scheduleBackgroundCompaction(sessionId: string): void {
+    if (!sessionId || !this.config.enableCompaction) return;
+    if (this.backgroundCompactionTimer || this.backgroundCompactionInFlight) return;
+    this.backgroundCompactionTimer = setTimeout(() => {
+      this.backgroundCompactionTimer = null;
+      void this.runBackgroundCompaction(sessionId);
+    }, BACKGROUND_COMPACTION_DELAY_MS);
+  }
+
+  /**
+   * 后台软压缩实际执行体。
+   *
+   * 它仍然调用同一条 `compactMessages`（checkpoint 模式：旧消息软删、原文保留、
+   * thread_history_* 可回查），只是触发时间从「下一回合开始前」挪到了「用户阅读上一轮
+   * 回复的空档」，并且不向 UI 发 compaction_start/end（不弹横幅、不打断）。
+   */
+  private async runBackgroundCompaction(sessionId: string): Promise<void> {
+    if (this.backgroundCompactionInFlight) return;
+    let allowed = false;
+    try {
+      const water = readContextWaterLevel(sessionId);
+      const ctxCfg = getContextManager().getConfig();
+      allowed = shouldRunBackgroundCompaction({
+        enabled: this.config.enableCompaction,
+        segmentEpochs: ctxCfg.segmentEpochs === true,
+        authoritative: water.authoritative,
+        ratio: water.ratio,
+        compactionThreshold: this.config.compactionThreshold,
+        hasJob: false,
+      });
+    } catch (e) {
+      console.warn("[background-compaction] 读取水位失败（本次不排期）:", e);
+      return;
+    }
+    if (!allowed) return;
+
+    const abort = new AbortController();
+    this.backgroundCompactionAbort = abort;
+    const usage = createEmptyCompactionUsage();
+
+    const work = (async () => {
+      try {
+        const result = await this.compactMessages(sessionId, {
+          backgroundSignal: abort.signal,
+          usage,
+        });
+        if (result < 0) return;
+        TranscriptCache.clear();
+        this.readCache?.clear();
+        this.writeCache?.clear();
+        this.observationCache.clear();
+        this.msgCache = null;
+        console.log(`[background-compaction] 已完成：移出 ${result} 条消息（用户未被打断）`);
+        try {
+          if (this.config.memoryEnabled && this.config.onCompactionComplete) {
+            this.config.onCompactionComplete();
+          }
+        } catch (e) {
+          console.warn("[background-compaction] 压缩后记忆钩子失败:", e);
+        }
+        try {
+          if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(
+              new CustomEvent("codem:compaction-applied", { detail: { sessionId } }),
+            );
+          }
+        } catch {
+          /* UI 重载是展示层优化，不能反过来影响已经落盘的压缩 */
+        }
+      } catch (e) {
+        if (!abort.signal.aborted) {
+          console.warn("[background-compaction] 后台压缩失败（不影响当前会话）:", e);
+        }
+      } finally {
+        // 摘要调用被取消也可能已经上报部分用量；如实交给引擎，不在成本面板里消失。
+        try {
+          if (usage.totalTokens > 0) {
+            this.config.onBackgroundCompactionUsage?.(usage);
+          }
+        } catch (e) {
+          console.warn("[background-compaction] 记账回调失败:", e);
+        }
+      }
+    })();
+
+    this.backgroundCompactionInFlight = work.finally(() => {
+      if (this.backgroundCompactionAbort === abort) this.backgroundCompactionAbort = null;
+      this.backgroundCompactionInFlight = null;
+    });
+    try {
+      await this.backgroundCompactionInFlight;
+    } catch {
+      /* work 已经自行上报；这里只等实例状态清理完 */
+    }
+  }
+
+  private async compactMessages(
+    sessionId: string,
+    options?: { backgroundSignal?: AbortSignal; usage?: TokenUsage },
+  ): Promise<number> {
     /**
      * ⚠️ 这里**不再**额外读一次消息来判「太少」：第 144 波的 SYNC-2 门禁（数据层以外不许使用
      * 同步整会话读，基线只许变小）把它记成 agentic-loop.ts 的 +1。
@@ -8522,7 +8673,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       } catch (e) {
         console.warn("[AgenticLoop] 目标压缩检查点写入失败（不影响压缩）:", e);
       }
-      const result = await this.doCompactMessages(sessionId);
+      const result = await this.doCompactMessages(sessionId, options);
       try {
         finishGoalCompactionCheckpoint(goalCheckpoint, result, this.config.goalStore as never);
       } catch (e) {
@@ -8550,7 +8701,11 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
    * `compaction-control.ts::isCompactionBoundarySafe` 的注释里（唯一真消费者是
    * `repairCrashedSession`）。消息侧的边界对齐由 `alignKeepBoundary` 负责。
    */
-  private async doCompactMessages(sessionId: string): Promise<number> {
+  private async doCompactMessages(
+    sessionId: string,
+    options?: { backgroundSignal?: AbortSignal; usage?: TokenUsage },
+  ): Promise<number> {
+    if (options?.backgroundSignal?.aborted) return -8;
     /**
      * ★ 2026-12（超大会话 P2/P3）：压缩的输入是**有界窗口**，不再 `listMessages(sessionId)`。
      *
@@ -8982,7 +9137,15 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
        */
       for (const chunk of packed.chunks) {
         try {
-          summary = await this.generateCompactionSummaryCacheAware(chunk, summary || existingSummary, compactionInstruction);
+          summary = await this.generateCompactionSummaryCacheAware(
+            chunk,
+            summary || existingSummary,
+            compactionInstruction,
+            {
+              abortSignal: options?.backgroundSignal,
+              usage: options?.usage,
+            },
+          );
         } catch (chunkErr) {
           summaryIncomplete = true;
           throw chunkErr;
@@ -8996,6 +9159,24 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       }
       if (packed.chunks.length === 0 && existingSummary) priorSummaryCarried = existingSummary;
     } catch (err) {
+      /**
+       * 后台软压缩被「用户开始新回合」取消时，**绝不能**走片段兜底去提交：
+       * 那会把一次有损的 fallback 摘要写进用户的下一条消息请求。直接返回取消码，
+       * `compactMessages` 的 finally 会释放压缩锁。
+       */
+      if (options?.backgroundSignal?.aborted) {
+        console.log("[compactMessages] 后台压缩在摘要阶段被取消（不提交）");
+        return -8;
+      }
+      /**
+       * 后台摘要失败（网络/额度/服务端错误）时**不**退化成片段摘要去提交：
+       * 用户没有在等这一次压缩，没必要把一份低保真的兜底摘要写进会话。
+       * 放弃本次，下一回合正常自动压缩仍走原来的兜底路径（行为不变）。
+       */
+      if (options?.backgroundSignal) {
+        console.warn("[compactMessages] 后台摘要失败，放弃本次（不写兜底摘要）；下一回合正常压缩会重试", err);
+        return -9;
+      }
       /**
        * ★ 第 228 波审计修复（**高**）：兜底路径**绝不能丢掉累积摘要**。
        *
@@ -9106,6 +9287,14 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
     // The compaction flag also blocks UI auto-save from touching the DB.
     const { getEventLog } = await import("../storage/event-log");
     const { setCompactionInProgress } = await import("../storage/compaction-state");
+    /**
+     * 摘要到此已经完成，但后台任务可能在动态 import 期间被用户的新回合取消。
+     * 原子提交区之前是最后一个取消检查点：一旦发现取消，连软删都不做。
+     */
+    if (options?.backgroundSignal?.aborted) {
+      console.log("[compactMessages] 后台压缩在提交前发现已取消（不写库）");
+      return -8;
+    }
     const eventLog = this.getEventLog();
     const messageStorage = this.getMessageStorage();
     const removedIds = messagesToRemove.map((m: any) => m.id);
@@ -9310,6 +9499,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
     conversationText: string,
     existingSummary: string,
     compactionInstruction: string,
+    opts?: { abortSignal?: AbortSignal; usage?: TokenUsage },
   ): Promise<string> {
     const truncatedConv = boundConversationForSummary(conversationText);
 
@@ -9333,7 +9523,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       ],
       temperature: compactionTemperature,
       stream: false,
-      abortSignal: this.abortController?.signal,
+      abortSignal: opts?.abortSignal ?? this.abortController?.signal,
       purpose: "compaction", // P-OPT5: Enable server-side compaction optimization
     };
 
@@ -9360,7 +9550,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
        * 单独累计（不并进 totalUsage）：引擎据此按**压缩模型**记一条独立的成本记录，
        * 主循环的 token 口径不变（见 LoopState.compactionUsage 的注释）。
        */
-      const acc = this.state.compactionUsage;
+      const acc = opts?.usage ?? this.state.compactionUsage;
       acc.promptTokens += prompt;
       acc.completionTokens += Number(usage.completionTokens ?? 0);
       if (usage.reasoningTokens !== undefined) {

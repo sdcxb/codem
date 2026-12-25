@@ -1,0 +1,83 @@
+{
+  "description": "用户无感的后台软压缩：软水位门控、后台摘要失败不写兜底、取消后绝不提交、run 入口取消上一回合后台任务、普通水位横幅保持静默。相应判据见 src/test/background-compaction.test.ts（BG-*）",
+  "mutations": [
+    {
+      "id": "MUT-1 软水位门控恒真（关闭压缩/分段模式也会在后台排期）",
+      "why": "BG-2：enabled=false、segmentEpochs=true、hasJob=true 时都必须拒绝排期",
+      "patches": [
+        {
+          "file": "src/core/context/background-compaction.ts",
+          "from": "  if (!gate.enabled || gate.segmentEpochs || gate.hasJob) return false;",
+          "to": "  if (false) return false;"
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 后台摘要失败仍写片段兜底（用户没等也把低保真摘要落盘）",
+      "why": "BG-3：后台失败必须返回 -9 并保持原消息可见，不能落一段有损兜底摘要",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "      if (options?.backgroundSignal) {\n        console.warn(\"[compactMessages] 后台摘要失败，放弃本次（不写兜底摘要）；下一回合正常压缩会重试\", err);\n        return -9;\n      }",
+          "to": "      if (false) {\n        console.warn(\"[compactMessages] 变异：仍写兜底摘要\", err);\n        return -9;\n      }"
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 提交前取消检查被移除（摘要返回后用户新回合仍会被旧摘要改写）",
+      "why": "BG-9：摘要返回后才取消时，原子提交区前最后一道闸必须拦住",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "    if (options?.backgroundSignal?.aborted) {\n      console.log(\"[compactMessages] 后台压缩在提交前发现已取消（不写库）\");\n      return -8;\n    }",
+          "to": "    /* 变异：提交前不再检查后台取消 */"
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 run 入口不取消上一回合的后台压缩",
+      "why": "BG-5：同实例不允许后台压缩与新回合并发/白烧摘要",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "    await this.cancelBackgroundCompaction();\n    this.abortController = new AbortController();",
+          "to": "    /* 变异：不取消后台压缩 */\n    this.abortController = new AbortController();"
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-5 ChatPanel 退回普通水位模式（每轮又弹水位横幅）",
+      "why": "BG-6：产品必须保持 compaction-notice 静默；退回 water 时用户会被重新打扰",
+      "patches": [
+        {
+          "file": "src/components/ChatPanel.tsx",
+          "from": "        mode=\"compaction-notice\"",
+          "to": "        mode=\"water\""
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-6 主窗口不启用后台软压缩（功能永远不运行）",
+      "why": "BG-7：App 取得 engine 后必须显式打开后台压缩",
+      "patches": [
+        {
+          "file": "src/App.tsx",
+          "from": "      engine.setBackgroundCompactionEnabled?.(true)",
+          "to": "      engine.setBackgroundCompactionEnabled?.(false)"
+        }
+      ],
+      "tests": ["src/test/background-compaction.test.ts"],
+      "expectRed": true
+    }
+  ]
+}
