@@ -14,6 +14,18 @@
   --pet-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
   --pet-shadow-strong: 0 4px 14px rgba(0, 0, 0, 0.35);
   --pet-text-muted: rgba(136, 136, 136, 0.5);
+
+  /* 气泡 / 状态卡 / 精灵 / 错误兜底还用到主窗的尺寸与层级令牌名。
+     本入口不加载 styles.css；这些 var() 一旦无定义，圆角、字号、文字色会整条失效
+     （此前气泡因此退化成方形黑框 + 继承的黑色大字）。
+     文字色按深色玻璃底固定为浅色，宠物窗不随主窗主题切换；字号 11px 与
+     PetWindowApp 的 BUBBLE_FONT / 气泡文本测量参数一致。 */
+  --text-primary: #f0f6fc;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --radius-sm: 4px;
+  --radius-md: 10px;
+  --z-max: 2147483647;
 }
 
 html,

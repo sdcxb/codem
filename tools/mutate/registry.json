@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "pet-window-tokens-246": "宠物独立窗口：补齐 pet-window.css 中气泡/状态卡/精灵需要的文字色、字号、圆角与层级令牌（此前 undefined ⇒ 悬停气泡退化成方形黑框 + 黑色大字）",
     "file-preview-chrome-245": "右栏文件预览栏：文件名单行截断、操作按钮固定可见；放大进入全屏并可用 Esc 退出；HTML 预览提供默认浏览器打开",
     "light-ink-244": "亮色 v5 墨白画廊：中性灰白壳层、纯白工作区、近黑主操作、古铜小面积强调；选中态不再整行铺 accent；状态色按对比度校准；暗色档保持不变",
     "context-continuity-243": "上下文连续性：Session Brief 用户原话锚点、压缩后注入、FTS+子串混合检索、压缩窗口内 deferred 工具目录冻结与技能指令尾部化",
@@ -75,6 +76,7 @@
     "context-invariants-236": "第 236 波·不变量与 notes/memory：D3 自动 switch 不得调用 handoff_to_new_session；手动压缩 marker 拼 notes；混合检索语义权重。3 条变异（switch 调移交工具 / notes 置空 / 权重归零）"
   },
   "waves": [
+    "pet-window-tokens-246",
     "file-preview-chrome-245",
     "light-ink-244",
     "context-continuity-243",

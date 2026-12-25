@@ -1,0 +1,57 @@
+{
+  "description": "宠物独立窗口的悬停气泡/状态卡：补全 pet-window.css 中缺失的圆角、字号、文字色与精灵层级令牌。判据见 pet-system 的「宠物窗口样式令牌」用例",
+  "mutations": [
+    {
+      "id": "MUT-1 气泡正文文字色令牌消失（退回继承的黑色）",
+      "why": "无兜底 var() 扫描和明确值断言都要红：宠物入口不加载主窗 styles.css",
+      "patches": [
+        {
+          "file": "src/styles/pet-window.css",
+          "from": "  --text-primary: #f0f6fc;\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/pet-system.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 气泡字号退回浏览器默认 16px",
+      "why": "气泡外观的明确值断言要红（BUBBLE_FONT 测量也是 11px）",
+      "patches": [
+        {
+          "file": "src/styles/pet-window.css",
+          "from": "  --fs-xs: 11px;\n",
+          "to": "  --fs-xs: 16px;\n"
+        }
+      ],
+      "tests": ["src/test/pet-system.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 气泡圆角令牌消失（退回直角黑框）",
+      "why": "无兜底 var() 扫描和明确值断言都要红",
+      "patches": [
+        {
+          "file": "src/styles/pet-window.css",
+          "from": "  --radius-md: 10px;\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/pet-system.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 精灵层级令牌消失（z-index 声明失效）",
+      "why": "PetSprite 的无兜底 var(--z-max) 必须有定义",
+      "patches": [
+        {
+          "file": "src/styles/pet-window.css",
+          "from": "  --z-max: 2147483647;\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/pet-system.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

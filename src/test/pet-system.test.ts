@@ -10,6 +10,7 @@
  *   6. normalizeManifestItem — Manifest 字段归一化（通过 listMarketPets 间接测试）
  */
 import { describe, it, expect, beforeEach, vi, beforeAll } from "vitest";
+import fs from "node:fs";
 import { parsePetJson, getPetSettings, savePetSettings, isPetInstalled, getAnimationForState } from "../core/pet/pet-manager";
 import { usePetStore } from "../core/pet/pet-store";
 import { DEFAULT_PET_SETTINGS, ALL_PET_STATES } from "../core/pet/pet-types";
@@ -731,5 +732,36 @@ describe("PetCard 状态卡（大肥鱼式）", () => {
     expect(card?.step?.total).toBeNull();
     // 仅展示阶段+标题，无"x/y"假进度
     expect(card?.step?.total == null).toBe(true);
+  });
+});
+
+describe("宠物窗口样式令牌（独立入口拿不到主窗 styles.css）", () => {
+  const css = fs.readFileSync("src/styles/pet-window.css", "utf8");
+  const sourceFiles = [
+    "src/components/PetWindowApp.tsx",
+    "src/components/PetSprite.tsx",
+    "src/components/PetErrorBoundary.tsx",
+  ];
+
+  it("气泡 / 状态卡 / 精灵引用的无兜底 var() 令牌都必须在 pet-window.css 中定义", () => {
+    const defined = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]));
+    const missing: string[] = [];
+    for (const file of sourceFiles) {
+      const src = fs.readFileSync(file, "utf8");
+      for (const m of src.matchAll(/var\(\s*(--[a-z0-9-]+)(\s*,)?/g)) {
+        // 有 fallback 的引用不要求令牌必须存在（错误兜底页就是为此写的）
+        if (!m[2] && !defined.has(m[1])) missing.push(`${file}: ${m[1]}`);
+      }
+    }
+    expect(missing, "宠物窗拿不到主窗令牌；缺一个就会静默退化成浏览器默认样式").toEqual([]);
+  });
+
+  it("悬停气泡的圆角、字号、文字色与精灵层级都有明确值", () => {
+    expect(css).toMatch(/--text-primary:\s*#f0f6fc/i);
+    expect(css).toMatch(/--fs-xs:\s*11px/);
+    expect(css).toMatch(/--fs-sm:\s*12px/);
+    expect(css).toMatch(/--radius-sm:\s*4px/);
+    expect(css).toMatch(/--radius-md:\s*10px/);
+    expect(css).toMatch(/--z-max:\s*2147483647/);
   });
 });
