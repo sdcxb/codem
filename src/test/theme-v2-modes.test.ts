@@ -16,17 +16,17 @@ describe("v2 × 皮肤/模式矩阵", () => {
     expect(block).toContain("--ui-danger: var(--hub-status-danger");
   });
 
-  it("默认亮色是暖纸四档、紫罗兰主操作与淡紫选中面", () => {
+  it("默认亮色是中性壳、近黑主操作、古铜强调与中性选中面", () => {
     const tokens = fs.readFileSync("src/core/theme/unslop-tokens.css", "utf8");
     const light = tokens.match(/:root\[data-ui="v2"\]\[data-theme="light"\]\s*\{[\s\S]*?\}/)?.[0] ?? "";
-    expect(light).toContain("--ui-bg: #f2efe8");
-    expect(light).toContain("--ui-surface: #fffdf8");
+    expect(light).toContain("--ui-bg: #f4f4f2");
+    expect(light).toContain("--ui-surface: #ffffff");
     expect(light).toContain("--ui-surface-raised: #ffffff");
-    expect(light).toContain("--ui-surface-active: #ece7fb");
-    expect(light).toContain("--ui-accent: #5a46d6");
-    expect(light).toContain("--ui-accent-text: #4d3ac4");
-    expect(light).toContain("--ui-primary: #5a46d6");
-    expect(light).not.toContain("--ui-accent: #b7791f");
+    expect(light).toContain("--ui-surface-active: #ecece9");
+    expect(light).toContain("--ui-accent: #9a6a2d");
+    expect(light).toContain("--ui-accent-text: #7d4e1a");
+    expect(light).toContain("--ui-primary: #1b1d20");
+    expect(light).not.toContain("--ui-accent: #5a46d6");
   });
 
   it("高对比在 v2 下直接改 ui 文本/线条，而不是被桥接层盖掉", () => {

@@ -1,5 +1,5 @@
 /**
- * LIGHT-V2 —— 亮色 v4「暖纸工作台」视觉契约。
+ * LIGHT-V2 —— 亮色 v5「墨白画廊」视觉契约。
  *
  * ## 为什么要有这一组判据
  *
@@ -129,34 +129,40 @@ const luminance = (value: string): number => {
   return 0.2126 * channelLinear(c![0]) + 0.7152 * channelLinear(c![1]) + 0.0722 * channelLinear(c![2]);
 };
 
-describe("亮色 v4 · 调色板（暖纸 + 紫罗兰）", () => {
+describe("亮色 v5 · 调色板（墨白 + 古铜）", () => {
   it("亮色块存在且关键令牌齐全（防止下面的断言空转）", () => {
     for (const key of ["--ui-bg", "--ui-sidebar", "--ui-surface", "--ui-surface-raised", "--ui-surface-active", "--ui-accent", "--ui-accent-text"]) {
       expect(LIGHT_DECLS[key], `亮色块缺 ${key}`).toBeTruthy();
     }
   });
 
-  it("画布是暖灰（r > g > b），内容面近白，卡片纯白：不是一屏全白", () => {
+  it("画布是中性灰，内容面纯白，选中面回到中性：不是暖纸，也不是淡紫", () => {
     const bg = rgb(LIGHT_DECLS["--ui-bg"]!)!;
-    expect(bg[0], "画布红通道应最高（暖纸）").toBeGreaterThan(bg[1]);
-    expect(bg[1]).toBeGreaterThan(bg[2]);
+    expect(Math.max(...bg) - Math.min(...bg), "画布应回到中性灰（不再往米色偏）").toBeLessThanOrEqual(3);
+    expect(LIGHT_DECLS["--ui-bg"]).toBe("#f4f4f2");
+    expect(LIGHT_DECLS["--ui-sidebar"]).toBe("#f6f6f4");
+    expect(LIGHT_DECLS["--ui-surface"]).toBe("#ffffff");
     expect(LIGHT_DECLS["--ui-surface-raised"]).toBe("#ffffff");
     expect(luminance(LIGHT_DECLS["--ui-surface"]!)).toBeGreaterThan(luminance(LIGHT_DECLS["--ui-bg"]!));
     expect(luminance(LIGHT_DECLS["--ui-sidebar"]!)).toBeGreaterThan(luminance(LIGHT_DECLS["--ui-bg"]!));
-  });
-
-  it("accent 仍是被拍板的紫罗兰（b > r > g），不是琥珀/冷蓝", () => {
-    const accent = rgb(LIGHT_DECLS["--ui-accent"]!)!;
-    expect(accent[2], "accent 蓝通道应最高（紫罗兰）").toBeGreaterThan(accent[0]);
-    expect(accent[0]).toBeGreaterThan(accent[1]);
-    expect(LIGHT_DECLS["--ui-accent"]).toBe("#5a46d6");
-    expect(LIGHT_DECLS["--ui-accent-text"]).toBe("#4d3ac4");
-  });
-
-  it("选中面是淡紫（b 高于 r/g 的冷偏移），不是中性灰", () => {
     const active = rgb(LIGHT_DECLS["--ui-surface-active"]!)!;
-    expect(active[2]).toBeGreaterThan(active[1]);
-    expect(active[2]).toBeGreaterThan(active[0] - 8);
+    expect(LIGHT_DECLS["--ui-surface-active"]).toBe("#ecece9");
+    expect(active[2], "选中面不再带冷紫偏移").toBeLessThanOrEqual(active[0]);
+  });
+
+  it("accent 是古铜（r > g > b），主操作改为近黑，不是紫罗兰/冷蓝", () => {
+    const accent = rgb(LIGHT_DECLS["--ui-accent"]!)!;
+    expect(accent[0], "古铜红通道应最高").toBeGreaterThan(accent[1]);
+    expect(accent[1]).toBeGreaterThan(accent[2]);
+    expect(LIGHT_DECLS["--ui-accent"]).toBe("#9a6a2d");
+    expect(LIGHT_DECLS["--ui-accent-text"]).toBe("#7d4e1a");
+    expect(LIGHT_DECLS["--ui-primary"]).toBe("#1b1d20");
+    expect(LIGHT_DECLS["--ui-primary-ink"]).toBe("#ffffff");
+  });
+
+  it("选中态由中性底 + accent 指示承担，不再用 accent 铺整块背景", () => {
+    const active = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .sidebar-session.active`);
+    expect(active["background"]).toBe("var(--ui-surface-active)");
   });
 
   it("暗色档逐值未动（这次只改亮色）", () => {
@@ -171,7 +177,7 @@ describe("亮色 v4 · 调色板（暖纸 + 紫罗兰）", () => {
   });
 });
 
-describe("亮色 v4 · 覆盖层的作用域闸", () => {
+describe("亮色 v5 · 覆盖层的作用域闸", () => {
   it("覆盖层不是空文件，且规则数足够（否则下面的闸是空转）", () => {
     const list = rules(LIGHT_CSS);
     expect(list.length, "light-refresh.css 规则太少，可能文件被截断").toBeGreaterThan(30);
@@ -219,7 +225,7 @@ describe("亮色 v4 · 覆盖层的作用域闸", () => {
   });
 });
 
-describe("亮色 v4 · 壳层与排版契约", () => {
+describe("亮色 v5 · 壳层与排版契约", () => {
   it("画布：app-content 有 8px 外留白与 8px 纸间距，底色走 --ui-bg", () => {
     const decl = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .app-content`);
     expect(decl["padding"]).toBe("var(--space-4)");
@@ -279,20 +285,21 @@ describe("亮色 v4 · 壳层与排版契约", () => {
     expect(card["background"]).toBe("var(--ui-surface-raised)");
     expect(card["border"]).toBe("1px solid var(--ui-line)");
     expect(card["margin"]).toBe("0 auto var(--space-6)");
-    const send = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .send-btn`);
-    expect(send["width"]).toBe("32px");
-    expect(send["height"]).toBe("32px !important");
+      const send = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .send-btn`);
+      expect(send["width"]).toBe("32px");
+      expect(send["height"]).toBe("32px !important");
+      expect(send["background"], "亮色发送键使用近黑 primary").toBe("var(--ui-primary)");
   });
 });
 
-describe("亮色 v4 · 右栏卡片与左栏行", () => {
+describe("亮色 v5 · 右栏卡片与左栏行", () => {
   it("右栏页签是 4 等分的分段控件（grid，不是下划线 tab）", () => {
     const tabs = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .right-sidebar-tabs`);
     expect(tabs["display"]).toBe("grid");
     expect(tabs["grid-template-columns"]).toBe("repeat(4, minmax(0, 1fr))");
     expect(tabs["height"]).toBe("52px");
     const active = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .right-sidebar-tab.active`);
-    expect(active["background"]).toContain("color-mix");
+    expect(active["background"]).toBe("var(--ui-surface-active)");
     expect(active["border-bottom"], "选中药丸不该再带下划线").toBe("0");
   });
 
@@ -340,13 +347,13 @@ describe("亮色 v4 · 右栏卡片与左栏行", () => {
     expect(RIGHT_SIDEBAR).toMatch(/rail-empty-summary[\s\S]{0,400}rail-fallback-icon/);
   });
 
-  it("左栏：32px 行 / 淡紫选中 / 工具行是卡片", () => {
+  it("左栏：32px 行 / 中性选中 / 工具行是卡片", () => {
     for (const sel of [".sidebar-nav-item", ".sidebar-session"]) {
       const decl = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} ${sel}`);
       expect(decl["height"], `${sel} 行高不是 32`).toBe("32px");
     }
     const active = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .sidebar-session.active`);
-    expect(active["background"]).toContain("var(--ui-accent) 12%");
+    expect(active["background"]).toBe("var(--ui-surface-active)");
     const toolRow = declarationsOf(LIGHT_CSS, `${LIGHT_PREFIX} .sidebar-tool-row`);
     expect(toolRow["border"]).toBe("1px solid var(--ui-line-weak)");
     expect(toolRow["border-radius"]).toBe("var(--light-card-radius)");

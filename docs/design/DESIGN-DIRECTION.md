@@ -1,7 +1,7 @@
 # Codem Design Direction — Unslop v2
 
 > 执行契约。与 [UNSLOP-IMPLEMENTATION-PLAN.md](UNSLOP-IMPLEMENTATION-PLAN.md) 配套。
-> 方向稿：[unslop-codem-v1.html](unslop-codem-v1.html)。
+> 方向稿：[unslop-codem-v1.html](unslop-codem-v1.html)。亮色 v5 配色稿：[codem-light-v1.html](codem-light-v1.html)。
 
 ## 产品
 
@@ -13,7 +13,7 @@
 
 ## 世界
 
-工程工作台、终端、图纸、机房。不是紫色 SaaS 模板，也不是游戏大厅；紫罗兰只作为品牌/当前/主操作语义色，不做大面积背景。
+工程工作台、终端、图纸、机房。不是紫色 SaaS 模板，也不是游戏大厅；古铜只作为品牌/当前/焦点语义色，不做大面积背景。
 
 ## 两个高信息时刻
 
@@ -60,34 +60,35 @@
 - 禁止彩色渐变/glow；surface 深度用中性 step + hairline。
 - 数据可视化、用户内容、PPT 主题、代码高亮不受此限制。
 
-## 颜色（亮色 v4：暖纸工作台）
+## 颜色（亮色 v5：墨白画廊）
 
 ```css
---ui-bg: #f2efe8;              /* 画布：暖灰，露在四张纸之间 */
---ui-sidebar: #f7f3eb;         /* 左栏/右栏：微暖的纸 */
---ui-surface: #fffdf8;         /* 内容大纸（22px 圆角 + 发丝线） */
+--ui-bg: #f4f4f2;              /* 画布：中性灰，露在四张纸之间 */
+--ui-sidebar: #f6f6f4;         /* 左栏/右栏：中性灰的纸 */
+--ui-surface: #ffffff;         /* 内容大纸（22px 圆角 + 发丝线） */
 --ui-surface-raised: #ffffff;  /* 卡片：白 */
---ui-surface-active: #ece7fb;  /* 选中/悬停：淡紫 */
---ui-line: rgba(33, 30, 24, .10);
---ui-line-strong: rgba(33, 30, 24, .18);
---ui-text: #17151c;
---ui-text-secondary: #56515c;
---ui-text-muted: #6a646d;
---ui-text-dim: #9b948b;
---ui-accent: #5a46d6;          /* 品牌/当前/主操作；不是大面积卡片底色 */
---ui-accent-hover: #6a56ea;
+--ui-surface-active: #ecece9;  /* 选中/悬停：中性灰，不再铺淡紫 */
+--ui-line: rgba(23, 25, 28, .09);
+--ui-line-strong: rgba(23, 25, 28, .16);
+--ui-text: #17191c;
+--ui-text-secondary: #575a5f;
+--ui-text-muted: #686b70;
+--ui-text-dim: #9ea1a5;
+--ui-accent: #9a6a2d;          /* 古铜：当前项/焦点/小面积品牌点 */
+--ui-accent-hover: #85571f;
 --ui-accent-ink: #ffffff;
---ui-accent-text: #4d3ac4;     /* 文字/图标/链接 */
---ui-accent-text-hover: #3f31b8;
---ui-primary: #5a46d6;
---ui-primary-hover: #6a56ea;
+--ui-accent-text: #7d4e1a;     /* 文字/图标/链接 */
+--ui-accent-text-hover: #6b4214;
+--ui-primary: #1b1d20;         /* 主操作/发送：近黑 */
+--ui-primary-hover: #2b2e32;
 --ui-primary-ink: #ffffff;
---ui-success: #246345;
---ui-danger: #963732;
---ui-info: #3a5b7c;
+--ui-success: #286d4b;
+--ui-danger: #a23833;
+--ui-info: #286185;
+--ui-warning: #805300;
 ```
 
-执行时用对比度测试校准；正文 ≥ 4.5:1。亮色采用**暖纸四档**（画布 → 侧栏 → 内容面 → 卡片）+ 紫罗兰语义焦点：紫色只负担品牌、当前会话、模型 chip、发送键和 focus；不做紫色卡片、渐变或 glow。壳层几何在 `src/styles/light-refresh.css`（亮色专属，暗色档零命中）：左/右栏 16px、内容大纸 22px、右栏卡片 12px、输入卡 16px；正文 14px / 1.7，meta 11px 大写标签。`--ui-primary` 与 `--ui-accent` 的填充值相同，但语义不同：前者只给真正的主操作，后者只做当前项/标记。
+执行时用对比度测试校准；正文 ≥ 4.5:1。亮色采用**墨白画廊**：中性灰白壳层（画布 → 侧栏 → 纯白内容） + 中性选中面；主操作/发送键改近黑，古铜只负担当前项指示、焦点和小面积品牌点；不再使用暖纸底，也不把淡紫铺在整行选中态上。壳层几何在 `src/styles/light-refresh.css`（亮色专属，暗色档零命中）：左/右栏 16px、内容大纸 22px、右栏卡片 12px、输入卡 16px；正文 14px / 1.7，meta 11px 大写标签。`--ui-primary` 是近黑，只给真正的主操作；`--ui-accent` 是古铜，只做当前项/标记/焦点。
 
 ## 字体
 
@@ -100,8 +101,8 @@
 
 - 不引入网络字体；不依赖用户安装 IBM Plex。
 - 字重 400/500；页面标题最多 600。
-- 字号：meta 11（`--fs-2xs`，亮色 v4 收到 11px）、正文 13.5–14、页标题 24–28、对话标题 15。
-- meta 标签 / 小节标签 / kicker 用 11px 大写 + 0.06–0.08em 字距（只在亮色 v4）；
+- 字号：meta 11（`--fs-2xs`，亮色 v5 收到 11px）、正文 13.5–14、页标题 24–28、对话标题 15。
+- meta 标签 / 小节标签 / kicker 用 11px 大写 + 0.06–0.08em 字距（只在亮色 v5）；
   正文、按钮、会话标题不加大写字距。代码/缩写除外。
 - 数字用 `font-variant-numeric: tabular-nums`。
 

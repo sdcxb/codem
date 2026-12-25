@@ -1,5 +1,5 @@
 /**
- * 亮色 v4 · 暖纸工作台（light-only）
+ * 亮色 v5 · 墨白画廊（light-only）
  *
  * ## 为什么单独一个文件
  *
@@ -17,7 +17,7 @@
  * ## 颜色纪律
  *
  * 本文件**不写任何颜色字面量**：只用 `var(--ui-*)` 与 `color-mix(… var(--ui-*) …)`。
- * 颜色真相源是 `src/core/theme/unslop-tokens.css` 的亮色块（暖纸四档）。
+ * 颜色真相源是 `src/core/theme/unslop-tokens.css` 的亮色块（墨白画廊）。
  *
  * ## 几何口径
  *
@@ -33,7 +33,7 @@
  *   4. 正文阅读列（828 / 14px / 1.7）
  *   5. Composer（16px / 白面 / 32px 主控件 / 底部留白）
  *   6. 右栏：分段页签 + 「当前会话」卡 + 变更卡 + 紧凑空态
- *   7. 左栏：32px 行 / 淡紫选中 / 大写字距小节标签 / 工具行卡片
+ *   7. 左栏：32px 行 / 中性选中 + 古铜指示 / 大写字距小节标签 / 工具行卡片
  */
 
 /* ========== 1. 亮色几何令牌 + 排版刻度 ========== */
@@ -55,7 +55,7 @@
 
 /* ========== 2. 画布与四张纸 ========== */
 
-/* 画布：暖灰，露在四张纸之间。标题栏同一层色，让窗口顶部与画布连成一片。 */
+/* 画布：中性灰，露在四张纸之间。标题栏同一层色，让窗口顶部与画布连成一片。 */
 :root[data-ui="v2"][data-theme="light"] .app-content {
   gap: var(--space-4);
   padding: var(--space-4);
@@ -68,7 +68,7 @@
   border-bottom-color: transparent;
 }
 
-/* 左栏：微暖的纸，独立圆角与发丝线（不是贴着窗口边的整条带子）。 */
+/* 左栏：中性灰的纸，独立圆角与发丝线（不是贴着窗口边的整条带子）。 */
 :root[data-ui="v2"][data-theme="light"] .sidebar {
   border: 1px solid var(--ui-line);
   border-radius: var(--light-shell-radius);
@@ -220,6 +220,24 @@
   border-radius: var(--radius-md) 0 0 var(--radius-md) !important;
 }
 
+/* 亮色 v5：主操作使用近黑 primary（与 Codex 式主操作一致），古铜只做焦点/当前项。
+   暗色档仍沿用 v2 的 accent 发送键，不被这条规则命中。 */
+:root[data-ui="v2"][data-theme="light"] .send-btn {
+  background: var(--ui-primary);
+  color: var(--ui-primary-ink);
+}
+
+:root[data-ui="v2"][data-theme="light"] .send-btn:hover:not(.disabled):not(:disabled) {
+  background: var(--ui-primary-hover);
+  color: var(--ui-primary-ink);
+}
+
+:root[data-ui="v2"][data-theme="light"] .send-btn.disabled,
+:root[data-ui="v2"][data-theme="light"] .send-btn:disabled {
+  background: var(--ui-surface-active);
+  color: var(--ui-text-muted);
+}
+
 :root[data-ui="v2"][data-theme="light"] .send-more-btn {
   height: 32px;
   border-radius: 0 var(--radius-md) var(--radius-md) 0;
@@ -275,11 +293,11 @@
   color: var(--ui-text);
 }
 
-/* 选中段：淡紫底 + 紫文字（当前项语言与左栏一致），不是一条下划线。 */
+/* 选中段：中性选中底 + 主文字（当前项语言与左栏一致），不是一条下划线。 */
 :root[data-ui="v2"][data-theme="light"] .right-sidebar-tab.active {
   border-bottom: 0;
-  background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface-raised));
-  color: var(--ui-accent-text);
+  background: var(--ui-surface-active);
+  color: var(--ui-text);
   font-weight: 600;
 }
 
@@ -468,11 +486,11 @@
   background: color-mix(in srgb, var(--ui-text) 5%, transparent);
 }
 
-/* 当前项：淡紫整行 + 2px 紫条（条本身由 v2 的 `::before` 画，这里只换色）。 */
+/* 当前项：中性选中底 + 2px 古铜条（条本身由 v2 的 `::before` 画，这里只换色）。 */
 :root[data-ui="v2"][data-theme="light"] .sidebar-session.active,
 :root[data-ui="v2"][data-theme="light"] .sidebar-nav-item.active {
-  background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface-raised));
-  color: var(--ui-accent-text);
+  background: var(--ui-surface-active);
+  color: var(--ui-text);
 }
 
 :root[data-ui="v2"][data-theme="light"] .sidebar-session.active::before,
@@ -481,8 +499,8 @@
 }
 
 :root[data-ui="v2"][data-theme="light"] .sidebar-project.active > .sidebar-project-header {
-  background: color-mix(in srgb, var(--ui-accent) 10%, var(--ui-surface-raised));
-  color: var(--ui-accent-text);
+  background: var(--ui-surface-active);
+  color: var(--ui-text);
 }
 
 /* 小节标签：11px 大写 + 字距。中文不受 uppercase 影响，字距由 0.06em 给"标签感"。 */

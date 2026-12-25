@@ -1,0 +1,183 @@
+{
+  "wave": "light-ink-244",
+  "description": "亮色 v5 墨白画廊：中性灰白壳层、纯白工作区、近黑主操作、古铜小面积强调；选中态不再整行铺 accent；状态色按对比度校准；暗色档保持不变。判据见 light-v2-visual-contract / theme-v2-modes / ui-token-canonical",
+  "runAt": "2026-12-25T06:56:48.524Z",
+  "specFingerprint": "16d74d96cdd461e0de2dbfca42082dc4cb2f25fc",
+  "files": [
+    "src/core/theme/unslop-tokens.css",
+    "src/styles/light-refresh.css"
+  ],
+  "tests": [
+    "src/test/light-v2-visual-contract.test.ts",
+    "src/test/theme-v2-modes.test.ts",
+    "src/test/ui-token-canonical.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 亮色画布退回暖纸",
+      "why": "LIGHT-V2：亮色壳层必须回到中性灰 #f4f4f2，不能再往米色偏",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-bg: #f4f4f2;",
+          "to": "  --ui-bg: #f2efe8;"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts",
+        "src/test/theme-v2-modes.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2318
+    },
+    {
+      "id": "MUT-2 亮色 accent 退回紫罗兰",
+      "why": "LIGHT-V2/theme-v2：亮色 accent 必须是古铜 #9a6a2d，不是旧紫罗兰",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-accent: #9a6a2d;",
+          "to": "  --ui-accent: #5a46d6;"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts",
+        "src/test/theme-v2-modes.test.ts",
+        "src/test/ui-token-canonical.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2408
+    },
+    {
+      "id": "MUT-3 亮色主操作退回紫色",
+      "why": "LIGHT-V2：主操作/发送必须走近黑 primary #1b1d20",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-primary: #1b1d20;",
+          "to": "  --ui-primary: #5a46d6;"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts",
+        "src/test/theme-v2-modes.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2334
+    },
+    {
+      "id": "MUT-4 亮色选中面退回淡紫",
+      "why": "LIGHT-V2：选中面必须是中性灰 #ecece9，不是淡紫",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-surface-active: #ecece9;",
+          "to": "  --ui-surface-active: #ece7fb;"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts",
+        "src/test/theme-v2-modes.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2539
+    },
+    {
+      "id": "MUT-5 左侧当前会话重新铺淡色 accent 整行",
+      "why": "LIGHT-V2：当前项由中性选中底 + 2px 古铜指示承担，不能整行用 accent 12%",
+      "patches": [
+        {
+          "file": "src/styles/light-refresh.css",
+          "from": ":root[data-ui=\"v2\"][data-theme=\"light\"] .sidebar-session.active,\n:root[data-ui=\"v2\"][data-theme=\"light\"] .sidebar-nav-item.active {\n  background: var(--ui-surface-active);\n  color: var(--ui-text);\n}",
+          "to": ":root[data-ui=\"v2\"][data-theme=\"light\"] .sidebar-session.active,\n:root[data-ui=\"v2\"][data-theme=\"light\"] .sidebar-nav-item.active {\n  background: color-mix(in srgb, var(--ui-accent) 12%, var(--ui-surface-raised));\n  color: var(--ui-accent-text);\n}"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2315
+    },
+    {
+      "id": "MUT-6 亮色发送键重新使用 accent 填充",
+      "why": "LIGHT-V2：亮色主操作必须使用 primary 近黑，古铜只做小面积标记",
+      "patches": [
+        {
+          "file": "src/styles/light-refresh.css",
+          "from": ":root[data-ui=\"v2\"][data-theme=\"light\"] .send-btn {\n  background: var(--ui-primary);\n  color: var(--ui-primary-ink);\n}",
+          "to": ":root[data-ui=\"v2\"][data-theme=\"light\"] .send-btn {\n  background: var(--ui-accent);\n  color: var(--ui-accent-ink);\n}"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2317
+    },
+    {
+      "id": "MUT-7 状态成功色退回未校准的浅绿",
+      "why": "ui-token-canonical：状态色必须在自身 20% 淡底上 ≥4.5，方向稿的 #2f7d57 只有 3.84",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-success: #286d4b;",
+          "to": "  --ui-success: #2f7d57;"
+        }
+      ],
+      "tests": [
+        "src/test/ui-token-canonical.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2277
+    },
+    {
+      "id": "MUT-8 暗色 accent 被亮色改动连带修改",
+      "why": "LIGHT-V2：这次只改亮色，暗色档必须逐值不动",
+      "patches": [
+        {
+          "file": "src/core/theme/unslop-tokens.css",
+          "from": "  --ui-accent: #c6a15b;",
+          "to": "  --ui-accent: #c6a15c;"
+        }
+      ],
+      "tests": [
+        "src/test/light-v2-visual-contract.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2366
+    }
+  ]
+}

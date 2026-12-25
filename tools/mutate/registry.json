@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "light-ink-244": "亮色 v5 墨白画廊：中性灰白壳层、纯白工作区、近黑主操作、古铜小面积强调；选中态不再整行铺 accent；状态色按对比度校准；暗色档保持不变",
     "context-continuity-243": "上下文连续性：Session Brief 用户原话锚点、压缩后注入、FTS+子串混合检索、压缩窗口内 deferred 工具目录冻结与技能指令尾部化",
     "background-compaction-242": "用户无感的后台软压缩：回合结束后的延迟软压缩、软水位门控、取消后不提交、普通水位横幅保持静默、主窗口显式启用",
     "doc-blob-extension-241": "文档索引入口：blob 路径无扩展名时按原始文件名 / MIME 分派提取与渲染（修复粘贴/上传图片被误判为不支持的文件类型）",
@@ -73,6 +74,7 @@
     "context-invariants-236": "第 236 波·不变量与 notes/memory：D3 自动 switch 不得调用 handoff_to_new_session；手动压缩 marker 拼 notes；混合检索语义权重。3 条变异（switch 调移交工具 / notes 置空 / 权重归零）"
   },
   "waves": [
+    "light-ink-244",
     "context-continuity-243",
     "background-compaction-242",
     "deliverable-cards-239",
