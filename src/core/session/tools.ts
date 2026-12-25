@@ -18,6 +18,7 @@ import { cancelSessionExecution, isSessionExecuting } from "./executor";
 import { checkHandover } from "./handover";
 import { openHandoverSession } from "./handoff-session";
 import { requestSandboxAllowlist } from "./handoff-sandbox";
+import { appendSessionBriefToDelegationTask } from "../context/session-brief";
 import * as MessageStorage from "../storage/message";
 import * as SessionStorage from "../storage/session";
 import { useProjectStore } from "../store";
@@ -135,12 +136,17 @@ export function createDelegateToSessionTool(): ToolDef {
       // 获取当前项目 ID
       const project = useProjectStore.getState().currentProject;
       const projectId = project?.id || "";
+      /**
+       * 自动传递：校验通过后把来源会话的 Session Brief（用户原话锚点）原样附在任务后面。
+       * 校验只看模型写的交接正文，不会被附加的 brief 抬高门槛；brief 为空时逐字不变。
+       */
+      const delegatedTask = appendSessionBriefToDelegationTask(ctx.sessionId, task);
 
       try {
         const delegationTask = await orchestrator.delegate({
           sourceSessionId: ctx.sessionId,
           targetSessionId,
-          task,
+          task: delegatedTask,
           projectId,
         });
 
@@ -245,9 +251,10 @@ export function createHandoffToNewSessionTool(): ToolDef {
       }
 
       try {
+        const handoffTask = appendSessionBriefToDelegationTask(ctx.sessionId, task);
         const result = await openHandoverSession({
           zh,
-          task,
+          task: handoffTask,
           sourceSessionId: ctx.sessionId,
           projectId,
           existingTitles,

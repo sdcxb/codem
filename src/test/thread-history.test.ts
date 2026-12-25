@@ -96,6 +96,30 @@ describe("thread history — 分段与检索（纯函数）", () => {
     expect(searchThreadHistory(many, "   ", 5, readEpoch)).toHaveLength(0);
   });
 
+  it("TH-3b: FTS 的正文匹配可补足非字面连续命中（工具结果仍只认逐字命中）", () => {
+    const messages: M[] = [
+      {
+        id: "fts-1",
+        role: "assistant",
+        content: "这里分别提到了存储与迁移，但原文没有连在一起。",
+        timestamp: 1,
+      },
+      {
+        id: "tool-1",
+        role: "assistant",
+        content: "另一条正文",
+        timestamp: 2,
+        toolCalls: [{ tool: "bash", args: { command: "echo" }, result: "存储迁移" }],
+      } as never,
+    ];
+    const hits = searchThreadHistory(messages, "存储迁移", 10, readEpoch, {
+      ftsMatchedIds: new Set(["fts-1"]),
+    });
+    expect(hits.map((h) => h.id)).toContain("fts-1");
+    expect(hits.some((h) => h.id === "tool-1"), "工具结果仍按字面命中").toBe(true);
+    expect(hits.find((h) => h.id === "fts-1")?.matchField).toBe("content");
+  });
+
   it("TH-4: 按 id 回读给原文 + 邻域 + 段号", () => {
     const win = readThreadHistory(fixture(), "m2", 1, 1, readEpoch);
     expect(win).not.toBeNull();
@@ -106,11 +130,13 @@ describe("thread history — 分段与检索（纯函数）", () => {
 });
 
 describe("thread history — 工具层", () => {
+  let port: ReturnType<typeof createFakeStoragePort>;
   beforeEach(() => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    setStoragePort(createFakeStoragePort({
+    port = createFakeStoragePort({
       seed: { sessions: [{ id: S, project_id: "", title: "t", created_at: 0, last_message_at: 0, message_count: 0 }] },
-    }));
+    });
+    setStoragePort(port);
   });
   afterEach(() => {
     setStoragePort(null);
@@ -177,5 +203,26 @@ describe("thread history — 工具层", () => {
     }
     const src = readFileSync(join(process.cwd(), "src/core/llm/tools.ts"), "utf8");
     expect(src).toContain("createThreadHistoryTools()");
+  });
+
+  it("TH-9: FTS 的正文命中会补进 thread_history_search（即使原文不是逐字连续）", async () => {
+    seedSession();
+    createMessage({
+      id: "m-fts",
+      role: "user",
+      content: "先做存储，再做迁移；这句话里两个词没有连在一起。",
+      timestamp: 6,
+      status: "done",
+    }, S);
+    const originalQuery = (port.data as any).query.bind(port.data);
+    vi.spyOn(port.data as any, "query").mockImplementation(async (command: string, params: any, opts: any) => {
+      if (command === "fts.search") {
+        return { items: [{ message_id: "m-fts", session_id: S }] };
+      }
+      return originalQuery(command, params, opts);
+    });
+    const res = await createThreadHistorySearchTool().execute({ query: "存储迁移" }, ctx());
+    expect(res.isError).toBe(false);
+    expect(res.output, "FTS 命中必须合并进结果").toContain("m-fts");
   });
 });

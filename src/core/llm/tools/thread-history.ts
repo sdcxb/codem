@@ -198,16 +198,22 @@ export function createThreadHistorySearchTool(): ToolDef {
     guidance:
       "Use thread_history_search to find something said or DONE earlier in THIS conversation — message text, " +
       "tool results (command output / errors / diffs) and tool arguments are all searched. Works across " +
-      "compacted and previous segments; optional segment narrows to one segment. " +
+      "compacted and previous segments; message text is also full-text indexed (CJK-aware), so keywords do not " +
+      "have to be one literal phrase. Optional segment narrows to one segment. " +
       "Use session_search for other sessions.",
     description: `Search the full timeline of the current conversation (including compacted/switched-out messages,
-tool results and tool arguments). Returns message id, segment number, role, timestamp, which part matched
-(content / tool_result / tool_args, with the tool name) and a snippet taken around the match.
+tool results and tool arguments). Message content is matched with the SQLite full-text index (CJK-aware);
+tool results and arguments are matched literally, and results are merged. Returns message id, segment number,
+role, timestamp, which part matched (content / tool_result / tool_args, with the tool name) and a snippet around the match.
 Use thread_history_read with an id (or a segment number) to read the original.`,
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Text to look for (case-insensitive substring)." },
+        query: {
+          type: "string",
+          description:
+            "Search keywords. Message content uses full-text matching (CJK-aware); tool args/results use case-insensitive substring matching.",
+        },
         limit: { type: "number", description: `Max hits (default ${SEARCH_DEFAULT_LIMIT}, max ${SEARCH_MAX_LIMIT}).` },
         segment: {
           type: "number",

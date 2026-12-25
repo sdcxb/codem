@@ -233,7 +233,10 @@ describe("重复调用守卫（第 64 波：判据是信息增益，不是次数
     const path = require("path");
     const loop = fs.readFileSync(path.join(__dirname, "../core/llm/agentic-loop.ts"), "utf-8");
     const runStart = loop.indexOf("async *run(");
-    const head = loop.slice(runStart, runStart + 1400);
+    /* run() 入口新增了回合级取消/简报逻辑；只看初始化段到 stallGuard 重置之间，
+       不把“守卫按轮次重置”绑定在固定字符数上。 */
+    const initAt = loop.indexOf("this.stallGuard.reset()", runStart);
+    const head = loop.slice(runStart, initAt > runStart ? initAt : runStart + 4000);
     expect(head).toContain("this.repeatGuard.reset()");
     expect(head).toContain("this.guardStopMessage = null");
     expect(loop, "执行完必须把结果交给守卫").toMatch(/this\.repeatGuard\.noteResult\(/);

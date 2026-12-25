@@ -10,6 +10,7 @@ import { reportPersistFailure } from "./persist-failure";
 import { deleteSessionSpillFiles } from "./spill";
 import { forgetManifests } from "../context/manifest";
 import { forgetThreadNotes } from "../context/thread-notes";
+import { forgetSessionBrief } from "../context/session-brief";
 import { forgetSessionDisplayState, noteNewSessionDisplayState } from "./display-state";
 
 /**
@@ -932,6 +933,11 @@ export function deleteSession(id: string, opts: { confirmBulk?: boolean } = {}):
      * 上一份的目标/卡点（比清单残留更危险：模型会把它们当当前任务状态）。
      */
     forgetThreadNotes(id);
+    /**
+     * Session Brief 同样在独立 settings 键里；不显式清会串到同 id 的新会话。
+     * 清理失败只上报，不影响已经成功的删除。
+     */
+    forgetSessionBrief(id);
     return;
   }
   // 第 17 轮（L4）：旧库回退（`DELETE FROM sessions` + persistDatabase）已删 → 如实上报。

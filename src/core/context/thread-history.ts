@@ -325,6 +325,29 @@ function snippetAround(text: string, queryLower: string): string {
 }
 
 /**
+ * FTS 命中的片段：查询词可能不是字面连续出现（CJK unigram/bigram 的 AND 语义），
+ * 因此先找原文，再按查询里的 ASCII 词 / CJK 双字片段定位；都找不到就从开头截。
+ */
+function snippetForQuery(text: string, query: string): string {
+  const lower = text.toLowerCase();
+  const needles: string[] = [query.toLowerCase()];
+  for (const token of query.toLowerCase().match(/[a-z0-9_]+/g) ?? []) needles.push(token);
+  for (const cjk of query.match(/[\u3400-\u9fff]{2}/g) ?? []) needles.push(cjk.toLowerCase());
+  for (const needle of needles) {
+    if (!needle) continue;
+    const at = lower.indexOf(needle);
+    if (at < 0) continue;
+    const start = Math.max(0, at - SNIPPET_RADIUS);
+    const end = Math.min(text.length, at + needle.length + SNIPPET_RADIUS);
+    return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`.slice(
+      0,
+      SNIPPET_MAX,
+    );
+  }
+  return text.slice(0, SNIPPET_MAX);
+}
+
+/**
  * 在当前会话的完整时间线里检索（大小写不敏感的子串匹配）。
  *
  * ## 检索面（独立复核的缺口就在这条）
@@ -334,6 +357,11 @@ function snippetAround(text: string, queryLower: string): string {
  * `metadata` 里若有显式可读正文（见 `MACHINE_TEXT_METADATA_KEYS`）也一并纳入。
  * 命中只报**第一处**（按正文 → 结果 → 参数的优先级），并标出是哪一段命中的。
  *
+ * `options.ftsMatchedIds` 是工具层用同一查询从 SQLite FTS 拿到的 message id 集合
+ * （见 `storage/thread-history.ts`）。正文在 FTS 中命中、但原文没有逐字出现的消息
+ * （例如 CJK bigram AND 语义）也会作为 `matchField=content` 返回；工具结果/参数
+ * 仍走逐字匹配，因为现有 FTS 只索引消息正文。
+ *
  * @param limit 最多返回多少条（调用方已做上限夹取）
  * @param options.segmentSeq 只搜这一段（不传 = 所有段）
  */
@@ -342,7 +370,7 @@ export function searchThreadHistory(
   query: string,
   limit: number,
   readEpoch: (m: ThreadHistoryMessageLike) => { kind: "compact" | "switch" } | null,
-  options?: { segmentSeq?: number },
+  options?: { segmentSeq?: number; ftsMatchedIds?: ReadonlySet<string> },
 ): ThreadHistoryHit[] {
   const needle = query.trim().toLowerCase();
   const max = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
@@ -355,14 +383,21 @@ export function searchThreadHistory(
   const hits: ThreadHistoryHit[] = [];
   for (let i = 0; i < messages.length; i += 1) {
     if (onlySegment !== null && seqs[i] !== onlySegment) continue;
-    const field = searchFieldsOf(messages[i]).find((candidate) => candidate.text.toLowerCase().includes(needle));
+    const fields = searchFieldsOf(messages[i]);
+    let field = fields.find((candidate) => candidate.text.toLowerCase().includes(needle));
+    let ftsOnly = false;
+    if (!field && options?.ftsMatchedIds?.has(String(messages[i].id))) {
+      /* FTS 只索引正文；工具结果/参数仍必须逐字命中，不能拿正文命中冒充它们。 */
+      field = fields.find((candidate) => candidate.field === "content");
+      ftsOnly = Boolean(field);
+    }
     if (!field) continue;
     hits.push({
       id: messages[i].id,
       segmentSeq: seqs[i],
       role: String(messages[i].role ?? "user"),
       timestamp: Number(messages[i].timestamp ?? 0),
-      snippet: snippetAround(field.text, needle),
+      snippet: ftsOnly ? snippetForQuery(field.text, query) : snippetAround(field.text, needle),
       matchField: field.field,
       ...(field.toolName ? { toolName: field.toolName } : {}),
       ...(field.toolCallId ? { toolCallId: field.toolCallId } : {}),

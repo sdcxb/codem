@@ -27,6 +27,7 @@
  * `core/context/thread-history.ts`，不在这里重复实现。
  */
 import * as MessageStorage from "./message";
+import { getStoragePort, hasStoragePort } from "./port";
 import { readContextEpochOf, type ContextEpochMessageLike } from "../context/context-view";
 import {
   searchThreadHistory,
@@ -102,6 +103,44 @@ async function countSwitches(sessionId: string): Promise<{ total: number; switch
 }
 
 /**
+ * 用同一个查询问 SQLite FTS（Rust 侧有 CJK 切分；只读）。
+ *
+ * 不接管/不支持/查询失败时返回空集合 —— 调用方仍会走逐字检索，绝不因为索引不可用
+ * 就宣称“历史里没有”。FTS 只覆盖正文；工具结果/参数不在索引里，所以逐字扫描保留。
+ */
+async function ftsMatchedMessageIds(
+  sessionId: string,
+  query: string,
+  max: number,
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  try {
+    if (!hasStoragePort()) return ids;
+    const data = getStoragePort().data as unknown as {
+      query?: <T>(
+        cmd: string,
+        params?: Record<string, unknown>,
+        opts?: { limit?: number },
+      ) => Promise<T>;
+    };
+    if (typeof data.query !== "function") return ids;
+    const cap = Math.min(200, Math.max(50, max * 4));
+    const page = await data.query<{ items?: Array<{ message_id?: unknown }> }>(
+      "fts.search",
+      { session_id: sessionId, query, limit: cap },
+      { limit: cap },
+    );
+    for (const item of page?.items ?? []) {
+      const id = String(item?.message_id ?? "");
+      if (id) ids.add(id);
+    }
+  } catch {
+    /* 索引不可用/降级：保留逐字检索，不能让检索工具本身报错 */
+  }
+  return ids;
+}
+
+/**
  * 检索命中（有界；`limit` 已由调用方夹取）。
  *
  * 检索面 = 正文 + 工具结果 + 工具请求侧（见 `context/thread-history.ts::searchThreadHistory`）；
@@ -123,7 +162,10 @@ export async function searchHistoryFor(
 ): Promise<ThreadHistoryHit[]> {
   const max = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
   if (!query.trim() || max === 0) return [];
-  const { switches: totalSwitches } = await countSwitches(sessionId);
+  const [{ switches: totalSwitches }, ftsMatchedIds] = await Promise.all([
+    countSwitches(sessionId),
+    ftsMatchedMessageIds(sessionId, query, max),
+  ]);
   const onlySegment =
     typeof segmentSeq === "number" && Number.isFinite(segmentSeq) ? Math.floor(segmentSeq) : null;
   /** 命中（时间升序）；倒序扫描 ⇒ 每页命中**前插**，保持"最早 limit 条" */
@@ -143,7 +185,7 @@ export async function searchHistoryFor(
       }
       for (let i = 0; i < items.length; i += 1) {
         if (onlySegment !== null && seqs[i] !== onlySegment) continue;
-        const hit = searchThreadHistory([items[i]], query, 1, readEpoch)[0];
+        const hit = searchThreadHistory([items[i]], query, 1, readEpoch, { ftsMatchedIds })[0];
         if (!hit) continue;
         pageHits.push({ ...hit, segmentSeq: seqs[i] });
       }

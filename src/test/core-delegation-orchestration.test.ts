@@ -747,7 +747,10 @@ describe("跨会话委派 — 等待预算与进度（第 62 波）", () => {
     expect(loop).toMatch(/没有任何新的进展/);
     // 且必须按轮次清空，不能跨轮次累计
     const runStart = loop.indexOf("async *run(");
-    const head = loop.slice(runStart, runStart + 1400);
+    /* 只看 run() 的初始化段（到包住主循环的 try 为止）：新增的前置清理/取消逻辑会改变
+       固定字符数，但不改变“按轮次清空”的语义。 */
+    const initAt = loop.indexOf("this.stallGuard.reset()", runStart);
+    const head = loop.slice(runStart, initAt > runStart ? initAt : runStart + 4000);
     expect(head).toContain("this.delegationProgressAtWait.clear()");
     expect(head).toContain("this.delegationStuckPeeks.clear()");
   });

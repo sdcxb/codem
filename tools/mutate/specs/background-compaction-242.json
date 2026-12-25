@@ -46,8 +46,8 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "    await this.cancelBackgroundCompaction();\n    this.abortController = new AbortController();",
-          "to": "    /* 变异：不取消后台压缩 */\n    this.abortController = new AbortController();"
+          "from": "    await this.cancelBackgroundCompaction();\n    /**",
+          "to": "    /* 变异：不取消后台压缩 */\n    /**"
         }
       ],
       "tests": ["src/test/background-compaction.test.ts"],

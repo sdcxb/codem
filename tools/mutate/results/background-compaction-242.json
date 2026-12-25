@@ -1,8 +1,8 @@
 {
   "wave": "background-compaction-242",
   "description": "用户无感的后台软压缩：软水位门控、后台摘要失败不写兜底、取消后绝不提交、run 入口取消上一回合后台任务、普通水位横幅保持静默。相应判据见 src/test/background-compaction.test.ts（BG-*）",
-  "runAt": "2026-12-25T03:43:48.222Z",
-  "specFingerprint": "8042906ffa2727a7956da6a338ba8ced453ab850",
+  "runAt": "2026-12-25T04:18:40.640Z",
+  "specFingerprint": "0023aa62d248634028b5fd605e2d5a7f59252250",
   "files": [
     "src/core/context/background-compaction.ts",
     "src/core/llm/agentic-loop.ts",
@@ -32,7 +32,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4494
+      "ms": 4598
     },
     {
       "id": "MUT-2 后台摘要失败仍写片段兜底（用户没等也把低保真摘要落盘）",
@@ -52,7 +52,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4807
+      "ms": 4704
     },
     {
       "id": "MUT-3 提交前取消检查被移除（摘要返回后用户新回合仍会被旧摘要改写）",
@@ -72,7 +72,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4924
+      "ms": 4629
     },
     {
       "id": "MUT-4 run 入口不取消上一回合的后台压缩",
@@ -80,8 +80,8 @@
       "patches": [
         {
           "file": "src/core/llm/agentic-loop.ts",
-          "from": "    await this.cancelBackgroundCompaction();\n    this.abortController = new AbortController();",
-          "to": "    /* 变异：不取消后台压缩 */\n    this.abortController = new AbortController();"
+          "from": "    await this.cancelBackgroundCompaction();\n    /**",
+          "to": "    /* 变异：不取消后台压缩 */\n    /**"
         }
       ],
       "tests": [
@@ -92,7 +92,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4844
+      "ms": 4564
     },
     {
       "id": "MUT-5 ChatPanel 退回普通水位模式（每轮又弹水位横幅）",
@@ -112,7 +112,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4777
+      "ms": 4576
     },
     {
       "id": "MUT-6 主窗口不启用后台软压缩（功能永远不运行）",
@@ -132,7 +132,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 4885
+      "ms": 4599
     }
   ]
 }

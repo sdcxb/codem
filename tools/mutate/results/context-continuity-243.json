@@ -1,0 +1,183 @@
+{
+  "wave": "context-continuity-243",
+  "description": "上下文连续性：Session Brief 用户原话锚点、压缩后注入、FTS+子串混合检索、压缩窗口内 deferred 工具目录冻结与技能指令尾部化。判据见 session-brief / session-brief-injection / thread-history / prefix-freeze",
+  "runAt": "2026-12-25T04:19:34.547Z",
+  "specFingerprint": "7ecab9fc9256210ef57911d9ed547edbbf143fb5",
+  "files": [
+    "src/core/context/session-brief.ts",
+    "src/core/llm/agentic-loop.ts",
+    "src/core/storage/thread-history.ts",
+    "src/core/context/thread-history.ts",
+    "src/core/llm/prefix-freeze.ts"
+  ],
+  "tests": [
+    "src/test/session-brief.test.ts",
+    "src/test/session-brief-injection.test.ts",
+    "src/test/thread-history.test.ts",
+    "src/test/prefix-freeze.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 Session Brief 不再记录用户约束原话",
+      "why": "SB-1/SB-2/SB-7：带有“不要/必须/决定”的用户原话必须进入约束锚点",
+      "patches": [
+        {
+          "file": "src/core/context/session-brief.ts",
+          "from": "    if (hasSessionBriefConstraintSignal(text)) {",
+          "to": "    if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/session-brief.test.ts",
+        "src/test/session-brief-injection.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4377
+    },
+    {
+      "id": "MUT-2 Session Brief 在没有 checkpoint 时也注入（白花 token）",
+      "why": "SBI-1：没有压缩/换段标记时原文还在，不应重复注入简报",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "        if (hasContextCheckpoint) {\n          const brief = buildSessionBriefPrompt(sessionId);",
+          "to": "        if (true) {\n          const brief = buildSessionBriefPrompt(sessionId);"
+        }
+      ],
+      "tests": [
+        "src/test/session-brief-injection.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4603
+    },
+    {
+      "id": "MUT-3 压缩后不再注入 Session Brief（初始目标随摘要丢失）",
+      "why": "SBI-2：checkpoint 之后必须注入；去掉注入时当前请求找不到初始用户目标",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "        if (hasContextCheckpoint) {\n          const brief = buildSessionBriefPrompt(sessionId);",
+          "to": "        if (false) {\n          const brief = buildSessionBriefPrompt(sessionId);"
+        }
+      ],
+      "tests": [
+        "src/test/session-brief-injection.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4588
+    },
+    {
+      "id": "MUT-4 原话检索绕过 FTS（只做子串）",
+      "why": "TH-9：FTS 命中必须合并进 thread_history_search",
+      "patches": [
+        {
+          "file": "src/core/storage/thread-history.ts",
+          "from": "  const [{ switches: totalSwitches }, ftsMatchedIds] = await Promise.all([\n    countSwitches(sessionId),\n    ftsMatchedMessageIds(sessionId, query, max),\n  ]);",
+          "to": "  const [{ switches: totalSwitches }, ftsMatchedIds] = await Promise.all([\n    countSwitches(sessionId),\n    Promise.resolve(new Set<string>()),\n  ]);"
+        }
+      ],
+      "tests": [
+        "src/test/thread-history.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2069
+    },
+    {
+      "id": "MUT-5 FTS 命中不再参与正文命中判断",
+      "why": "TH-3b/TH-9：README 中 FTS 定位到但原文非字面连续的正文仍应可命中",
+      "patches": [
+        {
+          "file": "src/core/context/thread-history.ts",
+          "from": "    if (!field && options?.ftsMatchedIds?.has(String(messages[i].id))) {",
+          "to": "    if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/thread-history.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2030
+    },
+    {
+      "id": "MUT-6 deferred 工具目录同窗口不冻结（每次重建）",
+      "why": "PF-2/PF-3/PF-7：同窗口沿用同一目录文本，激活工具不应改 system 前缀",
+      "patches": [
+        {
+          "file": "src/core/llm/prefix-freeze.ts",
+          "from": "  if (previous && previous.windowKey === windowKey) {",
+          "to": "  if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/prefix-freeze.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4519
+    },
+    {
+      "id": "MUT-7 所有压缩窗口都退化成 initial（新 checkpoint 不重建目录）",
+      "why": "PF-1/PF-4：窗口标识应由最新 marker 决定",
+      "patches": [
+        {
+          "file": "src/core/llm/prefix-freeze.ts",
+          "from": "    return id ? `epoch:${id}` : \"initial\";",
+          "to": "    return \"initial\";"
+        }
+      ],
+      "tests": [
+        "src/test/prefix-freeze.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4517
+    },
+    {
+      "id": "MUT-8 技能指令又塞回 system 前缀",
+      "why": "PF-6：加载技能不得改变 system 前缀，技能指令走尾部",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "        trailingTurnContext += (trailingTurnContext ? \"\\n\\n\" : \"\") + pendingSkillPrompt;",
+          "to": "        extraSystemPrompt += pendingSkillPrompt;"
+        }
+      ],
+      "tests": [
+        "src/test/prefix-freeze.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4570
+    }
+  ]
+}

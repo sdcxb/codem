@@ -28,11 +28,22 @@ import {
   createEmptyCompactionUsage,
   shouldRunBackgroundCompaction,
 } from "../context/background-compaction";
+import {
+  buildSessionBriefPrompt,
+  captureSessionBriefUserMessage,
+  forgetSessionBrief,
+} from "../context/session-brief";
 import { buildThreadNotesDigest, maybeBuildWaterNotesReminder } from "../context/thread-notes";
 // 第 191 波（O-48）：服务端前缀缓存的读数必须**可复核**（一行日志 + 判据）
 import { formatPromptCacheLog } from "./cache-percent";
 // 提示缓存断点（Anthropic `cache_control`）：稳定前缀锚点的唯一实现
 import { stablePrefixLastMessageId } from "./prompt-cache";
+import {
+  contextWindowKeyOf,
+  planDeferredCatalogFreeze,
+  renderDeferredCatalogNotice,
+  type DeferredCatalogSnapshot,
+} from "./prefix-freeze";
 // 第 191 波（O-49）：**附录的落点**是判据对象（必须跟在整份系统提示的最后），抽成唯一实现
 import { appendVolatileAppendix } from "../prompt/prompt";
 // 第 191 波（O-41）：重试预算用尽必须**用户可见**（旧形态只有 console.warn）
@@ -1054,6 +1065,8 @@ export class AgenticLoop {
   private backgroundCompactionTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundCompactionInFlight: Promise<void> | null = null;
   private backgroundCompactionAbort: AbortController | null = null;
+  /** 每会话当前压缩窗口的 deferred 工具目录快照（窗口换 id 即重建）。 */
+  private deferredCatalogSnapshots = new Map<string, DeferredCatalogSnapshot>();
   private currentSnapshotId: string | null = null;
   private lastCwd: string = "";
 
@@ -2529,6 +2542,15 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
      * 摘要请求就 abort 并等它退出 DB 提交区。等待的是「取消」，不是等摘要做完。
      */
     await this.cancelBackgroundCompaction();
+    /**
+     * 用户原话锚点：在用户回合开始时落一份“不参与压缩”的简报。
+     *
+     * 只在压缩/换段之后才注入（见 buildMessages 之后组装尾部上下文的地方）：
+     * 没有压缩标记时原文还在上下文里，没必要再花一份 token；一旦发生压缩，
+     * 简报就会取代被摘要/隐藏的原话，持续告诉模型最初到底要做什么、明确要求了什么。
+     */
+    /* captureSessionBriefUserMessage 内部已兜底并留日志；不阻断本轮。 */
+    captureSessionBriefUserMessage(sessionId, userMessage);
     this.abortController = new AbortController();
     /*
      * 新的回合 = 新的派发闸门：执行器的中止标志只在这里复位。
@@ -3157,7 +3179,8 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       /**
        * 本轮要追加给模型的内容，两种落点 —— 判据是「内容会不会随时间变化」：
        *
-       * - `extraSystemPrompt`：**稳定**内容（deferred 工具提示 / 技能提示）。进
+       * - `extraSystemPrompt`：**窗口内稳定**内容（按压缩窗口冻结的 deferred 工具目录）。
+       *   技能指令已移到尾部易变消息，避免加载技能打断前缀。进
        *   `executeIteration` 里真正构造出来的 system 消息尾部；每轮都一样 ⇒ 前缀缓存不受影响。
        * - `trailingTurnContext`：**易变**内容（时间戳 / 技能目录 / 活跃目标 / 表面状态）。
        *   作为**独立的尾部 user 消息**追加（与 DSH `context/time-context` 同形），
@@ -3233,16 +3256,27 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
 
       // P0-2: Inject deferred tool hints into system prompt so the LLM knows
       // these tools exist and can call tool_search to load them.
-      if (deferredHints.length > 0) {
-        const hintLines = deferredHints
-          .map((t) => `  - ${t.name}: ${t.searchHint}`)
-          .join("\n");
-        const deferredPrompt =
-          `\n\n## Deferred Tools (load on demand)\n` +
-          `The following tools are available but not loaded by default to save tokens.\n` +
-          `To use one, first call \`tool_search\` with the tool name, then use the tool.\n\n` +
-          `${hintLines}\n`;
-        extraSystemPrompt += deferredPrompt;
+      /**
+       * Prefix Freeze（压缩窗口内冻结 deferred 工具目录）：
+       * - 窗口第一拍把目录文本冻住；之后同一窗口的工具激活/移除不改 system；
+       * - 窗口中途新出现的目录项走尾部通知（见下面的 `added`）。
+       *
+       * 注意：真正被 `tool_search` 激活的 schema 仍会进 tools 列表（provider 调用契约），
+       * 本目录冻结只负责 system 前缀的字节目录。
+       */
+      const prefixWindowKey = contextWindowKeyOf(apiMessages as any[]);
+      const catalogPlan = planDeferredCatalogFreeze(
+        this.deferredCatalogSnapshots.get(sessionId),
+        prefixWindowKey,
+        deferredHints.map((t) => ({ name: t.name, searchHint: t.searchHint ?? "" })),
+      );
+      this.deferredCatalogSnapshots.set(sessionId, catalogPlan.snapshot);
+      if (catalogPlan.snapshot.prompt) {
+        extraSystemPrompt += catalogPlan.snapshot.prompt;
+      }
+      if (catalogPlan.added.length > 0) {
+        const notice = renderDeferredCatalogNotice(catalogPlan.added);
+        if (notice) trailingTurnContext += (trailingTurnContext ? "\n\n" : "") + notice;
       }
 
       debugLog("agent-loop", `collaborationMode=${this.config.collaborationMode}, hasAttachment=${hasDocumentAttachment}, tools available: ${toolDefs.length}/${allToolDefs.length} (deferred: ${deferredHints.length}, activated: ${activatedDefs.length})`, toolDefs.map(t => t.name));
@@ -3257,20 +3291,21 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       const { consumePendingSkillPrompts, getLoadedSkillPrompts, tickSessionSkills } = await import("./tools/load-skill");
       const pendingSkillPrompt = consumePendingSkillPrompts(sessionId);
       if (pendingSkillPrompt) {
-        // 进 system 消息尾部（见 extraSystemPrompt 的说明）：技能提示是**指令**，
-        // 而且 `consumePendingSkillPrompts` 是一次性的 —— 若写进"一次性尾部消息"，
-        // 下一轮就再也没人重新注入它。
-        extraSystemPrompt += pendingSkillPrompt;
+        /**
+         * 技能指令走尾部易变上下文，不再改 system：加载技能/技能说明变更在窗口中途
+         * 发生时，不能把工具目录和系统前缀一起打碎。`pendingSkillPrompt` 是一次性的，
+         * 但下一次请求会由下面的 `getLoadedSkillPrompts`（已加载技能会话表）重新注入。
+         */
+        trailingTurnContext += (trailingTurnContext ? "\n\n" : "") + pendingSkillPrompt;
         console.log("[AgenticLoop] Injected skill prompt:", pendingSkillPrompt.length, "chars");
       }
 
       // Also inject already-loaded skill prompts (for context recovery after compaction)
       const activeSkillPrompt = getLoadedSkillPrompts(sessionId);
       if (activeSkillPrompt && !pendingSkillPrompt) {
-        // 判据与旧实现一致（同一条 system 消息里不重复拼 "Active Skill Instructions"）；
-        // 差别只是落点从"恒假的 apiMessages[0]"换成了本轮真正会发给 provider 的 extraSystemPrompt。
-        if (!extraSystemPrompt.includes("Active Skill Instructions")) {
-          extraSystemPrompt += activeSkillPrompt;
+        // 与 pending 时同一落点（尾部上下文）；避免同一轮重复拼接。
+        if (!trailingTurnContext.includes("Active Skill Instructions")) {
+          trailingTurnContext += (trailingTurnContext ? "\n\n" : "") + activeSkillPrompt;
         }
       }
 
@@ -3471,6 +3506,42 @@ Bad example: [{"title":"Answer question"},{"title":"Execute command"}]`;
       } catch (e) {
         // 观测/注入设施失败不该把这一轮搞挂；留痕即可
         console.warn("[AgenticLoop] document ledger injection failed:", e);
+      }
+
+      /**
+       * Session Brief（用户原话锚点）：只在会话已经发生压缩/换段之后才注入。
+       *
+       * - 没有 checkpoint 时：原话还在消息历史里，不重复占 token；
+       * - 有 checkpoint 时：压缩后的摘要会改写措辞，而用户最初的约束最容易在这时走样。
+       * - 落点是**尾部易变消息**（与时间/目标/文档账本同一通道），不碰 system 前缀，
+       *   也不进压缩摘要器；它每次从 settings 重算，所以不会被任何一次压缩“压掉”。
+       */
+      try {
+        const hasContextCheckpoint = apiMessages.some((m: any) => {
+          try {
+            if (readContextEpochOf(m as ContextEpochMessageLike) !== null) return true;
+            if (isCompactionMarker(m)) return true;
+            /* switch handoff 在协议层被转成普通 user 文本（metadata 不在 messages 里），
+               与压缩 marker 一样是“旧原文已离开模型视图”的明确锚点。 */
+            return (
+              m?.role === "user" &&
+              typeof m?.content === "string" &&
+              m.content.startsWith("[段切换 handoff]")
+            );
+          } catch {
+            return false;
+          }
+        });
+        if (hasContextCheckpoint) {
+          const brief = buildSessionBriefPrompt(sessionId);
+          if (brief) {
+            trailingTurnContext += (trailingTurnContext ? "\n\n" : "") + brief;
+            debugLog("agent-loop", "session brief injected:", brief.length, "chars");
+          }
+        }
+      } catch (e) {
+        // 简报是保状态用的辅助信息；读不到时回退到原对话/摘要，不影响本轮
+        console.warn("[AgenticLoop] session brief injection failed:", e);
       }
 
       /**
@@ -5412,7 +5483,7 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
     cwd: string,
     systemPrompt: string,
     /**
-     * 本轮追加到 system 消息尾部的**稳定**内容（deferred 工具提示 / 技能提示）。
+   * 本轮追加到 system 消息尾部的**窗口内稳定**内容（按压缩窗口冻结的 deferred 工具目录）。
      *
      * 为什么必须由调用方传进来、而不能像原来那样写 `apiMessages[0].content += …`：
      * `apiMessages[0]` 在真实会话里不是 system 消息 —— **system 消息是在本函数里
@@ -8405,6 +8476,8 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       if (result.switched) {
         /* 记下"本回合已经切过一次" —— 完成出口据此避免同一轮切两次（见字段注释） */
         this.switchedThisTurn = true;
+        /* 换段是 Codem 的视图隔离边界：旧段原话不应借 Session Brief 漏进新段请求。 */
+        forgetSessionBrief(sessionId);
         console.log(
           `[segment-switch] ${action} at pressure ${this.state.contextPressure.toFixed(3)} ⇒ segment ${result.segmentSeq}（移出视图 ${result.removed} 条）`,
         );
@@ -8495,6 +8568,7 @@ private async checkHasDocumentAttachment(sessionId: string): Promise<boolean> {
       }
       if (result.switched) {
         this.switchedThisTurn = true;
+        forgetSessionBrief(sessionId);
         console.log(
           `[segment-switch] completed at pressure ${this.state.contextPressure.toFixed(3)} ⇒ segment ${result.segmentSeq}（移出视图 ${result.removed} 条）`,
         );
