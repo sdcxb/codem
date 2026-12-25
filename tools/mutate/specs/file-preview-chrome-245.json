@@ -1,0 +1,96 @@
+{
+  "description": "右栏文件预览栏：文件名单行截断、操作按钮固定可见；放大进入全屏并可用 Esc 退出；HTML 预览提供默认浏览器打开。判据见 renderer-robustness-a RA-2b/2c/2d",
+  "mutations": [
+    {
+      "id": "MUT-1 文件头退回四列（长路径再次把按钮挤出）",
+      "why": "RA-2b/RA-2d：右栏文件头必须只保留图标 / 文件名 / 操作按钮三列，路径放 title",
+      "patches": [
+        {
+          "file": "src/styles.css",
+          "from": "  /* 右栏的宽度由用户拖拽决定（最窄约 300px）：文件名只占一列并截断，\n     操作按钮固定在最后一列；完整路径放进文件名的 title，不再用整条路径把按钮挤出可视区。 */\n  grid-template-columns: max-content minmax(0, 1fr) max-content;",
+          "to": "  /* 变异：文件头回到四列，让路径重新占一列 */\n  grid-template-columns: max-content minmax(0, 1fr) max-content max-content;"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 文件名不再截断（长文件名溢出覆盖操作区）",
+      "why": "RA-2d：文件名必须 overflow:hidden + text-overflow:ellipsis + nowrap",
+      "patches": [
+        {
+          "file": "src/styles.css",
+          "from": ".file-editor-name {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;",
+          "to": ".file-editor-name {\n  min-width: 0;\n  overflow: visible;\n  text-overflow: clip;\n  white-space: normal;"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 行内文件头重新渲染整条路径",
+      "why": "RA-2b：路径不能再出现在行内文件头；它会把操作按钮挤出 300px 右栏",
+      "patches": [
+        {
+          "file": "src/components/FileEditor.tsx",
+          "from": "        <span className=\"file-editor-name\" title={filePath}>\n          {modified && <span className=\"file-editor-modified-dot\">●</span>}\n          {fileName}\n        </span>\n        <div className=\"file-editor-actions\">",
+          "to": "        <span className=\"file-editor-name\" title={filePath}>\n          {modified && <span className=\"file-editor-modified-dot\">●</span>}\n          {fileName}\n        </span>\n        <span className=\"file-editor-path text-meta\" title={filePath}>{filePath}</span>\n        <div className=\"file-editor-actions\">"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 放大按钮退回旧文案（判据找不到全屏入口）",
+      "why": "RA-2b：放大按钮必须能被识别为全屏预览",
+      "patches": [
+        {
+          "file": "src/components/FileEditor.tsx",
+          "from": "            title=\"全屏预览\"",
+          "to": "            title=\"放大浏览\""
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-5 全屏窗口退回 90vw/90vh",
+      "why": "RA-2d：全屏预览窗口必须是 100vw × 100vh",
+      "patches": [
+        {
+          "file": "src/styles.css",
+          "from": ".file-editor-floating-window {\nwidth: 100vw;\nheight: 100vh;\nmax-width: none;\nmax-height: none;",
+          "to": ".file-editor-floating-window {\nwidth: 90vw;\nheight: 90vh;\nmax-width: 1400px;\nmax-height: 900px;"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-6 HTML 预览的默认浏览器打开失效",
+      "why": "RA-2c：点击浏览器打开必须真正 invoke open_file_external",
+      "patches": [
+        {
+          "file": "src/components/FileEditor.tsx",
+          "from": "    setOpenError(\"\");\n    try {\n      await openFileExternally(filePath);",
+          "to": "    setOpenError(\"\");\n    try {\n      void 0;"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-7 全屏预览不再向 useDismissableLayer 注册打开状态",
+      "why": "RA-2b：全屏预览必须接到仓库统一的 Esc 关闭层",
+      "patches": [
+        {
+          "file": "src/components/FileEditor.tsx",
+          "from": "  useDismissableLayer({ open: floating, onDismiss: () => setFloating(false), inertBackground: true });",
+          "to": "  useDismissableLayer({ open: false, onDismiss: () => setFloating(false), inertBackground: true });"
+        }
+      ],
+      "tests": ["src/test/renderer-robustness-a.test.tsx"],
+      "expectRed": true
+    }
+  ]
+}

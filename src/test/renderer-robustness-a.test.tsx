@@ -18,7 +18,7 @@
  *   改前：防抖 clearTimeout 直接丢弃最后一次输入（切换会话即丢字）。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, cleanup, fireEvent, act, renderHook, waitFor } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, act, renderHook, waitFor } from "@testing-library/react";
 import fs from "node:fs";
 import React from "react";
 
@@ -46,6 +46,8 @@ const fileState = {
   readCalls: [] as string[],
   /** 每次 invoke("write_file") 的记录 */
   writes: [] as Array<{ path: string; content: string }>,
+  /** 每次 invoke("open_file_external") 的记录 */
+  externalCalls: [] as string[],
 };
 
 function invokeStub(cmd: string, args: any): Promise<any> {
@@ -59,6 +61,10 @@ function invokeStub(cmd: string, args: any): Promise<any> {
   }
   if (cmd === "write_file") {
     fileState.writes.push({ path: String(args?.path), content: String(args?.content) });
+    return Promise.resolve(null);
+  }
+  if (cmd === "open_file_external") {
+    fileState.externalCalls.push(String(args?.path));
     return Promise.resolve(null);
   }
   return Promise.resolve(null);
@@ -77,6 +83,7 @@ beforeEach(() => {
   fileState.reads = {};
   fileState.readCalls = [];
   fileState.writes = [];
+  fileState.externalCalls = [];
   xlsxState.rows = [];
   (window as any).__TAURI__ = { core: { invoke: vi.fn(invokeStub) } };
   document.body.className = "";
@@ -206,6 +213,49 @@ describe("P0-3 FileEditor 切换文件不得把 A 的正文写进 B", () => {
   it("RA-2: RightSidebar 给 FileEditor 传 key={编辑中的文件路径}（实例隔离）", () => {
     const src = fs.readFileSync("src/components/RightSidebar.tsx", "utf8");
     expect(src).toMatch(/<FileEditor[\s\S]{0,200}?key=\{/);
+  });
+
+  it("RA-2b: 文件头把长路径收进 title，文件名截断；放大按钮可见并进入全屏，Esc 可退出", async () => {
+    const longFile = "C:\\proj\\一个非常长的项目路径\\子目录\\很长的文件名-用来验证不挤压操作按钮.html";
+    fileState.reads[longFile] = { kind: "ok", content: "<html><body>ok</body></html>" };
+    render(<FileEditor filePath={longFile} onClose={() => {}} />);
+
+    const header = document.querySelector(".file-editor-header")!;
+    const name = header.querySelector(".file-editor-name")!;
+    expect(name.getAttribute("title"), "完整路径在 title 里，不再占一整列").toBe(longFile);
+    expect(header.querySelector(".file-editor-path"), "行内文件头不再渲染整条路径").toBeNull();
+    const maximize = Array.from(header.querySelectorAll("button")).find(
+      (button) => button.getAttribute("title") === "全屏预览",
+    );
+    expect(maximize, "放大按钮必须存在且不会被长路径挤出").toBeTruthy();
+
+    fireEvent.click(maximize!);
+    await waitFor(() => expect(document.querySelector(".file-editor-floating-overlay")).toBeTruthy());
+    expect(document.querySelector(".file-editor-floating-window")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".file-editor-floating-overlay")).toBeNull());
+  });
+
+  it("RA-2c: HTML 预览工具栏提供用默认浏览器打开", async () => {
+    const htmlFile = "C:\\proj\\preview.html";
+    fileState.reads[htmlFile] = { kind: "ok", content: "<html><body>ok</body></html>" };
+    render(<FileEditor filePath={htmlFile} onClose={() => {}} />);
+    const openButton = await screen.findByTitle("用默认浏览器打开");
+    expect(openButton.textContent).toContain("浏览器打开");
+    fireEvent.click(openButton);
+    await waitFor(() => expect(fileState.externalCalls).toContain(htmlFile));
+  });
+
+  it("RA-2d: 文件头/全屏布局的 CSS 防回退（3 列 + 文件名截断 + 100vw/100vh）", () => {
+    const css = fs.readFileSync("src/styles.css", "utf8");
+    const block = (selector: string) =>
+      new RegExp(`\\${selector}\\s*\\{([^}]*)\\}`).exec(css)?.[1] ?? "";
+    expect(block(".file-editor-header")).toMatch(
+      /grid-template-columns:\s*max-content minmax\(0,\s*1fr\) max-content\s*;/,
+    );
+    expect(block(".file-editor-name")).toMatch(/text-overflow:\s*ellipsis/);
+    expect(block(".file-editor-floating-window")).toMatch(/width:\s*100vw/);
+    expect(block(".file-editor-floating-window")).toMatch(/height:\s*100vh/);
   });
 });
 

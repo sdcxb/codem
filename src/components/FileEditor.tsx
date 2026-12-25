@@ -18,6 +18,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { Skeleton } from "./ui/Skeleton";
 import { createPortal } from "./ui/portal";
+import { useDismissableLayer } from "../hooks/useDismissableLayer";
 import { Save, FileText, Image as ImageIcon, FileX, Eye, ZoomIn, ZoomOut, RotateCw, Download, ExternalLink, Sheet, Music, Video, FileCode, Maximize2, Minimize2, FolderOpen } from "lucide-react";
 import { ActionIcons } from "../core/icons/icon-map";
 
@@ -122,6 +123,25 @@ function getMimeType(ext: string): string {
 async function readFile(path: string, encoding?: "base64"): Promise<string> {
   const { invoke } = (window as any).__TAURI__.core;
   return invoke("read_file", { path, encoding });
+}
+
+/**
+ * 在系统默认应用中打开文件（HTML 即默认浏览器）。
+ *
+ * 旧引擎/旧环境只有 `execute_command` 时退回 Windows shell；两条都失败时把原错误抛给调用方，
+ * 不把"没打开"伪装成成功。二进制预览和 HTML 预览共用这一条路径。
+ */
+async function openFileExternally(path: string): Promise<void> {
+  const { invoke } = (window as any).__TAURI__.core;
+  try {
+    await invoke("open_file_external", { path });
+  } catch (err) {
+    try {
+      await invoke("execute_command", { command: `cmd /c start "" "${path}"` });
+    } catch {
+      throw err;
+    }
+  }
 }
 
 // ==================== Shiki 高亮器单例 ====================
@@ -478,6 +498,7 @@ function FilePreviewHtml({ filePath }: { filePath: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [sourceMode, setSourceMode] = useState(false);
+  const [openError, setOpenError] = useState("");
 
   useEffect(() => {
     setLoading(true);
@@ -497,11 +518,28 @@ function FilePreviewHtml({ filePath }: { filePath: string }) {
   if (loading) return <PreviewLoading />;
   if (error) return <PreviewError msg={error} />;
 
+  const handleOpenExternal = async () => {
+    setOpenError("");
+    try {
+      await openFileExternally(filePath);
+    } catch (err: any) {
+      setOpenError(err?.message || "打开失败");
+    }
+  };
+
   return (
     <div className="file-preview-html">
       <div className="file-preview-html-toolbar">
         <button className={!sourceMode ? "active" : ""} onClick={() => setSourceMode(false)}>预览</button>
         <button className={sourceMode ? "active" : ""} onClick={() => setSourceMode(true)}>源码</button>
+        <button
+          className="file-preview-html-open"
+          onClick={handleOpenExternal}
+          title={openError ? `打开失败：${openError}` : "用默认浏览器打开"}
+        >
+          <ExternalLink size={16} aria-hidden />
+          {openError ? "打开失败" : "浏览器打开"}
+        </button>
       </div>
       {sourceMode ? (
         <pre className="file-preview-html-source">{content}</pre>
@@ -521,14 +559,8 @@ function FilePreviewHtml({ filePath }: { filePath: string }) {
 function FilePreviewBinary({ filePath, fileName }: { filePath: string; fileName: string }) {
   const handleOpenExternal = async () => {
     try {
-      const { invoke } = (window as any).__TAURI__.core;
-      await invoke("open_file_external", { path: filePath });
-    } catch {
-      try {
-        const { invoke } = (window as any).__TAURI__.core;
-        await invoke("execute_command", { command: `cmd /c start "" "${filePath}"` });
-      } catch {}
-    }
+      await openFileExternally(filePath);
+    } catch {}
   };
 
   return (
@@ -784,6 +816,9 @@ export function FileEditor({ filePath, onClose }: FileEditorProps) {
   const [modified, setModified] = useState(false);
   const [floating, setFloating] = useState(false);
 
+  /* 全屏预览的 Esc 关闭交给仓库唯一实现：只关最上层，并在关闭后把焦点还给放大按钮。 */
+  useDismissableLayer({ open: floating, onDismiss: () => setFloating(false), inertBackground: true });
+
   const fileName = filePath.split(/[/\\]/).pop() || filePath;
   const ext = getFileExt(filePath);
   const category = getCategory(ext);
@@ -888,11 +923,10 @@ export function FileEditor({ filePath, onClose }: FileEditorProps) {
     <div className="file-editor">
       <div className="file-editor-header">
         <span className="file-editor-icon">{fileIcon}</span>
-        <span className="file-editor-name">
+        <span className="file-editor-name" title={filePath}>
           {modified && <span className="file-editor-modified-dot">●</span>}
           {fileName}
         </span>
-        <span className="file-editor-path text-meta" title={filePath}>{filePath}</span>
         <div className="file-editor-actions">
           {error && <span className="file-editor-error">{error}</span>}
           {isText && (
@@ -909,7 +943,7 @@ export function FileEditor({ filePath, onClose }: FileEditorProps) {
           <button
             className="file-editor-btn"
             onClick={() => setFloating(true)}
-            title="放大浏览"
+            title="全屏预览"
           >
             <Maximize2 size={16} />
           </button>
@@ -956,7 +990,7 @@ export function FileEditor({ filePath, onClose }: FileEditorProps) {
           <div className="file-editor-floating-window" onClick={(e) => e.stopPropagation()}>
             <div className="file-editor-floating-header">
               <span className="file-editor-icon">{fileIcon}</span>
-              <span className="file-editor-name">{fileName}</span>
+              <span className="file-editor-name" title={filePath}>{fileName}</span>
               <span className="file-editor-path text-meta" title={filePath}>{filePath}</span>
               <div className="file-editor-actions">
                 {isText && (
@@ -970,7 +1004,7 @@ export function FileEditor({ filePath, onClose }: FileEditorProps) {
                     {saving ? "保存中..." : "保存"}
                   </button>
                 )}
-                <button className="file-editor-btn" onClick={() => setFloating(false)} title="缩小返回">
+                <button className="file-editor-btn" onClick={() => setFloating(false)} title="退出全屏">
                   <Minimize2 size={16} />
                 </button>
                 <button className="file-editor-btn close" onClick={onClose} title="关闭">
