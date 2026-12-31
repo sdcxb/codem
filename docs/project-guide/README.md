@@ -112,7 +112,7 @@
 | 全量测试 | **1081 文件 / 11004 用例（10986通过、18跳过、0失败）** | v1.18.38 全量 Vitest，见09 |
 | 已知失败 | **0** | 见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node **24.19.0** / npm **11.17.0** / rustc **1.97.1** | `node -v` 等 |
-| 工作区 | 技术债修复与发布文件；用户的运行时/评审材料单独保留 | `git status --porcelain` |
+| 工作区 | v1.18.38本次范围为已审阅tracked文件；未跟踪评审、营销材料和独立插件排除 | `git status --porcelain` |
 | 数据根 | `%APPDATA%\com.codem.app\`；库 `codem-db-rust.bin` | `src-tauri/src/storage.rs` |
 
 > **1.18.38**聚合Weilai API六个独立Key分组；清空Key时同步清除旧凭据和对应动态模型。完整变更见[CHANGELOG](../../CHANGELOG.md)。

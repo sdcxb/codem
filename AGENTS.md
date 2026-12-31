@@ -3,7 +3,7 @@
 > 基线：1.18.38 ｜ 2027-01-01，包含Weilai API面板和Key清除修复；发版状态见 `docs/project-guide/09-CURRENT-STATE.md`。
 
 > ★★ **2026-10-26 起，先读 `docs/project-guide/00-AGENT-HANDBOOK.md`** ✓ —— 这是给任何 AI / Agent 平台的接手手册（开工清单 / 硬规则 / 基线 / 坑 / 任务路由）。
-> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.37**。
+> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.38**。
 >
 > ★★ 旧入口（仍可参考）：**先读 `docs/PROJECT-GUIDE.md` 开头的「从这里开始」一节** ✓ —— 那是本项目的**历史核心文档**，
 
@@ -21,7 +21,7 @@
 - 仓库：`github.com/sdcxb/codem`（主分支 `master`）
 - 当前版本：**1.18.38**（Weilai API六分组聚合设置；清除Key后撤销旧凭据、动态模型和运行时provider状态）
 - 1.18.24–1.18.30 包含：会话显示视图切换事实落库；存储错误静默聚合；5M 首次升级优化；右侧导航圆点修复与完整会话导航轨道；模型输出上限根治；Gemini 用量/费用、Gemini 4 系统指令与按模型/供应商每日预算；AI Code With 请求级图片预算；压缩循环/沙箱误报/目标规划超时与 DSH 风格逐轮交付卡片。
-- 本轮完整验证为1080个测试文件 / 10991个用例（10973通过 / 18跳过），Rust codem-db 298 passed / 1 ignored。完整命令与计时预算见 `docs/project-guide/09-CURRENT-STATE.md`。
+- 本轮 Vitest 共 1081 个测试文件 / 11004 个用例（10986 通过 / 18 跳过 / 0 失败）。完整命令与计时预算见 `docs/project-guide/09-CURRENT-STATE.md`。
   （个别计时敏感用例在全量并行满载下偶发抖动，单独跑必过 ⇒ 先单跑确认，别急着改代码 ✗）
 
 ## 1. 先读哪几个文件（按这个顺序）
@@ -50,7 +50,7 @@ src/core/environment/ 工作区变更追踪（file-change-tracker.ts）
 src/core/prompt/      系统提示词与外置模板
 src/core/knowledge/   知识与动画类小工具（字体/嵌入/PPT 生成等）
 src/components/       React 界面组件（含技能管理、设置面板、任务中心等）
-src/test/             1080 个测试文件（判据都写在这里）
+src/test/             1081 个测试文件（判据都写在这里）
 tools/eval/           评测口径（配对报告、去重）
 tools/audit/          结构审计（上报点分诊、可达性门禁等）
 .preview-shot/        评测脚手架与运行产物（**已被 .gitignore 忽略**，不进仓库）
@@ -62,7 +62,7 @@ docs/releases/        1.0 前 26 版发布说明（留档）
 ```powershell
 # 开发 / 检查 / 测试
 npx tsc --noEmit                        # 类型检查（必须 0 错误）
-npx vitest run                          # 全量测试（1080 文件 / 10991 用例）
+npx vitest run                          # 全量测试（1081 文件 / 11004 用例）
 npx vitest run src/test/<某个>.test.ts  # 单跑一个判据文件
 
 # 结构审计（动过上报点/新增未接线文件后要跑）
@@ -179,7 +179,7 @@ node .preview-shot\_gate-evidence.mjs                                  # 收尾�
 2. **文档基线**（版本号改完后）：`npm run docs:sync` → 按输出清单更新 `docs/project-guide/{README,00,01,09}` 与 CHANGELOG/PROJECT-GUIDE → `npm run audit:docs` ✓（`verify` / `audit` 已含这道门禁；`.github/` 当前被忽略，CI 可选）
 3. `CHANGELOG.md` 顶部加 `## [x.y.z]` 段 ✓（**面向用户**的说明，不写内部编号 ✗）
 4. 构建 + 签名（见 §3）✓ → 生成并校验 `latest.json` ✓
-5. 发布资产：Windows NSIS/MSI 与各自签名、`latest.json`、两个 Android 预览 APK，另附市场索引 `stacks-index.json` 与签名。先创建草稿，逐项核对摘要后发布为 Latest。
+5. 发布资产：Windows NSIS/MSI与updater签名、`latest.json`、市场索引与签名、两个Android调试签名侧载预览APK。先创建草稿，逐项核对9项摘要后发布Latest。
 6. **发布说明用标准样式** ✓：`发布日期/类型/下载 → 本版要点 → 对标结果（通过多少真实任务、
    哪些方面优于/齐平/仍弱于 DSH）→ 健壮性 → 变更 → 升级说明 → 已知问题 → 校验` ✓
    **不许**出现：测试轮数/对数/通过率、"采样波动"、服务端占比、波次号、内部任务编号 ✗

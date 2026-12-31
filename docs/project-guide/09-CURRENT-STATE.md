@@ -13,9 +13,9 @@
 | 项 | 当前事实 | 证据 |
 |---|---|---|
 | 源码版本 | 1.18.38 | package、Tauri配置和Cargo清单 |
-| 发布入口 | [Codem v1.18.38](https://github.com/sdcxb/codem/releases/tag/v1.18.38)；发布成功后以GitHub Latest和远端资产核验为准 | `gh release view v1.18.38 --json targetCommitish,assets,isDraft,isPrerelease` |
+| 发布入口 | [Codem v1.18.38](https://github.com/sdcxb/codem/releases/tag/v1.18.38) | `gh release view v1.18.38 --json targetCommitish,assets,isDraft,isPrerelease` |
 | 发布资产 | Windows x64 NSIS/MSI与updater签名、latest.json、市场索引与签名、Android 1.1.0 build11838两ABI预览包，共9项 | updater manifest验签；公开后对比9项size/SHA |
-| 发布源码 | 当前 tracked 改动与已提交的 Weilai 单面板改动 `f6a87bf3` | 仅精确审阅过的 tracked 路径可进入发布提交 |
+| 发布源码 | Weilai API 单面板 `f6a87bf3` 和供应商 Key 清除修复 `61552b71` | `git log v1.18.37..v1.18.38 --oneline` |
 | Node / npm / rustc | 24.19.0 / 11.17.0 / 1.97.1 | 本轮命令实测 |
 
 上版 v1.18.37（`0ddd71d5`）发布后的 `market-sign` 工作流会更新索引签名。应下载线上签名并用仓库公钥验签，不能只比较签名字节。未做 Windows 整包隔离数据 GUI 回归或 Android arm64 真机验收。
@@ -28,7 +28,7 @@
 | 文档和文件目录 | `audit:docs`通过；文件职责目录3716项无漂移 |
 | 可达性与上报点 | 1049生产文件/1010可达；325/325上报点通过 |
 | 变异证据 | 89波全部有效、恢复且锚点不过期 |
-| TypeScript | 主工程 `tsc --noEmit` 通过 |
+| TypeScript | 主工程、Host、UI 类型检查通过 |
 
 ## 2. 当前功能与架构
 
