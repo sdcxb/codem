@@ -13,7 +13,7 @@
  */
 import type { Plugin } from '../cordis/src/index.ts'
 import { OpenAICompatibleProvider } from '../llm/provider'
-import { WEILAIAPI_MODELS, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
+import { WEILAIAPI_MODELS, isWeilaiApiChatModel, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
 import { installWeilaiFetchShim } from '../llm/weilai-transport'
 
 const WEILAIAPI_PROVIDER_ID = 'weilaiapi'
@@ -31,7 +31,7 @@ export class WeilaiApiProvider extends OpenAICompatibleProvider {
   }
 
   override async fetchModelsFromServer(): Promise<import('../llm/types').ModelConfig[]> {
-    const models = await super.fetchModelsFromServer()
+    const models = (await super.fetchModelsFromServer()).filter((model) => isWeilaiApiChatModel(model.id))
     const decorated = models.map((model) => {
       const meta = weilaiapiModelMetadata(model.id)
       if (!meta) return model

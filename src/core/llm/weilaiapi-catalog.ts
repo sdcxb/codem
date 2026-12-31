@@ -4,9 +4,10 @@
  * Source: the official OpenCode provider snippet the user supplied on
  * 2026-12-31. It lists context/output limits for the models. The live
  * `/v1/models` endpoint is authoritative for what the user's key can call:
- * at the time of implementation it returned the nine models in
- * `WEILAIAPI_MODELS` (the eight GPT models below plus codex-auto-review),
- * while some older ids from the OpenCode snippet returned HTTP 404.
+ * The OpenAI group's key returned the nine models in `WEILAIAPI_MODELS`; a
+ * domestic (DeepSeek) group key returned the five `deepseek-*` chat models
+ * below. The key chooses the group, so /v1/models is the authoritative list
+ * and `WEILAIAPI_MODELS` is only the fallback before a key is configured.
  *
  * No credential belongs in this file. Users enter their own API key in the
  * Codem settings provider card (stored through the normal sealed-secret path).
@@ -58,10 +59,30 @@ const CODEX_AUTO_REVIEW: WeilaiApiModelMetadata = {
   maxOutputTokens: 128000,
 };
 
+const DOMESTIC_OPENAI_COMPATIBLE_MODELS: WeilaiApiModelMetadata[] = [
+  { id: "deepseek-flash", name: "DeepSeek Flash", contextWindow: 1048576, maxOutputTokens: 384000 },
+  { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", contextWindow: 1048576, maxOutputTokens: 384000 },
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", contextWindow: 1048576, maxOutputTokens: 384000 },
+  { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash (1017)", contextWindow: 1048576, maxOutputTokens: 384000 },
+  { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash (1214)", contextWindow: 1048576, maxOutputTokens: 384000 },
+];
+
 export const WEILAIAPI_MODEL_METADATA: ReadonlyMap<string, WeilaiApiModelMetadata> = new Map([
   ...WEILAIAPI_OFFICIAL_MODELS.map((m) => [m.id, m] as const),
+  ...DOMESTIC_OPENAI_COMPATIBLE_MODELS.map((m) => [m.id, m] as const),
   [CODEX_AUTO_REVIEW.id, CODEX_AUTO_REVIEW] as const,
 ]);
+
+/**
+ * /v1/models exposes the chat models offered by the key's group. DeepSeek's
+ * list also includes two tool pseudo-models (`deepseek-search` and
+ * `deepseek-fetch`) that return 502 on /chat/completions; keep only chat models.
+ */
+export function isWeilaiApiChatModel(id: string): boolean {
+  if (typeof id !== "string" || id.trim().length === 0) return false;
+  if (/^deepseek-(search|fetch)$/i.test(id)) return false;
+  return !/(?:^|[-_.])(?:search|fetch|embedding|embed|tts|whisper|audio|image|images|video|moderation|rerank)(?:[-_.]|$)/i.test(id);
+}
 
 /** Static, callable fallback catalog (the live /v1/models list as of implementation). */
 export const WEILAIAPI_MODELS: ModelConfig[] = [

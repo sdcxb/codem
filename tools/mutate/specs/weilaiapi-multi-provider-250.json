@@ -1,0 +1,44 @@
+{
+  "description": "Weilai API 多服务商 Key：国产（DeepSeek）key 的 /v1/models 会返回 deepseek-* 模型；模型目录须以当前 Key 的线上清单为准、接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补齐 DeepSeek 元数据。判据见 weilaiapi-provider.test.ts",
+  "mutations": [
+    {
+      "id": "MUT-1 不过滤 DeepSeek search/fetch 工具伪模型",
+      "why": "provider 测试：国产 key 的 /v1/models 含 deepseek-search / deepseek-fetch（chat 返回 502），必须从聊天模型目录过滤",
+      "patches": [
+        {
+          "file": "src/core/provider/llm-weilaiapi-provider.ts",
+          "from": "    const models = (await super.fetchModelsFromServer()).filter((model) => isWeilaiApiChatModel(model.id))",
+          "to": "    const models = await super.fetchModelsFromServer()"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-provider.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 不给 DeepSeek 线上模型补元数据",
+      "why": "provider 测试：deepseek-v4.1-flash 必须得到 DeepSeek V4.1 Flash / 1048576 context / 384000 output",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  ...DOMESTIC_OPENAI_COMPATIBLE_MODELS.map((m) => [m.id, m] as const),\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/weilaiapi-provider.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 模型目录只接受 GPT/Codex 家族",
+      "why": "provider 测试：同插件的国产 key 必须接受 DeepSeek/Kimi 等 OpenAI 兼容模型 id，不能按 GPT 前缀过滤",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  if (/^deepseek-(search|fetch)$/i.test(id)) return false;\n  return !/(?:^|[-_.])(?:search|fetch|embedding|embed|tts|whisper|audio|image|images|video|moderation|rerank)(?:[-_.]|$)/i.test(id);",
+          "to": "  return /^(gpt-|codex-|o[134]-)/i.test(id);"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-provider.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

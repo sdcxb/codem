@@ -174,6 +174,36 @@ describe("WEILAIAI 线上目录与请求", () => {
     expect(mock).toHaveBeenCalledOnce();
   });
 
+  it("国产 key 的 /v1/models 会刷新为 DeepSeek 模型目录，过滤 search/fetch 并应用元数据", async () => {
+    const mock = vi.fn(async (url: string) => {
+      expect(url).toBe("https://api.weilaiapi.xyz/v1/models");
+      return new Response(JSON.stringify({ data: [
+        { id: "deepseek-fetch", display_name: "deepseek-fetch" },
+        { id: "deepseek-flash", display_name: "deepseek-flash" },
+        { id: "deepseek-search", display_name: "deepseek-search" },
+        { id: "deepseek-v4-pro", display_name: "deepseek-v4-pro" },
+        { id: "deepseek-v4.1-flash", display_name: "deepseek-v4.1-flash" },
+        { id: "deepseek-v4.1-flash-1017", display_name: "deepseek-v4.1-flash-1017" },
+        { id: "deepseek-v4.1-flash-1214", display_name: "deepseek-v4.1-flash-1214" },
+        { id: "kimi-k2.5", display_name: "kimi-k2.5" },
+      ] }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", mock);
+    const provider = new WeilaiApiProvider({
+      id: "weilaiapi", name: "Weilai API", baseUrl: "https://api.weilaiapi.xyz/v1", apiKey: "sk-weilai-domestic-test", models: WEILAIAPI_MODELS,
+    });
+    const fetched = await provider.fetchModelsFromServer();
+    expect(fetched.map((m) => m.id)).toEqual([
+      "deepseek-flash", "deepseek-v4-pro", "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "kimi-k2.5",
+    ]);
+    expect(fetched.find((m) => m.id === "deepseek-v4.1-flash")).toMatchObject({
+      name: "DeepSeek V4.1 Flash", contextWindow: 1048576, maxOutputTokens: 384000,
+    });
+    expect((await provider.listModels()).map((m) => m.id)).not.toContain("deepseek-search");
+    expect((await provider.listModels()).some((m) => m.id === "kimi-k2.5")).toBe(true);
+  });
+
   it("请求发往 /chat/completions 并带 store:false、reasoning_effort、max_tokens 和工具", async () => {
     const bodies: any[] = [];
     const mock = vi.fn(async (url: string, init?: RequestInit) => {

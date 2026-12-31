@@ -124,7 +124,7 @@
       "patches": [
         {
           "file": "src-tauri/src/lib.rs",
-          "from": "http_stream::http_stream,\nhttp_stream::http_stream_cancel,\n",
+          "from": "            http_stream::http_stream,\n            http_stream::http_stream_cancel,\n",
           "to": ""
         }
       ],
