@@ -67,9 +67,20 @@ const DOMESTIC_OPENAI_COMPATIBLE_MODELS: WeilaiApiModelMetadata[] = [
   { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash (1214)", contextWindow: 1048576, maxOutputTokens: 384000 },
 ];
 
+/** Claude models from the Anthropic-key OpenCode instructions (same OpenAI-compatible endpoint). */
+const ANTHROPIC_CLAUDE_MODELS: WeilaiApiModelMetadata[] = [
+  { id: "claude-fable-5-2", name: "Claude Fable 5.2", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+  { id: "claude-mythos-5-2", name: "Claude Mythos 5.2", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+  { id: "claude-opus-5-6", name: "Claude Opus 5.6", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+  { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1000000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },
+];
+
 export const WEILAIAPI_MODEL_METADATA: ReadonlyMap<string, WeilaiApiModelMetadata> = new Map([
   ...WEILAIAPI_OFFICIAL_MODELS.map((m) => [m.id, m] as const),
   ...DOMESTIC_OPENAI_COMPATIBLE_MODELS.map((m) => [m.id, m] as const),
+  ...ANTHROPIC_CLAUDE_MODELS.map((m) => [m.id, m] as const),
   [CODEX_AUTO_REVIEW.id, CODEX_AUTO_REVIEW] as const,
 ]);
 

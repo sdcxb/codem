@@ -1,8 +1,8 @@
 {
   "wave": "weilaiapi-multi-provider-250",
-  "description": "Weilai API 多服务商 Key：国产（DeepSeek）key 的 /v1/models 会返回 deepseek-* 模型；模型目录须以当前 Key 的线上清单为准、接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补齐 DeepSeek 元数据。判据见 weilaiapi-provider.test.ts",
-  "runAt": "2026-12-31T04:53:20.737Z",
-  "specFingerprint": "e244fc8e6cff80316a0d84bd9bc9a4403c9e07a5",
+  "description": "Weilai API 多服务商 Key：国产（DeepSeek）key 返回 deepseek-*，Anthropic key 返回 claude-*；模型目录须以当前 Key 的线上清单为准、接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补齐 DeepSeek/Claude 元数据。判据见 weilaiapi-provider.test.ts",
+  "runAt": "2026-12-31T05:32:40.129Z",
+  "specFingerprint": "99962e73797340f18f9942de8119aa34148b9729",
   "files": [
     "src/core/provider/llm-weilaiapi-provider.ts",
     "src/core/llm/weilaiapi-catalog.ts"
@@ -30,7 +30,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2561
+      "ms": 2635
     },
     {
       "id": "MUT-2 不给 DeepSeek 线上模型补元数据",
@@ -50,7 +50,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2661
+      "ms": 2684
     },
     {
       "id": "MUT-3 模型目录只接受 GPT/Codex 家族",
@@ -70,7 +70,27 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2618
+      "ms": 2634
+    },
+    {
+      "id": "MUT-4 不给 Claude 线上模型补元数据",
+      "why": "provider 测试：Anthropic key 的 Claude Sonnet 5.6 必须得到 1,000,000 context / 128,000 output 与正确的名称",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  ...ANTHROPIC_CLAUDE_MODELS.map((m) => [m.id, m] as const),\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2631
     }
   ]
 }

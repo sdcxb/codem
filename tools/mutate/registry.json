@@ -1,7 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
-    "weilaiapi-multi-provider-250": "Weilai API 多服务商 Key：模型目录以当前 Key 的 /v1/models 为准；国产 DeepSeek key 返回 deepseek-*，同插件接受非 GPT 家族、过滤 search/fetch 工具伪模型并补 DeepSeek 元数据；不再按 OpenAI 前缀白名单过滤",
+    "weilaiapi-multi-provider-250": "Weilai API 多服务商 Key：模型目录以当前 Key 的 /v1/models 为准；国产 DeepSeek key 返回 deepseek-*，Anthropic key 返回 claude-*，同一插件统一走网关 OpenAI 兼容 /v1，接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补 DeepSeek/Claude 元数据；不再按 OpenAI 前缀白名单过滤",
     "weilaiapi-integration-249": "Weilai API（weilaiapi.xyz）双端接入：Codem OpenAI 兼容 Provider、官方模型目录/上下文/能力与路由、设置页 Key 输入、store:false；weilaiapi.xyz 无 CORS 头时由插件 scoped fetch shim 经 Rust http_stream 流式代理，带取消与卸载恢复；DSH 侧插件使用官方 OpenAI Chat Completions 协议和用户自填 Key",
     "dsh-external-pnpm-248": "DSH 外部插件升级兼容性：DSH profile 由 pnpm 管理（含 link: 依赖），Codem 改用 DSH 运行时自带 pnpm 检查/升级，按 .modules.yaml 选版本，跳过本地/非 registry 依赖，且升级不改变停用状态",
     "remove-free-model-plugin-247": "移除 Our Free Model（免费模型插件）：安装包不再包含插件资源与内置 Node；升级启动时停旧进程、删旧扩展目录/旧资源，并清理设置里的供应商、当前模型、动态模型缓存、健康缓存与模型配置方案槽位",

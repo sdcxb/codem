@@ -1,5 +1,5 @@
 {
-  "description": "Weilai API 多服务商 Key：国产（DeepSeek）key 的 /v1/models 会返回 deepseek-* 模型；模型目录须以当前 Key 的线上清单为准、接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补齐 DeepSeek 元数据。判据见 weilaiapi-provider.test.ts",
+  "description": "Weilai API 多服务商 Key：国产（DeepSeek）key 返回 deepseek-*，Anthropic key 返回 claude-*；模型目录须以当前 Key 的线上清单为准、接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补齐 DeepSeek/Claude 元数据。判据见 weilaiapi-provider.test.ts",
   "mutations": [
     {
       "id": "MUT-1 不过滤 DeepSeek search/fetch 工具伪模型",
@@ -35,6 +35,19 @@
           "file": "src/core/llm/weilaiapi-catalog.ts",
           "from": "  if (/^deepseek-(search|fetch)$/i.test(id)) return false;\n  return !/(?:^|[-_.])(?:search|fetch|embedding|embed|tts|whisper|audio|image|images|video|moderation|rerank)(?:[-_.]|$)/i.test(id);",
           "to": "  return /^(gpt-|codex-|o[134]-)/i.test(id);"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-provider.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 不给 Claude 线上模型补元数据",
+      "why": "provider 测试：Anthropic key 的 Claude Sonnet 5.6 必须得到 1,000,000 context / 128,000 output 与正确的名称",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  ...ANTHROPIC_CLAUDE_MODELS.map((m) => [m.id, m] as const),\n",
+          "to": ""
         }
       ],
       "tests": ["src/test/weilaiapi-provider.test.ts"],

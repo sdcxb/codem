@@ -204,6 +204,29 @@ describe("WEILAIAI 线上目录与请求", () => {
     expect((await provider.listModels()).some((m) => m.id === "kimi-k2.5")).toBe(true);
   });
 
+  it("Anthropic key 的 /v1/models 会刷新为 Claude 模型目录，并可复用同一 OpenAI 兼容 Provider", async () => {
+    const mock = vi.fn(async (url: string) => {
+      expect(url).toBe("https://api.weilaiapi.xyz/v1/models");
+      return new Response(JSON.stringify({ data: [
+        { id: "claude-sonnet-5-6", display_name: "claude-sonnet-5-6" },
+        { id: "claude-fable-5-2", display_name: "claude-fable-5-2" },
+        { id: "claude-opus-5-6", display_name: "claude-opus-5-6" },
+        { id: "claude-opus-5", display_name: "claude-opus-5" },
+      ] }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", mock);
+    const provider = new WeilaiApiProvider({
+      id: "weilaiapi", name: "Weilai API", baseUrl: "https://api.weilaiapi.xyz/v1", apiKey: "sk-weilai-anthropic-test", models: WEILAIAPI_MODELS,
+    });
+    const fetched = await provider.fetchModelsFromServer();
+    expect(fetched.map((m) => m.id)).toEqual(["claude-sonnet-5-6", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5"]);
+    expect(fetched.find((m) => m.id === "claude-sonnet-5-6")).toMatchObject({
+      name: "Claude Sonnet 5.6", contextWindow: 1000000, maxOutputTokens: 128000,
+    });
+    expect(fetched.find((m) => m.id === "claude-fable-5-2")).toMatchObject({ name: "Claude Fable 5.2", contextWindow: 1000000, maxOutputTokens: 128000 });
+    expect((await provider.listModels()).some((m) => m.id === "claude-opus-5")).toBe(true);
+  });
+
   it("请求发往 /chat/completions 并带 store:false、reasoning_effort、max_tokens 和工具", async () => {
     const bodies: any[] = [];
     const mock = vi.fn(async (url: string, init?: RequestInit) => {
