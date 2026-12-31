@@ -1,7 +1,7 @@
 /**
  * 外部 DSH 插件更新卡片（dsh-ops 真实用例）。
  *
- * 它与 `FreeModelPluginCard` 是同一类：不是 Cordis 内置插件，因而单独管理。
+ * 它不是 Cordis 内置插件，因而单独管理。
  * 本卡片只做「读版本 / 检查更新 / 升级 / 停用」，不执行插件代码。
  */
 import { useCallback, useEffect, useState } from "react";

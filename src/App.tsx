@@ -372,10 +372,6 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { NeedsYouPanel } from "./components/NeedsYouPanel";
 import { CloseConfirmDialog } from "./components/CloseConfirmDialog";
 import { projectIdFromCwd, safeMemoryText } from "./core/memory/memory";
-// 第 201 波：免费模型插件（dsh-our-free-model standalone）—— 独立本地服务 + 模型清单优先
-import { freeModelPlugin } from "./core/free-model-plugin/service";
-// 第 208 波：判断"这个模型是不是内置免费模型插件提供的"（发消息前定供应商要用它）
-import { isFreeModelId, MANAGED_FREE_MODEL_PROVIDER_ID } from "./core/free-model-plugin/model-index";
 // S4 / O-45：记忆面板与外壳角标的作用域**唯一实现**（两侧不可能读到不同的 ctx）
 import { memoryPanelScope } from "./core/memory/panel-scope";
 import type { TaskCenterTab } from "./components/TaskCenter";
@@ -434,8 +430,6 @@ import { WorkspaceFrame, WorkspaceMainColumn } from "./components/workspace/Work
 import { DreamLayout } from "./components/DreamLayout";
 // 第 47 轮补：写盘/操作失败的常驻提示（原来那条通道只在流式期间渲染）
 import { PersistFailureBanner } from "./components/PersistFailureBanner";
-// 第 202 波：免费模型插件缺 Node 时的「现在安装 / 以后再说」选择框
-import { FreeModelNodePrompt } from './components/FreeModelNodePrompt';
 // 第 47 轮（D-19）：`QuickAccessCards` 的 App 级死 UI 已删除（理由见原渲染点注释），
 // 该组件仍由 `ChatPanel.tsx` 通过 `chat-panel-quick-access` 槽位真实渲染，故组件本身保留。
 import { CorrectionResultPanel } from "./components/CorrectionResultPanel";
@@ -721,79 +715,6 @@ setGlobalCwd(currentProject?.path || "");
       // 即使 Cordis 初始化失败，也继续运行现有功能
       setCordisReady(true);
     });
-  }, []);
-
-  /**
-   * 第 201 波：**免费模型插件默认开启** —— 启动时若它是启用状态（没有设置也算启用），
-   * 就把它的本地服务带起来，并把模型清单刷进缓存（于是模型列表优先显示它的模型）。
-   *
-   * 三条纪律：
-   * 1. **不阻塞启动**（`void` + 内部自己 catch）：它起不来绝不能影响 Codem 自己用；
-   * 2. **失败要说出去**：走 advisory（"发现 + 建议"）通道，日志里留下真原因，
-   *    不用 `console.warn` 静默吞掉（本仓的 `audit:false-success` 盯的就是这个）；
-   * 3. **不改任何 Codem 侧的状态**：只是起它、读它的清单（用户删了/暂停了都不受影响）。
-   */
-  useEffect(() => {
-    void (async () => {
-      try {
-        /*
-         * 2026-12-15 真机 5M 冷库复测（CDP 抓到键名）：**先等存储端口就绪，再起免费模型插件**。
-         *
-         * 这个钩子原来挂载后立刻 start()：插件一起来就
-         * `upsertManagedProvider()` → 写 `codem-settings`（+1.53s WRITE_LOST），
-         * `registerProviderInEngine()` → `getLLMEngine()` → 构造 `MemoryService`
-         * → `memory.load` advisory，随后 refresh/loadHealth/autoProbe 写
-         * `codem-free-model-health`（+3.49s WRITE_LOST）。而 5M 冷库的端口约 15s 才注册。
-         * 与 Cordis 初始化同一条口径：await 同一个单飞 promise；本 effect 本来就是
-         * `void` 异步，不阻塞界面。判据 `boot-derived-writes-no-writelost.test.ts` W-6。
-         */
-        const { ensureStoragePortRegistered } = await import("./core/storage/bootstrap");
-        await ensureStoragePortRegistered().catch(() => undefined);
-        if (!freeModelPlugin.readSetting().enabled) return;
-        const started = await freeModelPlugin.start();
-        if (!started.ok) {
-          /*
-           * 第 227 波（用户实报）：这里原来写死了一句**指错地方 + 给错动作**的兜底
-           * （「到插件管理 → 插件市场…装一个 Node.js 22+ 之后重试即可」，而那张卡片在
-           * 「插件管理 → Our Free Model」，「插件市场」是另一个页签；Node 也早就装着）。
-           * 现在由 `startPluginWithNode` 按**真实原因**给出下一步（它读过插件自己的输出与
-           * `service.lock` 里那个 pid），这里只兜底一个中性的去处。
-           */
-          reportAdvisory("freeModelPlugin.start", started.message, {
-            title: "免费模型插件没有启动起来",
-            nextStep:
-              started.nextStep ??
-              "在「插件管理 → Our Free Model」卡片上点「刷新状态」，下面会显示「插件运行日志（最后几行）」。",
-          });
-          return;
-        }
-        await freeModelPlugin.models.refresh();
-        /*
-         * 第 205 波：把**自刷新循环**带起来 —— 否则 60 秒后缓存过期，用户会看到
-         * 「刚才还有 free 模型，过一会儿就没了」（真机实报）。
-         */
-        freeModelPlugin.models.ensureRefreshLoop();
-        /*
-         * 第 215 波：把上次的**可用性结论**回灌（过期的会被自动忽略）
-         * ⇒ 重启之后「当前不可用」的标注仍然在，不用重新检测一遍。
-         */
-        await freeModelPlugin.models.loadHealth();
-        /*
-         * 第 220 波（用户实报：升级后点「刷新模型列表」**还是**列出 25 个、不能用的照样出现）：
-         * 可用性结论过期（>30 分钟）就一律当"未知" ⇒ 如果没人在测，列表就永远是错的 ✗。
-         * 所以启动时**在后台**自动补一次探测：不阻塞界面，失败只进日志
-         * （后台自检用户无法介入，按本仓既有口径不该弹错误）。
-         */
-        freeModelPlugin.models.autoProbeIfStale();
-        /* 第 222 波：读取模态依据（插件目录里带 vision 布尔值的那些模型才能确定标注，其余标【未知】） */
-        await freeModelPlugin.models.loadModalities();
-      } catch (e) {
-        reportAdvisory("freeModelPlugin.start", e instanceof Error ? e.message : String(e), {
-          title: "免费模型插件启动时出错",
-          nextStep: "在「插件管理 → Our Free Model」卡片上点「刷新状态」看「插件运行日志」；这不会影响 Codem 自身的模型。",
-        });
-      }
-    })();
   }, []);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1847,21 +1768,8 @@ abortControllersRef.current.clear();
     let provider = "openai";
     if (mode === "api") {
       if (model) {
-        /*
-         * ★ 第 208 波（用户实报的**真正根因**）：
-         * > 选择其中一个 free 模型，对话，提示：执行出错 [Error] openai not configured.
-         *
-         * 内置免费模型插件给的模型 id **不在任何供应商的清单里** ⇒ `resolveProviderForModel(model)`
-         * 返回 undefined ⇒ provider 保持上面那个默认值 `"openai"` ⇒ 发消息前的检查
-         * `providers.get("openai").isConfigured()` 为 false ⇒ 直接报错、这一轮根本没发出去。
-         *
-         * 修法：先按**模型归属**判定 —— 插件提供的模型走 `free-model`（它的密钥由插件启动时
-         * 运行时注册，用户不需要配任何 Key），判不出来才退回原来的解析。
-         */
         if (providerOverride) {
           provider = providerOverride;
-        } else if (isFreeModelId(model)) {
-          provider = MANAGED_FREE_MODEL_PROVIDER_ID;
         } else {
           const resolved = resolveProviderForModel(model);
           if (resolved) provider = resolved;
@@ -6659,13 +6567,6 @@ onClose={() => setCitationViewer(null)}
         只在流式期间渲染，于是空闲时界面什么都不显示，违反"失败必须可见"这条仓库级契约。
       */}
       <PersistFailureBanner />
-
-      {/*
-        第 202 波（用户实报）：免费模型插件需要 Node 时，**在这里给一个选择** ——
-        「现在安装」由 Codem 自己下便携版（约 30MB），「以后再说」就不再打扰。
-        以前那条通知只说"装一个 Node 之后重试即可"，等于把活儿留给用户，用户明确要求改掉。
-      */}
-      <FreeModelNodePrompt />
 
       {/* P2: Onboarding tour for first-time users or replay from Help */}
       {(showOnboarding || showOnboardingReplay) && (

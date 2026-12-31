@@ -1,10 +1,6 @@
 import { labelFormControls } from "../core/ui/aria-label-form";
 import { applyUiLayer, readUiLayer, setStoredUiLayer, type UiLayer } from "../core/theme/ui-layer";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-// 第 207 波：模型管理里要把内置免费模型插件的模型也列出来（它们不需要 API Key）
-import { freeModelPlugin } from "../core/free-model-plugin/service";
-/* 第 219 波：所有渲染模型选项的分支都必须用同一套「免费模型可用性」口径 */
-import { isFreeModelId } from "../core/free-model-plugin/model-index";
 import type { IdentityConfig, UserConfig, AppIdentity } from "../core/types";
 import { saveAppIdentity } from "../core/config/loader";
 import { version as APP_VERSION } from "../../package.json";
@@ -412,7 +408,7 @@ export function SettingsPanel({
       }
       if (!parsed.provider && parsed.model && parsed.mode !== "cli") {
         try {
-          parsed.provider = isFreeModelId(parsed.model) ? "free-model" : resolveProviderForModel(parsed.model);
+          parsed.provider = resolveProviderForModel(parsed.model);
         } catch {
           // 推断失败就保持原值，用户重新选一次即可
         }
@@ -1074,40 +1070,9 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
   /** Fetch models from the provider's /models endpoint and cache them */
   const refreshProviderModels = async (providerId: string) => {
     const provider = settings.providers.find((p) => p.id === providerId);
-    /*
-     * 第 208 波（用户实报：设置里点「Our Free Model（免费模型插件）」的『刷新模型列表』，
-     * 仍然提示「请先配置 API Key」）：内置插件的托管条目是**故意不落盘密钥**的
-     * （密钥由插件启动时运行时注册），而这道闸只认 apiKey ⇒ 永远刷不了。
-     *
-     * 第 209 波修正（同一个用户接着报：放行之后变成「获取失败，使用内置列表」）：
-     * 那个本机服务**确实要 Key** —— 真机实测不带 Authorization 就是 **401**
-     * （`Invoke-WebRequest http://127.0.0.1:18937/v1/models` ⇒ 401；带 `Bearer ofm-S-…` ⇒ 200）。
-     * 密钥在插件自己的 settings.json 里（`forwardKey`）⇒ 从插件的诊断口**现读**它，
-     * 而不是想当然地省略 Authorization。
-     */
-    const isManagedFreeModel = (provider as { managedBy?: string } | undefined)?.managedBy === "free-model-plugin";
-    let authKey = provider?.apiKey ?? "";
-    if (isManagedFreeModel && !authKey) {
-      try {
-        const runtime = await freeModelPlugin.diagnostics.runtime();
-        authKey = runtime.key ?? "";
-      } catch (e) {
-        console.warn("[SettingsPanel] 读插件运行时密钥失败", e);
-      }
-    }
-    if (!provider || (!authKey && !isManagedFreeModel)) {
+    const authKey = provider?.apiKey ?? "";
+    if (!provider || !authKey) {
       setRefreshStatus((prev) => ({ ...prev, [providerId]: "请先配置 API Key" }));
-      return;
-    }
-    if (isManagedFreeModel && !authKey) {
-      /* 读不到密钥 = 插件没跑起来。**不许**说"请先配置 API Key" —— 那个 Key 用户根本配不出来。
-         第 227 波（用户实报）：原来这里指向「插件管理 → 插件市场」，而那张卡片在
-         「插件管理 → Our Free Model」；「插件市场」是另一个页签（那里是 dsh 插件目录）。
-         指错地方比不说更糟：用户会去一个永远找不到这张卡片的地方找。 */
-      setRefreshStatus((prev) => ({
-        ...prev,
-        [providerId]: "插件未运行：到「插件管理 → Our Free Model」卡片上点「刷新状态」；若它写着「进程在跑，但服务没就绪」，点同一张卡片上的「结束残留进程并重试」",
-      }));
       return;
     }
 
@@ -1155,44 +1120,13 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
 
         // Update state
         setDynamicModels((prev) => ({ ...prev, [providerId]: models }));
-        /*
-         * ★ 第 221 波（用户实报：清单里过滤了，但刷新提示还写着「✓ 获取到 25 个模型」）：
-         * 提示必须和**列表里真实可见的数量**一致 —— 只报"拉回来多少"是误导：
-         * 用户看到 25 会以为这 25 个都能用，而其中一批已经被隐藏了 ✗。
-         */
-        const summarize = () =>
-          freeModelPlugin.models.summarizeList(models, (id) =>
-            isManagedFreeModel ? freeModelPlugin.models.isUnavailable(id) : false,
-          );
         const describeRefresh = (probeNote?: string) => {
-          const s = summarize();
-          const parts = [`✓ 获取到 ${s.total} 个模型`];
+          const parts = [`✓ 获取到 ${models.length} 个模型`];
           if (catalogOnly > 0) parts.push(`（服务器 ${serverList.length} + 内置目录 ${catalogOnly}）`);
-          if (isManagedFreeModel && s.hidden > 0) {
-            parts.push(` · 已隐藏 ${s.hidden} 个当前不可用的（可见 ${s.visible} 个）`);
-          }
           if (probeNote) parts.push(` · ${probeNote}`);
           return parts.join("");
         };
         setRefreshStatus((prev) => ({ ...prev, [providerId]: describeRefresh() }));
-        /*
-         * ★ 第 220 波（用户实报：点「刷新模型列表」后**还是**列出 25 个、不能用的照样出现）：
-         * 「刷新」只拉目录，**不测可用性**；而可用性结论过期就当"未知" ⇒ 列表里就会出现不能用的模型 ✗。
-         * 用户的期待是"刷新完就该反映真实可用性" ⇒ 这里**在后台自动补测一次**：
-         * 不阻塞（刷新按钮点完立刻可用），测完再让界面重渲染，把不可用的模型隐掉 ✓。
-         */
-        if (isManagedFreeModel) {
-          /* 第 222 波：刷新后重读**模态依据**（上游可能改了某模型的模态；读不到就一律【未知】） */
-          void freeModelPlugin.models.loadModalities();
-          const started = freeModelPlugin.models.autoProbeIfStale(() => {
-            setDynamicModels(getMergedDynamicModels());
-            /* 第 221 波：后台测完把提示里的数字也刷新成最新的（否则又和列表对不上） */
-            setRefreshStatus((prev) => ({ ...prev, [providerId]: describeRefresh() }));
-          });
-          if (started) {
-            setRefreshStatus((prev) => ({ ...prev, [providerId]: describeRefresh("正在后台检测可用性…") }));
-          }
-        }
 
         // Persist to DB cache (merge with existing)
         // 只落盘**服务器事实**，不落盘内置目录条目 —— 目录在读取处再做并集
@@ -1238,17 +1172,10 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
    */
   const selectedModelTitle = (() => {
     if (settings.mode === "cli") return `MiMo - ${settings.model}`;
-    const providerId = settings.provider || (isFreeModelId(settings.model) ? "free-model" : "");
-    const providerName =
-      providerId === "free-model"
-        ? freeModelPlugin.name
-        : settings.providers.find((p) => p.id === providerId)?.name || providerId;
-    const freeModel =
-      providerId === "free-model"
-        ? freeModelPlugin.models.cached().find((m) => m.id === settings.model)
-        : undefined;
+    const providerId = settings.provider || "";
+    const providerName = settings.providers.find((p) => p.id === providerId)?.name || providerId;
     const catalogModel = catalogFor(providerId).find((m) => m.id === settings.model);
-    const modelName = freeModel?.name || catalogModel?.name || settings.model;
+    const modelName = catalogModel?.name || settings.model;
     return providerName ? `${providerName} - ${modelName}` : modelName;
   })();
 
@@ -1616,7 +1543,7 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
             <label>{S.settings.model[lang]}</label>
             <div className="sp-row settings-model-row">
               <select
-                value={settings.mode === "cli" ? settings.model : settings.provider || isFreeModelId(settings.model) ? `${settings.provider || "free-model"}::${settings.model}` : settings.model}
+                value={settings.mode === "cli" ? settings.model : settings.provider ? `${settings.provider}::${settings.model}` : settings.model}
                 onChange={(e) => {
                   // D-23：模型下拉**只在本地 state 改**（保存时才落库）⇒ 记进"本地改动"集合，
                   // 保存时这一项以面板为准，而不是被库里的更晚写入顶掉（反之亦然）。
@@ -1651,54 +1578,6 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                 </>
               ) : (
                 <>
-                  {/*
-                    第 207 波（用户实报）：**把内置免费模型插件的模型也列进来**。
-                    这里原来只列"有 apiKey 的供应商"，而托管那条供应商是**故意不落盘密钥**的
-                    （密钥由插件在启动时运行时注册）⇒ 它被整个跳过，用户既选不到免费模型，
-                    又会看到「请先配置 API Key」这句误导的话（免费模型本来就不需要 Key）。
-                  */}
-                  {/*
-                    第 218 波（用户实报：「既然不行为什么设置里刷新模型的时候，还会出现这个模型」）：
-                    只标注不够 —— 已知不可用的**直接从列表里拿掉**，别让用户再踩一次。
-                    例外：**当前选中的那个要留着**（它带「当前不可用」后缀），否则用户不知道自己在用什么 ✗。
-                  */}
-                  {freeModelPlugin.readSetting().enabled &&
-                    freeModelPlugin.models
-                      .cached()
-                      .filter((m) => m.id === settings.model || !freeModelPlugin.models.isUnavailable(m.id))
-                      .map((m) => (
-                      <option
-                        key={`ofm-${m.id}`}
-                        value={`free-model::${m.id}`}
-                        title="来自内置的免费模型插件（Our Free Model）：不需要 API Key，由插件在本地提供；选中后会走插件的本地网关。"
-                      >
-                        {freeModelPlugin.name} - {m.name}
-                        {/* 第 215 波（用户实报：刷出来的模型一调就报"上游不可用"）：
-                            「刷得出来」不等于「能用」—— catalog 里没有可用性字段。
-                            这里把**探测 / 真实调用**得到的结论标在名字上（结论过期就不标）。 */}
-                        {freeModelPlugin.models.unavailableSuffix(m.id, lang === "zh" ? "zh" : "en")}
-{isFreeModelId(m.id)
-                              ? freeModelPlugin.models.modalityLabel(m.id, lang === "zh" ? "zh" : "en")
-                              : modelModalityLabel(m.id, (m as { inputModalities?: Array<"text" | "image"> }).inputModalities, lang === "zh" ? "zh" : "en")}
-                      </option>
-                    ))}
-                  {/*
-                    第 218 波：隐藏了就要**如实说**（静默消失比看到不可用的模型更糟 —— 用户会以为模型丢了）。
-                    结论带时间戳，过期就自动回来；点上面的【刷新模型列表】即可重新检测。
-                  */}
-                  {freeModelPlugin.readSetting().enabled &&
-                    (() => {
-                      const hidden = freeModelPlugin.models
-                        .cached()
-                        .filter((m) => m.id !== settings.model && freeModelPlugin.models.isUnavailable(m.id)).length;
-                      return hidden > 0 ? (
-                        <option value="" disabled>
-                          {lang === "zh"
-                            ? `（已隐藏 ${hidden} 个当前不可用的免费模型 —— 点上面的【刷新模型列表】会重新检测）`
-                            : `(${hidden} unavailable free models hidden — run "Check availability" on the plugin card to refresh)`}
-                        </option>
-                      ) : null;
-                    })()}
                   {settings.providers.filter(p => p.apiKey).map(p => {
                     // Use dynamic models if available, otherwise fall back to static list
                     const dynModels = dynamicModels[p.id];
@@ -1707,24 +1586,7 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                       // 被服务器拒绝过的条目沉到末尾并如实标注 —— 不删除，供应商可能改回来。
                       const health = getCatalogHealthFor(p.id);
                       const ordered = orderModelsByHealth(p.id, dynModels);
-                      /*
-                       * ★ 第 219 波（用户实报：升级到 314 后「刷新模型列表」**还是**列出 25 个、
-                       *   不能用的照样出现）：我上一波只给"插件目录"那条渲染分支加了过滤 ✗，
-                       *   而**刷新之后**模型来自这条 `dynamicModels` 分支 ⇒ 过滤被绕过。
-                       *   教训：**同一个口径要在所有渲染模型选项的地方生效** —— 这里补上：
-                       *   ① 已知不可用的免费模型不列出来（当前选中的除外，否则用户不知道在用哪个）；
-                       *   ② 列出来的免费模型带上可用性后缀（「慢/超时」与「不可用」分开）。
-                       */
-                      return ordered
-                        .filter(
-                          (m) =>
-                            !(
-                              isFreeModelId(m.id) &&
-                              freeModelPlugin.models.isUnavailable(m.id) &&
-                              m.id !== settings.model
-                            ),
-                        )
-                        .map(m => {
+                      return ordered.map(m => {
                         const h = health[m.id.toLowerCase()];
                         const rejected = h?.status === "rejected";
                         // 措辞必须区分来源：服务器**自己列出来**的模型也可能被拒（改名/灰度），
@@ -1742,11 +1604,7 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                           <option key={m.id} value={`${p.id}::${m.id}`} title={title}>
                             {p.name} - {m.name}
                             {suffix}
-                            {/* 第 219 波：本条分支（刷新后的 dynamicModels）也要带可用性后缀 */}
-                            {isFreeModelId(m.id) ? freeModelPlugin.models.unavailableSuffix(m.id, lang === "zh" ? "zh" : "en") : ""}
-{isFreeModelId(m.id)
-                              ? freeModelPlugin.models.modalityLabel(m.id, lang === "zh" ? "zh" : "en")
-                              : modelModalityLabel(m.id, (m as { inputModalities?: Array<"text" | "image"> }).inputModalities, lang === "zh" ? "zh" : "en")}
+                            {modelModalityLabel(m.id, (m as { inputModalities?: Array<"text" | "image"> }).inputModalities, lang === "zh" ? "zh" : "en")}
                           </option>
                         );
                       });
@@ -1765,29 +1623,20 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                       gemini: [{id:"gemini-2.5-flash",name:"Gemini 2.5 Flash"},{id:"gemini-2.5-pro",name:"Gemini 2.5 Pro"},{id:"gemini-2.0-flash",name:"Gemini 2.0 Flash"}],
                     };
                     const fallbackModels = catalogFor(p.id).length > 0 ? catalogFor(p.id) : staticModels[p.id] || [];
-                    return fallbackModels.filter((m) => !(isFreeModelId(m.id) && freeModelPlugin.models.isUnavailable(m.id) && m.id !== settings.model)).map(m => (
+                    return fallbackModels.map(m => (
                       <option
                         key={m.id}
                         value={`${p.id}::${m.id}`}
                         title="Codem 内置名单：还没有从服务器取到模型列表（或上次获取失败）。点这一行的『刷新』按钮按服务器实际返回的列表更新；内置名单可能已过期。"
                       >
                         {p.name} - {m.name}（内置目录，服务器列表未获取）
-{isFreeModelId(m.id)
-                              ? freeModelPlugin.models.modalityLabel(m.id, lang === "zh" ? "zh" : "en")
-                              : modelModalityLabel(m.id, (m as { inputModalities?: Array<"text" | "image"> }).inputModalities, lang === "zh" ? "zh" : "en")}
+{modelModalityLabel(m.id, (m as { inputModalities?: Array<"text" | "image"> }).inputModalities, lang === "zh" ? "zh" : "en")}
                       </option>
                     ));
                   })}
-                  {/*
-                    第 206 波（用户实报）：这些选项原来只按"有没有 apiKey"筛，于是内置免费模型插件
-                    那条（**故意不落盘密钥**，密钥在运行时注册）会显示成「请先配置 API Key」——
-                    而免费模型**本来就不需要 Key**。这里把它单独说清楚。
-                  */}
                   {!settings.providers.some(p => p.apiKey && p.id !== "mimo") && (
                     <option value="" disabled>
-                      {settings.providers.some((p) => (p as { managedBy?: string }).managedBy === "free-model-plugin")
-                        ? "内置免费模型插件已在运行：它的模型无需 API Key（在模型列表里直接选）"
-                        : "请先配置 API Key"}
+                      请先配置 API Key
                     </option>
                   )}
                 </>
@@ -2963,19 +2812,6 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                */
               const { applyProgressEvent, emptyProgress } = await import("../core/update/download-progress");
               setUpdateProgress(emptyProgress());
-              /*
-               * 第 212 波：安装前**先把内置插件停掉**。
-               *
-               * 没有够新的系统 Node 时，插件会运行**安装目录里**那份内置 Node
-               * ⇒ 安装程序覆盖该文件时报「无法打开要写入的文件」（用户实报）。
-               * 停掉它既释放句柄，也让升级过程中没有任何属于我们的进程占着安装目录。
-               * 停掉 ≠ 禁用：`enabled` 设置保持 true，重装重启后启动钩子会把它再带起来。
-               */
-              try {
-                await freeModelPlugin.stop();
-              } catch (e) {
-                console.warn("[updater] 安装前停止内置插件失败（继续安装：安装钩子还会再收一次）", e);
-              }
               await downloadWithRetry(
                 () =>
                   update.downloadAndInstall((event: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => {

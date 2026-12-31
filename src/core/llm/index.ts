@@ -186,8 +186,7 @@ import { loadAppIdentity, loadUserConfig } from "../config/loader";
 import { reportActionFailure, reportAdvisory, reportPersistFailure } from "../storage/persist-failure";
 import { getLang } from "../i18n/lang";
 import { getSettingJSON, setSettingJSON } from "../storage/settings";
-// 第 206 波：按模型归属路由（内置免费模型插件提供的模型 ⇒ 走 free-model 供应商）
-import { resolveModelSelection, routeProviderForModel } from "../free-model-plugin/model-index";
+import { resolveModelSelection, type ModelSelection } from "./model-selection";
 import { extractJSON } from "./output-parser";
 import { resolveMaxOutputTokens } from "./model-output-limit";
 
@@ -713,42 +712,9 @@ private scopedLoopPool: Map<string, AgenticLoop> = new Map();
    * Uses the active ModelProfile, with fallback chain.
    * Falls back to engine default if no slot is configured.
    *
-   * 第 206 波（用户实报「选择其中一个 free 模型，对话，提示：执行出错 [Error] openai not configured」）：
-   * 档案槽位里记的供应商仍是 `openai`，而用户选的模型是内置免费模型插件给的 ⇒ 请求发错了地方。
-   * 对外入口先做一次**按模型归属覆盖供应商**（模型属于插件 ⇒ provider 换成 `free-model`，
-   * 它的密钥由插件在启动时运行时注册，用户不需要配任何 Key）。
-   *
-   * 为什么包一层而不是在每条 return 里改：`resolveSlotRaw` 有多条返回路径，逐条改最容易漏
-   * （漏掉的那条就会静默发错 provider）；入口处覆盖一次，路径再多也盖得住。
+   * 设置是唯一真相：模型/供应商选择与已登记清单核对后得出结果，不可用就 fail-closed。
    */
   resolveSlot(slot: TaskSlot): {
-    providerId: string;
-    modelId: string;
-    reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max";
-    temperature?: number;
-    maxTokens?: number;
-  } {
-    const resolved = this.resolveSlotRaw(slot);
-    try {
-      /*
-       * 第 206 波：覆盖逻辑抽成了**纯函数** `routeProviderForModel`（在 model-index 里）。
-       * 抽出来的理由：原来这段判断只能靠"扫源码里有没有这段字"来守，而那是抓不住行为退化的
-       * （给它加个 `false &&`，字符串仍在、判据照样绿 —— 第 206 波的 MUT-1 就是这么漏网的）。
-       */
-      const routed = routeProviderForModel(resolved);
-      if (routed.providerId !== resolved.providerId) {
-        console.log(
-          `[LLMEngine.resolveSlot] 模型 ${resolved.modelId} 由内置免费模型插件提供 ⇒ provider ${resolved.providerId} → ${routed.providerId}`,
-        );
-      }
-      return routed;
-    } catch {
-      /* 插件模块不可用（未接线/被删）⇒ 保持原样，绝不影响普通对话 */
-      return resolved;
-    }
-  }
-
-  private resolveSlotRaw(slot: TaskSlot): {
     providerId: string;
     modelId: string;
     reasoningEffort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -772,15 +738,8 @@ private scopedLoopPool: Map<string, AgenticLoop> = new Map();
       console.log(`[LLMEngine.resolveSlot] slot=${slot} → profile found but provider not ready: ${slotConfig.provider} (exists=${!!provider}, configured=${provider?.isConfigured?.()})`);
     }
     /*
-     * Fallback to engine default —— 第 208 波：**现读当前设置**，不信自己那份旧副本。
-     *
-     * 真机现场：设置里把模型改成免费模型之后，这里仍然打 `provider=deepseek, model=deepseek-flash`
-     * （副本是启动时抄下来的）⇒ 用户的「选了 free 模型」根本没生效，请求又按老 provider 发出去，
-     * 于是报 openai not configured。设置是唯一真相：每次兜底都现读，并按模型归属定供应商。
-     *
-     * 第 237 波（用户实报，真机 CORS）：设置的 `provider` 也必须一起现读并传进决策 ——
-     * 只传 `model` 时，`claude-haiku-…` 会被模型名启发式判给内置 `claude`
-     * （baseUrl=api.anthropic.com ⇒ 渲染进程直连被 CORS 拦），用户显式选的 `aicodewith` 被顶掉。
+     * Fallback to engine default —— 现读当前设置，不信启动时抄下来的旧副本。
+     * 设置的 `provider` 与 `model` 一起进决策：显式供应商优先于模型名启发式。
      */
     /* 现读的设置（读失败 ⇒ null，后面按兜底走，不因设置面异常打断对话） */
     const s = (() => {
@@ -800,7 +759,7 @@ private scopedLoopPool: Map<string, AgenticLoop> = new Map();
      * 目录读取与「按 Bot 路由」共用 `providerDefaultModels()`（同一份口径）。
      */
     const providerDefaults = this.providerDefaultModels();
-    const live: import("../free-model-plugin/model-index").ModelSelection = (() => {
+    const live: ModelSelection = (() => {
       try {
         return resolveModelSelection(s?.model, this.providers.getAll().map((p: { id: string }) => p.id), {
           providerId: this.config.defaultProvider || "openai",

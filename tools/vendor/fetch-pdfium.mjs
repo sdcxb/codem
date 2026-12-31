@@ -1,7 +1,7 @@
 /**
  * 拉取 PDFium 动态库（Windows x64）到 `src-tauri/resources/pdfium/win32-x64/`。
  *
- * 为什么不在仓库里放二进制：与 `fetch-ofm.mjs` / `fetch-node.mjs` 同一套规矩 ——
+ * 为什么不在仓库里放二进制：固定版本 + 校验 sha256 + 运行时资源不进 git ——
  * 固定版本 + 校验 sha256 + 运行时资源不进 git；发布前由构建流程现拉。
  *
  * 用法：

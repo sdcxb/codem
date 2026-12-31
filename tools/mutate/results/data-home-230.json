@@ -1,12 +1,12 @@
 {
   "wave": "data-home-230",
   "description": "第 230 波：CODEM_DATA_HOME 的接线不变量（ISO-S1..S6）—— 读点唯一、app_data_dir 只剩一处、日志/功能目录同入口、必需目录表与消费方对齐",
-  "runAt": "2026-10-17T01:34:12.548Z",
-  "specFingerprint": "86bcecdfd0d84be4773608bb953e0694a4ca3b7d",
+  "runAt": "2026-12-31T03:05:12.810Z",
+  "specFingerprint": "7d567c6eebf2fadb96c81fcb6cc855a1b7e4ab50",
   "files": [
     "src-tauri/src/lib.rs",
     "src-tauri/src/runtime_log.rs",
-    "src-tauri/src/ofm.rs",
+    "src-tauri/src/legacy_cleanup.rs",
     "src-tauri/src/storage.rs",
     "src/core/storage/session-jsonl.ts"
   ],
@@ -33,7 +33,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3264
+      "ms": 2016
     },
     {
       "id": "MUT-2 运行日志目录不再看隔离根（default_base_dir）",
@@ -53,16 +53,16 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2971
+      "ms": 2197
     },
     {
-      "id": "MUT-3 插件目录退回真目录（ofm.rs）",
-      "why": "ISO-S2 / ISO-S4：插件数据目录（含几百 MB 便携 Node）会写进真目录；同时 app_data_dir() 出现第二处调用",
+      "id": "MUT-3 旧插件清理目录退回真目录（legacy_cleanup.rs）",
+      "why": "ISO-S2 / ISO-S4：仍在用旧插件数据的用户升级后清理会找错目录；同时 app_data_dir() 出现第二处调用",
       "patches": [
         {
-          "file": "src-tauri/src/ofm.rs",
-          "from": "    let dir = crate::app_data_dir_path(&app)\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(OFM_EXTENSION_DIR);",
-          "to": "    let dir = app\n        .path()\n        .app_data_dir()\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(OFM_EXTENSION_DIR);"
+          "file": "src-tauri/src/legacy_cleanup.rs",
+          "from": "    Ok(crate::app_data_dir_path(app)\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(LEGACY_EXTENSION_DIR))",
+          "to": "    Ok(app\n        .path()\n        .app_data_dir()\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(LEGACY_EXTENSION_DIR))"
         }
       ],
       "tests": [
@@ -73,7 +73,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2963
+      "ms": 2127
     },
     {
       "id": "MUT-4 必需目录表少了 sessions",
@@ -93,7 +93,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3093
+      "ms": 2035
     },
     {
       "id": "MUT-5 TS 侧把 sessions 目录改名（表没跟着改）",
@@ -113,7 +113,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3105
+      "ms": 2058
     },
     {
       "id": "MUT-6 空串不再算「没设」（filter 被去掉）",
@@ -133,7 +133,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 3042
+      "ms": 2001
     }
   ]
 }

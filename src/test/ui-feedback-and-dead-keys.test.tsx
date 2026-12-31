@@ -68,40 +68,6 @@ vi.mock("../core/storage/sync-engine", async (importOriginal) => {
   return { ...actual, pairGateway: syncMock.pairGateway, syncNow: syncMock.syncNow };
 });
 
-const pluginMock = vi.hoisted(() => ({
-  status: vi.fn(),
-  installNode: vi.fn(),
-  enable: vi.fn(),
-  pause: vi.fn(),
-  remove: vi.fn(),
-  recoverAndRestart: vi.fn(),
-  modelsList: vi.fn(async () => [] as Array<{ id: string; name: string }>),
-  modelsRefresh: vi.fn(async () => {}),
-  modelsProbe: vi.fn(),
-  logTail: vi.fn(async () => ""),
-  readSetting: vi.fn(() => ({}) as Record<string, unknown>),
-  dismissNodePrompt: vi.fn(),
-}));
-vi.mock("../core/free-model-plugin/service", () => ({
-  freeModelPlugin: {
-    name: "免费模型插件",
-    status: pluginMock.status,
-    installNode: pluginMock.installNode,
-    enable: pluginMock.enable,
-    pause: pluginMock.pause,
-    remove: pluginMock.remove,
-    recoverAndRestart: pluginMock.recoverAndRestart,
-    models: {
-      list: pluginMock.modelsList,
-      refresh: pluginMock.modelsRefresh,
-      probe: pluginMock.modelsProbe,
-    },
-    diagnostics: { logTail: pluginMock.logTail },
-    readSetting: pluginMock.readSetting,
-    dismissNodePrompt: pluginMock.dismissNodePrompt,
-  },
-}));
-
 /**
  * 设置里嵌入的两个面板换成**探针**：只渲染一个「关闭」按钮，点它转调 `onClose`。
  * 这样判据落在"设置面板怎么响应 onClose"上，不会把两个大面板的内部实现拖进来。
@@ -149,8 +115,6 @@ import { ProjectManager } from "../components/ProjectManager";
 import { UsageStats } from "../components/UsageStats";
 import { MemoryCheckupView } from "../components/MemoryCheckupView";
 import { DeviceSyncSettings } from "../components/DeviceSyncSettings";
-import { FreeModelPluginCard } from "../components/FreeModelPluginCard";
-import { FreeModelNodePrompt } from "../components/FreeModelNodePrompt";
 import { SettingsPanel } from "../components/SettingsPanel";
 import { InputArea } from "../components/InputArea";
 import { NbChatPanel } from "../components/NbChatPanel";
@@ -186,24 +150,6 @@ function makeTracker(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function pluginStatus(overrides: Record<string, unknown> = {}) {
-  return {
-    enabled: true,
-    codePresent: true,
-    nodeExe: "C:\\Program Files\\nodejs\\node.exe",
-    nodeVia: "system",
-    health: null,
-    running: false,
-    port: 47831,
-    modelCount: 0,
-    adopted: false,
-    lastError: null,
-    dataDir: "C:\\data\\ofm",
-    pid: null,
-    ...overrides,
-  };
-}
-
 beforeEach(() => {
   setStoragePort(createFakeStoragePort());
   useProjectStore.setState({
@@ -234,18 +180,6 @@ beforeEach(() => {
   syncMock.pairGateway.mockReset();
   syncMock.syncNow.mockReset();
 
-  pluginMock.status.mockReset().mockResolvedValue(pluginStatus());
-  pluginMock.installNode.mockReset();
-  pluginMock.enable.mockReset();
-  pluginMock.pause.mockReset();
-  pluginMock.remove.mockReset();
-  pluginMock.recoverAndRestart.mockReset();
-  pluginMock.modelsList.mockReset().mockResolvedValue([]);
-  pluginMock.modelsRefresh.mockReset().mockResolvedValue(undefined);
-  pluginMock.modelsProbe.mockReset();
-  pluginMock.logTail.mockReset().mockResolvedValue("");
-  pluginMock.readSetting.mockReset().mockReturnValue({});
-  pluginMock.dismissNodePrompt.mockReset();
 });
 
 afterEach(() => {
@@ -412,70 +346,6 @@ describe("A4 设备同步：配对 / 同步的 rejection 必须写在卡片里",
     expect(notice.textContent).toContain("同步失败");
     expect(notice.textContent).toContain("网关 502");
     expect((screen.getByTestId("device-sync-now") as HTMLButtonElement).disabled, "忙态必须解除").toBe(false);
-  });
-});
-
-/* ==========================================================================
- * A5：免费模型插件卡片的动作
- * ========================================================================== */
-
-describe("A5 免费模型插件：启用 / 一键装 Node 的 rejection 不再只重置按钮", () => {
-  it("A5-a 启用 reject：显示动作名与原因，按钮回到「开启」", async () => {
-    pluginMock.status.mockResolvedValue(pluginStatus({ enabled: false, health: null, running: false }));
-    pluginMock.enable.mockRejectedValueOnce(new Error("端口被占用"));
-    const { container } = render(<FreeModelPluginCard />);
-
-    const enable = await screen.findByRole("button", { name: "开启" });
-    fireEvent.click(enable);
-
-    await waitFor(() => {
-      expect(container.querySelector(".ofm-card-notice")?.textContent ?? "").toContain("启用插件失败");
-      expect(container.querySelector(".ofm-card-notice")?.textContent ?? "").toContain("端口被占用");
-    });
-    const after = screen.getByRole("button", { name: "开启" }) as HTMLButtonElement;
-    expect(after.disabled).toBe(false);
-  });
-
-  it("A5-b 一键装 Node reject：显示原因，按钮恢复为「自动安装 Node（约 30MB）」", async () => {
-    pluginMock.status.mockResolvedValue(
-      pluginStatus({ enabled: true, codePresent: true, nodeExe: null, health: null, running: false }),
-    );
-    pluginMock.installNode.mockRejectedValueOnce(new Error("下载中断"));
-    const { container } = render(<FreeModelPluginCard />);
-
-    const install = await screen.findByRole("button", { name: /自动安装 Node/ });
-    fireEvent.click(install);
-
-    await waitFor(() => {
-      expect(container.querySelector(".ofm-card-notice")?.textContent ?? "").toContain("自动安装 Node 失败");
-      expect(container.querySelector(".ofm-card-notice")?.textContent ?? "").toContain("下载中断");
-    });
-    const after = screen.getByRole("button", { name: /自动安装 Node/ }) as HTMLButtonElement;
-    expect(after.disabled).toBe(false);
-  });
-});
-
-/* ==========================================================================
- * A6：免费模型 Node 提示框
- * ========================================================================== */
-
-describe("A6 免费模型 Node 提示框：安装 rejection 必须可见", () => {
-  it("A6 安装失败：提示区有原因，按钮解除「正在安装…」", async () => {
-    pluginMock.status.mockResolvedValue(
-      pluginStatus({ enabled: true, codePresent: true, nodeExe: null, health: null, running: false }),
-    );
-    pluginMock.installNode.mockRejectedValueOnce(new Error("磁盘已满"));
-    render(<FreeModelNodePrompt />);
-
-    const install = await screen.findByRole("button", { name: "现在安装" });
-    fireEvent.click(install);
-
-    await waitFor(() => {
-      expect(document.querySelector(".ofm-node-prompt-notice")?.textContent ?? "").toContain("安装 Node 失败");
-      expect(document.querySelector(".ofm-node-prompt-notice")?.textContent ?? "").toContain("磁盘已满");
-    });
-    const after = screen.getByRole("button", { name: "现在安装" }) as HTMLButtonElement;
-    expect(after.disabled).toBe(false);
   });
 });
 

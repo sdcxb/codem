@@ -46,11 +46,7 @@ vi.mock("../core/storage/settings", async () => (await import("./settings-mock")
 import { createSettingsMock, settingsMockStore } from "./settings-mock";
 import * as settingsModule from "../core/storage/settings";
 import { LLMEngine } from "../core/llm/index";
-import {
-  MANAGED_FREE_MODEL_PROVIDER_ID,
-  resolveModelSelection,
-  setFreeModelIds,
-} from "../core/free-model-plugin/model-index";
+import { resolveModelSelection } from "../core/llm/model-selection";
 
 const settingsMock = settingsModule as unknown as Record<string, unknown>;
 const store = settingsMockStore(settingsMock).raw;
@@ -81,7 +77,6 @@ function captureWarnings(): { calls: string[]; restore: () => void } {
 
 beforeEach(() => {
   store.clear();
-  setFreeModelIds([]);
 });
 
 describe("PROVIDER-PRECEDENCE：显式 provider 优先（真机 CORS 缺陷的根因）", () => {
@@ -221,26 +216,5 @@ describe("PROVIDER-PRECEDENCE：显式 provider 不存在 ⇒ fail-closed（不�
     } finally {
       warnings.restore();
     }
-  });
-});
-
-describe("PROVIDER-PRECEDENCE：免费模型插件的既有归属不被回归", () => {
-  it("PREC-8：没写显式 provider 时，插件模型仍归 free-model（FREE-ROUTE-6 的语义保留）", () => {
-    setFreeModelIds(["ling-3.1-flash-free"]);
-    expect(resolveModelSelection("ling-3.1-flash-free", PROVIDERS, FALLBACK)).toEqual({
-      providerId: MANAGED_FREE_MODEL_PROVIDER_ID,
-      modelId: "ling-3.1-flash-free",
-    });
-  });
-
-  it("PREC-9：显式 provider 就是 free-model（界面选免费模型时会写它）⇒ 直接用，不绕路", () => {
-    setFreeModelIds(["ling-3.1-flash-free"]);
-    const r = resolveModelSelection(
-      "ling-3.1-flash-free",
-      [...PROVIDERS, MANAGED_FREE_MODEL_PROVIDER_ID],
-      FALLBACK,
-      MANAGED_FREE_MODEL_PROVIDER_ID,
-    );
-    expect(r.providerId).toBe(MANAGED_FREE_MODEL_PROVIDER_ID);
   });
 });

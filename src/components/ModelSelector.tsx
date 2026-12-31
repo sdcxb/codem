@@ -9,8 +9,6 @@
  * 使其可以独立注册到 Slot Registry。
  */
 
-import { isFreeModelId } from "../core/free-model-plugin/model-index";
-import { freeModelPlugin } from "../core/free-model-plugin/service";
 import { modelModalityLabel } from "../core/llm/model-modality";
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { Cpu, ChevronDown, Check, ChevronRight } from 'lucide-react'
@@ -179,9 +177,7 @@ export function ModelSelector({ model: modelProp, providerId: providerIdProp, mo
               )}
               {/* 模态标注只加在显示文本上（点击仍然传 m.id，标签绝不许进模型名） */}
               {(() => {
-                const label = isFreeModelId(m.id)
-                  ? freeModelPlugin.models.modalityLabel(m.id, zh ? "zh" : "en")
-                  : modelModalityLabel(m.id, m.inputModalities, zh ? "zh" : "en");
+                const label = modelModalityLabel(m.id, m.inputModalities, zh ? "zh" : "en");
                 return label ? <span className="model-option-note">{label}</span> : null;
               })()}
             </button>

@@ -27,7 +27,7 @@
 //! `(async)` 修饰的**同步** fn 是在 `async move {}` 里直接调用、由 `tauri::async_runtime::spawn`
 //! 跑在 **tokio worker 线程**上，不是阻塞线程池。于是迁移那 7 分钟占住一个 worker，
 //! 被引擎锁挡住的其它存储命令也各占一个 worker 等锁；worker 数≈CPU 核数，排队一多，
-//! 窗口操作、`ofm_start`、文件读写这些 async 命令就拿不到 worker。
+//! 窗口操作、文件读写这些 async 命令就拿不到 worker。
 //! 所以现在的形态是：命令是 `async fn`，只负责 `tauri::async_runtime::spawn_blocking` + 等结果；
 //! 函数体抽成同步的 `*_blocking(&StorageState, …)`，等锁与长命令占的是**阻塞线程池**（IPCM-4）。
 //! `State<'_>` 是借用、进不了 `'static` 闭包，所以命令取 `tauri::AppHandle`、闭包里再

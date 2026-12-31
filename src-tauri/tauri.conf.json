@@ -36,9 +36,7 @@
     "active": true,
     "targets": "all",
     "resources": [
-      "resources/ofm/**/*",
       "resources/host/web/**/*",
-      "resources/node/**/*",
       "resources/pdfium/**/*"
     ],
     "icon": [

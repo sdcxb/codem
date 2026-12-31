@@ -33,7 +33,7 @@
  * | W-3 | 反向对照：端口未注册时**用户显式** `setSetting` ⇒ 仍然报 `WRITE_LOST`（不许弱化） |
  * | W-4 | 已读水位迁移：端口不在时**原地返回 false**（不写、不报）；端口在时照常迁移成功 |
  * | W-5 | 插件禁用列表：端口不在时**只读不写 DB**（镜像照旧可读）；端口在时照旧迁进 DB |
- * | W-6 | 免费模型插件启动钩子**先等存储端口就绪**，再 start()（源码顺序，防回退） |
+ * | W-6 | 旧版免费模型插件的设置清理**先等存储端口就绪**，再随 migrateFromLocalStorage() 执行（源码顺序，防回退） |
  *
  * W-6 的缺陷形态（2026-12-15 真机 5M 冷库复测，CDP 抓到的键名）：
  * 挂载后立即 `freeModelPlugin.start()` ⇒ `upsertManagedProvider()` 写
@@ -47,7 +47,7 @@
  * - `getDeviceId` 改回"无端口也直接 `setSetting`" ⇒ W-1 红；
  * - `setSetting` 的 `reportWriteNotAccepted` 删掉（弱化）⇒ W-3 红；
  * - `ensureReadStateInitialized` 去掉端口判断 ⇒ W-1 红。
- * - 删掉免费模型插件启动钩子里的 `await ensureStoragePortRegistered()` ⇒ W-6 红。
+ * - 让启动流程在存储端口就绪前跑迁移 ⇒ W-6 红。
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -159,14 +159,14 @@ describe("启动期派生写入（端口未注册窗口）", () => {
     expect(getSetting("codem-disabled-plugins"), "端口就绪后必须落库").not.toBeNull();
   });
 
-  it("W-6: 免费模型插件启动钩子必须先 await 存储端口就绪，再 start()", () => {
+  it("W-6: 旧版免费模型插件的设置清理必须在存储端口就绪之后通过 migrateFromLocalStorage() 执行", () => {
     const app = readFileSync(join(__dirname, "..", "App.tsx"), "utf8");
-    const startIdx = app.indexOf("freeModelPlugin.start()");
-    expect(startIdx, "找不到免费模型插件启动点（判据锚点过期）").toBeGreaterThan(-1);
-    const effectStart = app.lastIndexOf("useEffect(() => {", startIdx);
-    expect(effectStart, "找不到启动钩子的 useEffect 起点（判据锚点过期）").toBeGreaterThan(-1);
-    const waitIdx = app.indexOf("await ensureStoragePortRegistered()", effectStart);
-    expect(waitIdx, "启动钩子必须先等存储端口注册完成（否则写 codem-settings / codem-free-model-health 必成 WRITE_LOST）").toBeGreaterThan(effectStart);
-    expect(waitIdx, "端口等待必须**先于** freeModelPlugin.start()").toBeLessThan(startIdx);
+    const migration = readFileSync(join(__dirname, "..", "core", "storage", "migration.ts"), "utf8");
+    const migrateIdx = app.indexOf("await migrateFromLocalStorage()");
+    expect(migrateIdx, "找不到启动迁移调用（判据锚点过期）").toBeGreaterThan(-1);
+    const waitIdx = app.lastIndexOf("await ensureStoragePortRegistered()", migrateIdx);
+    expect(waitIdx, "必须先等待存储端口注册完成，再执行清理迁移（否则写 codem-settings 会 WRITE_LOST）").toBeGreaterThan(-1);
+    expect(waitIdx, "端口等待必须**先于** migrateFromLocalStorage()").toBeLessThan(migrateIdx);
+    expect(migration, "启动迁移必须调用旧免费模型插件的设置清理").toContain("migrateRemovedFreeModelPlugin()");
   });
 });

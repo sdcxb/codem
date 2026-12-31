@@ -36,12 +36,12 @@ mod phone;
 mod secret;
 use crate::secret::{secret_backend_available, secret_seal, secret_unseal};
 // ========== 子进程环境密钥剥离（Part C）==========
-// 宿主环境里的 API key / token 不许跟着 `execute_command` / `spawn_pty` / `mcp_stdio_connect` /
-// OFM 插件进程进到子进程里（之前是**原样继承**）。策略默认剥离、Rust 侧兜底，
+// 宿主环境里的 API key / token 不许跟着 `execute_command` / `spawn_pty` / `mcp_stdio_connect` 进到子进程里
+//（之前是**原样继承**）。策略默认剥离、Rust 侧兜底，
 // 规则唯一来源 `src/core/security/secret-env-patterns.json`（细节见 secret_env.rs 头注释）。
 mod secret_env;
-/// 「免费模型插件」（dsh-our-free-model 的 standalone 本地服务）的独立进程生命周期。
-mod ofm;
+/// 已移除的 Our Free Model 插件：升级后的旧进程/旧目录清理入口。
+mod legacy_cleanup;
 mod storage;
 /// 项目级文档索引：字节入口 / 提取 / 分块 / 后台摄取（ADR-0008）。
 mod documents;
@@ -4960,8 +4960,6 @@ pub fn run() {
         .manage(js_sandbox::PendingHostCalls::default())
         // 动态插件的沙箱会话（持久环境 + 宿主回调 guest 函数）
         .manage(js_sandbox_session::SandboxSessions::default())
-        // 「免费模型插件」的独立进程句柄：起 / 停 / 查都走 `ofm.rs`（与 MCP 同一条模式）
-        .manage(ofm::OfmState::default())
         .manage(AppState {
             providers: Mutex::new(vec![
                 ProviderConfig {
@@ -5032,20 +5030,8 @@ codegraph_install,
 path_exists,
             file_version,
             mcp_stdio_connect,
-            // 「免费模型插件」的进程生命周期（独立扩展：起 / 停 / 查；路径由宿主给）
-            ofm::ofm_extension_dir,
-            ofm::ofm_bundled_dir,
-            ofm::ofm_bundled_node,
-            /* 第 212 波：把内置 Node 复制到数据目录再跑（否则安装目录被活进程占住、升级写不进去） */
-            ofm::ofm_stage_node,
-            ofm::ofm_start,
-            ofm::ofm_stop,
-            ofm::ofm_state,
-            /* 第 227 波（用户实报「插件进程起来了但服务 30 秒没就绪」）：结束**卡住的**锁持有者。
-               它是那个死局的唯一出口 —— 上游 README 让用户手工结束 node 进程 + 删 service.lock，
-               普通用户做不到。安全边界（只杀能证明是本插件的那个 pid）见 ofm.rs 的实现注释。 */
-            ofm::ofm_kill_lock_holder,
-            ofm::ofm_log_tail,
+            // 旧版 Our Free Model 插件已移除；启动时回收孤儿进程并删除旧数据/旧资源
+            legacy_cleanup::cleanup_legacy_free_model_plugin,
             // ===== 项目级文档索引（ADR-0008）=====
             // 索引库读写走 `storage_invoke`（`documents.*` 命令，宿主内分流到独立库）；
             // 这里只暴露字节入口/摄取/取消/重建/正文读取。
@@ -5452,14 +5438,6 @@ path_exists,
                 // 第 185 波：返回值必须被消费 —— `LockBusy` 表示**没能回收**，
                 // 函数内部已经按结局落了日志（见 mcp_shutdown_log_line）。
                 let _ = kill_all_mcp_processes(&app_handle.state::<AppState>());
-                /*
-                 * 第 201 波：**免费模型插件也要跟着退**。
-                 *
-                 * 它是我们 spawn 的长驻 Node 服务；不在这里收掉就会变成孤儿进程 ——
-                 * 真机上当场见过：重装之后旧实例还占着 18937，新实例只能换到 18938
-                 * （插件自己会自愈，但用户机器上就会攒下一串看不见的 node）。
-                 */
-                ofm::shutdown_ofm(&app_handle.state::<ofm::OfmState>());
                 clear_active_run_marker(app_handle);
             }
             tauri::RunEvent::Exit => {
@@ -5468,7 +5446,6 @@ path_exists,
                 runtime_log::append_line("INFO", "process exit (RunEvent::Exit)");
                 // 兜底：ExitRequested 没走到（或之后又有连接建立）时，这里再收一次。
                 let _ = kill_all_mcp_processes(&app_handle.state::<AppState>());
-                ofm::shutdown_ofm(&app_handle.state::<ofm::OfmState>());
             }
             tauri::RunEvent::WindowEvent {
                 label,

@@ -43,6 +43,7 @@ const ALLOWLIST = new Map<string, string>([
    * 所以这条"只读不写"是**修好之后才出现**的、且是有意为之的一侧。
    */
   ["codem-policy", "组织策略：由管理端/脚本写入 DB settings，应用侧只读（企业策略不是用户偏好）"],
+  ["codem-free-model-health", "已移除的 Our Free Model 插件留下的旧键：只由升级清理迁移读取并删除，新版本不再写入（插件已删除）"],
   /*
    * `codem-storage-engine` 已从白名单移除：第 15 轮（v1.16.62）回滚开关**退役** ——
    * 旧引擎（渲染进程内的 sql.js）已随 L1 清零一起移除，那个键不再被读写。

@@ -46,8 +46,6 @@ import { tryGetCtx } from '../core/consumer'
 import { runtimePluginList } from '../core/provider/plugin-registry-provider'
 import { PluginMarketTab } from './plugin-market/PluginMarketTab'
 import { DshExternalPluginsCard } from './plugin-market/DshExternalPluginsCard'
-// 第 201 波：免费模型插件（独立本地服务）的控制卡片
-import { FreeModelPluginCard } from './FreeModelPluginCard'
 // P2-15: 初始化失败要经既有上报通道（并配 setToast 的可见提示），不再静默吞掉
 import { reportActionFailure } from '../core/storage/persist-failure'
 
@@ -56,28 +54,6 @@ interface PluginManagerProps {
 }
 
 /** 类型标签的显示配置 */
-/**
- * 「免费模型插件」卡片参与搜索的关键词（第 205 波）。
- *
- * 用户实报「在插件管理里搜 free 或者 model 都找不到这个插件」—— 它**不是** cordis 插件，
- * 不在 `manager.getPluginStates()` 里，所以搜索那个列表永远搜不到它。这些关键词让它能被搜出来。
- */
-const FREE_MODEL_CARD_KEYWORDS = ["free", "model", "免费", "模型", "our free model", "插件"];
-
-/** 免费模型插件在「已安装」网格里的合成条目（它不在 cordis 注册表里）。 */
-const FREE_MODEL_PLUGIN_STUB = {
-  name: "our-free-model",
-  description: "独立本地服务：免费模型列表与起停控制；点击查看详情。",
-  version: "",
-  status: "enabled",
-  category: "provider",
-  tags: ["provider"],
-  keywords: FREE_MODEL_CARD_KEYWORDS,
-  core: false,
-  dependencies: [],
-  dependents: [],
-};
-
 const TAG_CONFIG: Record<PluginTag, { label: string; variant: 'default' | 'success' | 'warning' | 'info' | 'muted' }> = {
   service:   { label: '服务定义', variant: 'info' },
   provider:  { label: '服务实现', variant: 'success' },
@@ -359,8 +335,7 @@ function CascadeConfirmDialog({
 /** 插件管理器主组件 */
 /**
  * 插件详情弹层：点击任意插件卡打开。
- * 所有插件共用同一个详情页；FreeModel 的控制面板作为它的详情内容挂在这里，
- * 不再在列表里占一大块。
+ * 所有插件共用同一个详情页，不再在列表里占一大块。
  */
 function PluginDetailDialog({
   plugin,
@@ -468,7 +443,6 @@ export function PluginManager({ onClose }: PluginManagerProps) {
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' | 'warning' } | null>(null)
   const [selectedPlugin, setSelectedPlugin] = useState<string | null>(null)
   const [detailPlugin, setDetailPlugin] = useState<any | null>(null)
-  const [freeModelDetail, setFreeModelDetail] = useState(false)
   const [tab, setTab] = useState<'installed' | 'market'>('installed')
 
   // 初始化 PluginManagerService — 带重试机制，等待 Cordis Context 就绪
@@ -745,11 +719,6 @@ export function PluginManager({ onClose }: PluginManagerProps) {
     if (activeCategory !== 'all') {
       list = list.filter(p => matchesCategory(p, activeCategory))
     }
-    const freeMatch = !searchQuery || FREE_MODEL_CARD_KEYWORDS.some(k => searchQuery.toLowerCase().includes(k));
-    /* 免费模型插件的分类是 provider ⇒ 归在「能力」分组里。 */
-    const freeCategory = activeCategory === 'all' || activeCategory === 'capability';
-    if (freeMatch && freeCategory) list = [FREE_MODEL_PLUGIN_STUB, ...list];
-
     /*
      * 分组要**连续**才有意义：注册表里同类插件并不总是相邻
      * （UI 插件之后还有 R4/R5 的 provider）。直接按出现顺序插标题会把
@@ -783,15 +752,13 @@ export function PluginManager({ onClose }: PluginManagerProps) {
   }, [plugins])
 
   // 统计数量
-  const totalCount = (manager?.getPluginStates().length || 0) + 1
-  const enabledCount = (manager?.getPluginStates().filter(p => p.status === 'enabled').length || 0) + 1
+  const totalCount = manager?.getPluginStates().length || 0
+  const enabledCount = manager?.getPluginStates().filter(p => p.status === 'enabled').length || 0
 
-  /** 分组计数（免费模型插件是 provider ⇒ 只在「全部/能力」里 +1）。 */
+  /** 分组计数。 */
   const countForFilter = (key: PluginFilterKey) => {
     const states = manager?.getPluginStates() ?? []
-    const matched = states.filter(p => matchesCategory(p, key)).length
-    if (key === 'all') return matched + 1
-    return matched + (key === 'capability' ? 1 : 0)
+    return states.filter(p => matchesCategory(p, key)).length
   }
 
   return (
@@ -829,11 +796,6 @@ export function PluginManager({ onClose }: PluginManagerProps) {
       {/* 插件市场 Tab：加载 dsh 插件市场（浏览/评估/安装等价） */}
       {tab === 'market' ? (
         <>
-          {/*
-            第 201 波：「免费模型插件」（dsh-our-free-model 的 standalone 本地服务）的独立控制卡片。
-            它**不是** cordis 插件（不受这里的启用/禁用注册表管），所以单独一张卡片、单独三个动作 ——
-            用户的要求就是"独立存在、可开启/暂停/删除、不影响 codem"。
-          */}
           <PluginMarketTab
             manager={manager}
             stateVersion={stateVersion}
@@ -858,14 +820,6 @@ export function PluginManager({ onClose }: PluginManagerProps) {
         </div>
       </div>
 
-      {/*
-        第 205 波（用户实报「在插件管理里搜 free 或者 model 都找不到这个插件」）：
-        免费模型插件**不是** cordis 插件（它不受这里的启用/禁用注册表管），所以它不在
-        `manager.getPluginStates()` 里 —— 搜索只过滤那个列表，自然搜不到它。
-
-        修法：把那张卡片也放到**默认的「已安装」页签**里，并且让它**参与搜索**
-        （关键词命中就显示：free / model / 免费 / 模型 …）。市场页签仍然常驻它。
-      */}
       {/*
         外部 DSH 插件（dsh-ops 真实用例）：不是 cordis 内置插件，单独一张卡片，
         支持检查更新 / 升级安装 / 停用；停用只改 Codem 管理状态，不注入运行时。
@@ -940,17 +894,13 @@ export function PluginManager({ onClose }: PluginManagerProps) {
                     <span className="plugin-list-group__count">{pluginGroups.counts[groupKey] ?? 0}</span>
                   </div>
                 )}
-                {plugin.name === "our-free-model" ? (
-                  <FreeModelPluginCard compact onOpenDetail={() => setFreeModelDetail(true)} />
-                ) : (
-                  <PluginRow
-                    plugin={plugin}
-                    zh={zh}
-                    onToggle={handleToggle}
-                    onRestart={handleRestart}
-                    onOpenDetail={() => setDetailPlugin(plugin)}
-                  />
-                )}
+                <PluginRow
+                  plugin={plugin}
+                  zh={zh}
+                  onToggle={handleToggle}
+                  onRestart={handleRestart}
+                  onOpenDetail={() => setDetailPlugin(plugin)}
+                />
               </Fragment>
             )
           }}
@@ -981,20 +931,6 @@ export function PluginManager({ onClose }: PluginManagerProps) {
           onToggle={(name) => { void handleToggle(name); setDetailPlugin(null) }}
           onRestart={(name) => { void handleRestart(name) }}
         />
-      )}
-
-      {freeModelDetail && (
-        <div className="modal-overlay" role="presentation" onClick={() => setFreeModelDetail(false)}>
-          <div className="modal-editor plugin-detail-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            <div className="plugin-detail-head">
-              <strong>{zh ? 'Our Free Model · 详情' : 'Our Free Model · Details'}</strong>
-              <button className="plugin-detail-close" onClick={() => setFreeModelDetail(false)} aria-label={zh ? '关闭详情' : 'Close details'}>
-                <ActionIcons.close className="icon-md" />
-              </button>
-            </div>
-            <FreeModelPluginCard />
-          </div>
-        </div>
       )}
 
       {/* Toast 消息 */}

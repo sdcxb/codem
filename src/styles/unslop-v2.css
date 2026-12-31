@@ -2417,7 +2417,7 @@
 /* ========== 19. 插件 / 市场 / 技能 / 智能体 / MCP ========== */
 
 /* 覆盖面：技能管理 / 技能市场 / 插件管理 / 插件详情 / 插件市场（DSH 外部插件）/
-   MCP 管理 / MCP 市场 / 智能体管理 / 智能体详情 / 免费模型插件卡。
+   MCP 管理 / MCP 市场 / 智能体管理 / 智能体详情。
 
    刻度与 §13–§17 同源：卡片 = --ui-surface + 发丝线 + 10px（--radius-md）；
    面板 14px（§16 已给 .modal-editor）；控件 28px / 8px / --fs-sm；
@@ -2599,8 +2599,8 @@
    盒子必须继续占位，否则卡片头会塌成两行；等 TSX 换上 lucide，它自然退化成
    「所有图标共用的底托」，不必再改回来。
 
-   :not(:has(svg)) 是关键判据：已装 svg 的位置（FreeModelPluginCard / AgentManager /
-   ZvecGrepMarketCard）不是 emoji，它们的真图标要照常显示。
+   :not(:has(svg)) 是关键判据：已装 svg 的位置（AgentManager / ZvecGrepMarketCard）
+   不是 emoji，它们的真图标要照常显示。
 
    background 必须 !important：PluginMarketTab.tsx:218 与 ZvecGrepMarketCard.tsx:124
    用行内 style 写了 background（后者还是一条 accent 渐变），而行内样式优先级高于这里的

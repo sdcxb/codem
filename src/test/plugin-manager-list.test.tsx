@@ -166,7 +166,7 @@ async function renderManager() {
   const { PluginManager } = await import("../components/PluginManager");
   const view = render(<PluginManager onClose={() => {}} />);
   await waitFor(() => {
-    expect(view.container.querySelectorAll("[data-plugin-row]").length).toBeGreaterThanOrEqual(4);
+    expect(view.container.querySelectorAll("[data-plugin-row]").length).toBeGreaterThanOrEqual(3);
   });
   return view;
 }
@@ -180,7 +180,7 @@ describe("插件管理：已安装插件用密集列表行", () => {
     const { container } = await renderManager();
 
     expect(container.querySelectorAll(".market-skill-card").length, "已安装区不应再出现卡片墙").toBe(0);
-    expect(container.querySelectorAll("[data-plugin-row]").length, "3 个 cordis 插件 + 免费模型入口 = 4 行").toBe(4);
+    expect(container.querySelectorAll("[data-plugin-row]").length, "3 个 cordis 插件 = 3 行").toBe(3);
 
     const game = rowOf(container, "@codem/ui-game");
     expect(game, "缺少 @codem/ui-game 的行").not.toBeNull();
@@ -258,15 +258,14 @@ describe("插件管理：已安装插件用密集列表行", () => {
 
     fireEvent.click(screen.getByTestId("plugin-filter-capability"));
     await waitFor(() => {
-      /* provider（shell）+ 免费模型（provider stub）= 2 */
-      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(2);
+      /* provider（shell）= 1 */
+      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(1);
       expect(rowOf(container, "@codem/shell-local")).not.toBeNull();
-      expect(container.querySelector('.ofm-compact-card[data-plugin-row]'), "免费模型入口也归在能力分组").not.toBeNull();
     });
 
     fireEvent.click(screen.getByTestId("plugin-filter-all"));
     await waitFor(() => {
-      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(4);
+      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(3);
     });
   });
 
@@ -285,8 +284,8 @@ describe("插件管理：已安装插件用密集列表行", () => {
     await renderManager();
     const stats = screen.getByTestId("plugin-mgr-stats");
 
-    expect(stats.textContent).toContain("4 个插件");
-    expect(stats.textContent).toContain("3 个已启用");
+    expect(stats.textContent).toContain("3 个插件");
+    expect(stats.textContent).toContain("2 个已启用");
     expect(stats.className).toContain("plugin-mgr-stats");
     expect(stats.closest(".badge"), "统计不许再被包成 pill").toBeNull();
   });
@@ -310,12 +309,12 @@ describe("插件管理：已安装插件用密集列表行", () => {
 
     const btn = container.querySelector(".incremental-more-btn") as HTMLButtonElement;
     expect(btn, "超过首屏 40 项时必须保留加载更多按钮").toBeTruthy();
-    expect(btn.textContent).toBe("加载更多（剩余 6）");
+    expect(btn.textContent).toBe("加载更多（剩余 5）");
     expect(btn.textContent).not.toContain("再显示");
 
     fireEvent.click(btn);
     await waitFor(() => {
-      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(46);
+      expect(container.querySelectorAll("[data-plugin-row]").length).toBe(45);
     });
     expect(container.querySelector(".incremental-more-btn"), "全部加载完就收起按钮").toBeNull();
   });
@@ -333,8 +332,7 @@ describe("插件管理：已安装插件用密集列表行", () => {
   it("PML-10: 依赖数为 0 不留「—」占位；依赖列仍在，六列不错位", async () => {
     const { container } = await renderManager();
 
-    /* 免费模型入口是合成卡片（不在本组件的行结构里），只看 cordis 插件的行 */
-    const rows = [...container.querySelectorAll<HTMLElement>("[data-plugin-row]:not(.ofm-compact-card)")];
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-plugin-row]")];
     expect(rows.length, "3 个 cordis 插件行").toBe(3);
 
     for (const row of rows) {
@@ -374,19 +372,19 @@ describe("插件管理：已安装插件用密集列表行", () => {
     ]);
     expect(
       headers.map((h) => h.querySelector(".plugin-list-group__count")!.textContent),
-      "计数 = 该组插件数（服务组含免费模型入口）",
-    ).toEqual(["1", "2", "1"]);
+      "计数 = 该组插件数",
+    ).toEqual(["1", "1", "1"]);
 
     /* 标题是行的兄弟节点：同一组的行必须连续排列在标题之后 */
     const sequence = [...container.querySelectorAll(".plugin-list [data-plugin-group], .plugin-list [data-plugin-row]")]
       .map((el) => {
         const group = el.getAttribute("data-plugin-group");
         if (group) return `group:${group}`;
-        return (el as HTMLElement).classList.contains("ofm-compact-card") ? "row:ofm" : `row:${el.getAttribute("data-plugin-row")}`;
+        return `row:${el.getAttribute("data-plugin-row")}`;
       });
     expect(sequence).toEqual([
       "group:core", "row:@codem/llm",
-      "group:provider", "row:ofm", "row:@codem/shell-local",
+      "group:provider", "row:@codem/shell-local",
       "group:ui", "row:@codem/ui-game",
     ]);
   });

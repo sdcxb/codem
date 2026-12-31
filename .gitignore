@@ -182,12 +182,6 @@ codem-runtime-*.log
 /coverage/
 /jscpd-report/
 
-# 第 201 波：免费模型插件的内置副本（构建时按 tools/vendor/ofm/VENDOR.json 的 commit 现拉；
-# 上游渠道包里内嵌了 Google OAuth 凭据，GitHub 推送保护会拦下，故不进仓库）
-src-tauri/resources/ofm/
-# 第 203 波（方案 A）：内置便携 Node（node.exe 约 88MB）。构建时由 tools/vendor/fetch-node.mjs
-# 按 tools/vendor/node/VENDOR.json 的固定版本拉取、并**按官方 SHASUMS256.txt 校验** sha256；不进仓库。
-src-tauri/resources/node/
 # 第 204 波（文档索引）：PDFium 动态库（Windows x64 约 10MB，PDF 文本提取用）。
 # 由 tools/vendor/fetch-pdfium.mjs 按 tools/vendor/pdfium/VENDOR.json 的固定版本拉取并校验 sha256；
 # 不进仓库。缺失时 .pdf 会如实降级为 needs_engine，不会假装索引成功。

@@ -1110,8 +1110,8 @@ const [showSkillPicker, setShowSkillPicker] = useState(false);
   /*
    * 模型列表：**每次渲染都重算**曾经是输入延迟的直接来源。
    *
-   * `getModelsForMode(mode)` → `getConfiguredApiModels()` 内部对 `codem-settings`、动态模型、
-   * 免费模型插件各做一次整份 JSON 解析；而它在**渲染体**里，每击键都会跑一遍（≥3 次解析/键）。
+   * `getModelsForMode(mode)` → `getConfiguredApiModels()` 内部对 `codem-settings`、动态模型
+   * 各做一次整份 JSON 解析；而它在**渲染体**里，每击键都会跑一遍（≥3 次解析/键）。
    *
    * 这里用 `useMemo` 把依赖收敛成 (mode, 版本号)：版本号由 `codem-settings-changed` 事件推进，
    * 所以设置真的变了仍然会刷新选择器；击键不会。

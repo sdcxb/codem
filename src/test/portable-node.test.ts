@@ -33,7 +33,7 @@ vi.mock("../core/zvec-grep/runtime", () => ({
 
 import { installPortableNode } from "../core/portable-node";
 
-const TARGET = "C:\\appdata\\extensions\\our-free-model\\runtime";
+const TARGET = "C:\\appdata\\portable-node\\runtime";
 
 beforeEach(() => {
   vi.clearAllMocks();

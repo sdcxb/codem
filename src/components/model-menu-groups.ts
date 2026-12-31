@@ -4,13 +4,13 @@
  * 为什么不按计划里的 Default/Fast/Thinking/Vision 分：
  * Codem 的 `ModelOption` 只有 `id/name`，没有权威的 role 字段；按模型名猜角色
  * 会把 `gpt-4o`、`o3`、`deepseek-v4-pro` 这类模型贴错标签，属于**伪造元数据**。
- * 这里只按可证明的来源分（免费插件 / DeepSeek / Anthropic / OpenAI / Gemini / Moonshot / MiMo），
+ * 这里只按可证明的来源分（DeepSeek / Anthropic / OpenAI / Gemini / Moonshot / MiMo），
  * 选中态用 check，未知模型折叠到「更多模型」。
  */
 
 import type { ModelProfile, TaskSlot } from "../core/llm/model-profile";
 
-export type ModelFamily = "free" | "deepseek" | "anthropic" | "openai" | "gemini" | "moonshot" | "mimo" | "other";
+export type ModelFamily = "deepseek" | "anthropic" | "openai" | "gemini" | "moonshot" | "mimo" | "other";
 
 /** 槽位的展示顺序：主对话永远排第一，用户一眼知道“当前聊天用的是哪个”。 */
 export const MODEL_ROLE_ORDER: TaskSlot[] = ["chat", "subagent", "memory", "compaction", "vision"];
@@ -45,19 +45,17 @@ export function modelFamily(id: string): ModelFamily {
   return "other";
 }
 
-const ORDER: ModelFamily[] = ["free", "deepseek", "anthropic", "openai", "gemini", "moonshot", "mimo", "other"];
+const ORDER: ModelFamily[] = ["deepseek", "anthropic", "openai", "gemini", "moonshot", "mimo", "other"];
 
 /**
- * 按来源分组，保持组内原顺序。
- * 免费插件模型优先；来源未知的归入 other，不丢模型。
+ * 按来源分组，保持组内原顺序。来源未知的归入 other，不丢模型。
  */
 export function groupModelsByFamily<T extends ModelLike>(
   models: T[],
-  isFree: (id: string) => boolean,
 ): Array<ModelGroup<T>> {
   const buckets = new Map<ModelFamily, T[]>();
   for (const model of models) {
-    const family = isFree(model.id) ? "free" : modelFamily(model.id);
+    const family = modelFamily(model.id);
     const bucket = buckets.get(family);
     if (bucket) bucket.push(model);
     else buckets.set(family, [model]);

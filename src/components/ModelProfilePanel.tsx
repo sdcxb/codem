@@ -1,6 +1,4 @@
 import { useState, useEffect, useCallback } from "react";
-import { isFreeModelId } from "../core/free-model-plugin/model-index";
-import { freeModelPlugin } from "../core/free-model-plugin/service";
 import { createPortal } from "./ui/portal";
 import { useLang } from "../core/i18n/lang";
 import {
@@ -595,9 +593,7 @@ function SlotConfigRow({
             {providerModels.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.name}
-                {isFreeModelId(m.id)
-                  ? freeModelPlugin.models.modalityLabel(m.id, "zh")
-                  : modelModalityLabel(m.id, m.inputModalities, "zh")}
+                    {modelModalityLabel(m.id, m.inputModalities, "zh")}
               </option>
             ))}
           </select>

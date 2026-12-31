@@ -1,6 +1,6 @@
 /**
  * P1-2 模型菜单分组：按**可证明的来源**分组，不按模型名猜 role。
- * 结果必须保序、免费优先、未知不丢；UI 的 check/折叠由源码契约守。
+ * 结果必须保序、未知不丢；UI 的 check/折叠由源码契约守。
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -12,7 +12,6 @@ const models = [
   { id: 'gpt-4o', name: 'GPT-4o' },
   { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
   { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
-  { id: 'free-alpha', name: 'Free Alpha' },
   { id: 'custom-thing', name: 'Custom' },
 ]
 
@@ -28,11 +27,10 @@ describe('P1-2 模型来源分组', () => {
     expect(modelFamily('custom-thing')).toBe('other')
   })
 
-  it('免费优先、组序固定、组内保序、模型不丢', () => {
-    const groups = groupModelsByFamily(models, (id) => id.startsWith('free-'))
-    expect(groups.map((g) => g.family)).toEqual(['free', 'deepseek', 'anthropic', 'openai', 'gemini', 'other'])
+  it('组序固定、组内保序、模型不丢', () => {
+    const groups = groupModelsByFamily(models)
+    expect(groups.map((g) => g.family)).toEqual(['deepseek', 'anthropic', 'openai', 'gemini', 'other'])
     expect(groups.flatMap((g) => g.models.map((m) => m.id))).toHaveLength(models.length)
-    expect(groups[0].models.map((m) => m.id)).toEqual(['free-alpha'])
     expect(groups.find((g) => g.family === 'deepseek')!.models.map((m) => m.id)).toEqual(['deepseek-v4-pro'])
   })
 
@@ -58,7 +56,7 @@ describe('P1-2 模型来源分组', () => {
 
   it('ChatPanel 真的用了分组、check、未知折叠和角色徽标', () => {
     const src = readFileSync(join(__dirname, '..', 'components', 'ChatPanel.tsx'), 'utf8')
-    expect(src).toContain('groupModelsByFamily(menuKnown, isFreeModelId)')
+    expect(src).toContain('groupModelsByFamily(menuKnown)')
     expect(src).toContain('model-option-check')
     expect(src).toContain('model-unknown-group')
     expect(src).toContain('menuUnknown.map')

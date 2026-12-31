@@ -10,6 +10,7 @@ import {
 // 第 45 轮 D-17：把迁移过来的主题同时写进首屏镜像（否则镜像停在旧值，
 // 下次启动 index.html 的预渲染脚本会按旧档位先渲染一帧）
 import { THEME_SETTING_KEY, THEME_CACHE_KEY, isThemeMode, cacheTheme } from "../theme/theme-default";
+import { migrateRemovedFreeModelPlugin } from "./legacy-free-model";
 
 interface MigrationResult {
   projects: number;
@@ -214,6 +215,9 @@ export async function migrateFromLocalStorage(): Promise<MigrationResult> {
     if (lsMigrated > 0) {
       console.log(`[Migration] Migrated ${lsMigrated} items from localStorage to SQLite`);
     }
+
+    // 3. 已移除的 Our Free Model 插件：停进程、删旧目录、清设置里的插件引用
+    await migrateRemovedFreeModelPlugin();
 
     // Migrate from v2_sessions table to sessions table (if v2_sessions has data)
     console.log("[Migration] Checking v2_sessions table...");

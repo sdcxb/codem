@@ -252,8 +252,7 @@ export function errMsg(e: unknown): string {
 /**
  * 确保有一个便携版 node（第 202 波起**委托给共享实现** `core/portable-node`）。
  *
- * 为什么改成委托：免费模型插件也要 Node（用户真机收到「没有找到可用的 Node.js」的通知）。
- * 下载/回退逻辑各写一份迟早分叉 —— 现在只有一份，两边对「有没有 Node」永远给同一个答案。
+ * 下载/回退逻辑各写一份迟早分叉 —— 现在只有一份共享实现。
  * 这里保留 zvec 自己的失败提示（引导导入离线包）。
  */
 async function downloadNodeIfNeeded(paths: ZvecPaths, onPhase: PhaseCb): Promise<string> {

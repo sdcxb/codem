@@ -5,7 +5,7 @@
  *
  * 根因：**我们自己 spawn 的控制台程序没加"不创建控制台窗口"**（Windows 上起 `tasklist`/`taskkill`/
  * `reg`/`whoami` 这类控制台程序，默认会先建一个控制台窗口 ⇒ 在 GUI 应用里就是"黑框一闪"）。
- * 每次启动必跑的是"查残留插件进程"那次 `tasklist`（`ofm.rs`），所以启动时一定闪。
+ * 以前每次启动都会查残留插件进程（一次 `tasklist`），所以启动时一定闪。
  *
  * 口径：**src-tauri 里任何 spawn 都不许弹控制台窗口**。
  * 这条判据是**源码级棘轮**：逐个 spawn 点检查它后面有没有 `creation_flags`。
@@ -24,7 +24,7 @@ const ALLOWED_VISIBLE: Array<{ match: RegExp; why: string }> = [
   /*
    * ⚠️ 下面这些是**已知未覆盖项**（本轮没加标记，如实列出来而不是沉默放行）：
    * `cmd.exe` / `rustc` / argv 自检探针 —— 出现在编译期工具调用与启动自检路径上。
-   * 用户的症状（每次启动闪一下）已由插件那三处 + `reg`/`taskkill`/`whoami` 五处覆盖；
+   * 用户的症状（每次启动闪一下）已由 `reg`/`tasklist`/`taskkill`/`whoami` 等明确位置覆盖；
    * 这几处要修需要按各自语句形态逐个手改（自动插入会把链式调用改坏 —— 本轮试过，回退了）。
    */
   { match: /Command::new\("cmd(\.exe)?"\)|Command::new\("rustc"\)|Command::new\(&exe\)/, why: "编译期/自检路径：已知未覆盖，见上面说明" },
@@ -58,15 +58,6 @@ describe("NO-CONSOLE：spawn 不许弹控制台窗口（第 214 波）", () => {
     ).toEqual([]);
   });
 
-  it("NO-CONSOLE-2：插件那三处（查残留进程 / 停进程）必须显式带上标记", () => {
-    const ofm = readFileSync(path.join(DIR, "ofm.rs"), "utf8");
-    const flagged = (ofm.match(/creation_flags/g) ?? []).length;
-    /* 一处是常量定义那一行的注释、一处是插件 spawn、其余是 tasklist/taskkill */
-    expect(flagged, "ofm.rs 里的 creation_flags 太少（插件相关 spawn 漏了）").toBeGreaterThanOrEqual(5);
-    expect(ofm, "查残留进程的 tasklist 必须有标记").toMatch(
-      /Command::new\("tasklist"\)[\s\S]{0,400}?creation_flags/,
-    );
-  });
 });
 
 /**
@@ -80,18 +71,7 @@ describe("NO-CONSOLE：spawn 不许弹控制台窗口（第 214 波）", () => {
  *    这一条单独钉：退出路径上只许**发出去不等**（`.spawn()`）。
  */
 describe("QUIT-NO-WAIT：退出路径不许同步等收树（第 217 波）", () => {
-  const ofm = readFileSync(path.resolve(__dirname, "../../src-tauri/src/ofm.rs"), "utf8");
   const lib = readFileSync(path.resolve(__dirname, "../../src-tauri/src/lib.rs"), "utf8");
-
-  it("QUIT-NO-WAIT-1：插件收尾（shutdown_ofm）只许 spawn，不许 status（同步等待）", () => {
-    const start = ofm.indexOf("pub fn shutdown_ofm");
-    expect(start, "找不到 shutdown_ofm").toBeGreaterThan(0);
-    const body = ofm.slice(start, start + 1600);
-    expect(body, "收树要带上不闪窗标记（黑框那条）").toContain("creation_flags(0x0800_0000)");
-    expect(body, "要发出去不等").toContain(".spawn()");
-    /* 只看**实调用**（带分号）：注释里也会提到 `.status()`（解释为什么要改掉它） */
-    expect(body, "**不许**同步等待（用户的「卡一下、要按两次」就是它）").not.toMatch(/\.status\(\);/);
-  });
 
   it("QUIT-NO-WAIT-2：退出路径的进程树回收必须走 no_wait 版本", () => {
     expect(lib, "要有非阻塞收树助手").toContain("fn kill_process_tree_no_wait");
@@ -103,5 +83,4 @@ describe("QUIT-NO-WAIT：退出路径不许同步等收树（第 217 波）", ()
     expect(blocking, "同步版仍在用的地方应当很少（4 处：spawn 回收 / execute_command / mcp_stdio_disconnect / 一处启动清理）").toBeLessThanOrEqual(5);
   });
 });
-
 

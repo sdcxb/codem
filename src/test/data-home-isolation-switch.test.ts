@@ -81,7 +81,7 @@ describe("ISO-STATIC：隔离数据根的结构性不变量", () => {
       "storage.rs",
       "lib.rs",
       "runtime_log.rs",
-      "ofm.rs",
+      "legacy_cleanup.rs",
       "ilink/mod.rs",
       "phone/mod.rs",
     ];
@@ -163,7 +163,7 @@ describe("ISO-STATIC：隔离数据根的结构性不变量", () => {
 
   it("ISO-S4：功能目录（插件 / 桌面桥 / iLink）也走同一个入口（不许留一个写进真目录的口子）", () => {
     const callers: Array<[string, string]> = [
-      ["src-tauri/src/ofm.rs", "crate::app_data_dir_path(&app)"],
+      ["src-tauri/src/legacy_cleanup.rs", "crate::app_data_dir_path(app)"],
       ["src-tauri/src/ilink/mod.rs", "crate::app_data_dir_path(app)"],
       ["src-tauri/src/phone/mod.rs", "crate::app_data_dir_path(app)"],
     ];

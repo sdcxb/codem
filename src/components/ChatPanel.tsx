@@ -2,10 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallba
 import { useAppStore, MessageAttachment, type Message } from "../store";
 import { useProjectStore } from "../core/store";
 import { mergeAssistantGroup } from "./assistant-group-merge";
-/* 第 215 波：模型选择器要能标出「当前不可用」的免费模型（判定与文案都在 model-index / service 里） */
-import { isFreeModelId } from "../core/free-model-plugin/model-index";
 import { modelModalityLabel as modalityLabelForModel } from "../core/llm/model-modality";
-import { freeModelPlugin } from "../core/free-model-plugin/service";
 /*
  * 第 2 步：`./MessageBubble` 现在是**入口 + 桌面平台适配器**，
  * 气泡骨架由共享实现 `packages/ui/src/message-bubble.tsx` 渲染（默认路径已切换，没有第二份）。
@@ -140,7 +137,6 @@ const MODEL_SLOT_LABELS: Record<TaskSlot, { zh: string; en: string }> = {
 };
 
 const MODEL_FAMILY_LABELS: Record<ModelFamily, { zh: string; en: string }> = {
-  free: { zh: "免费模型", en: "Free models" },
   deepseek: { zh: "DeepSeek", en: "DeepSeek" },
   anthropic: { zh: "Anthropic", en: "Anthropic" },
   openai: { zh: "OpenAI", en: "OpenAI" },
@@ -499,11 +495,7 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     useShallow((s) => ({ currentSession: s.currentSession, currentProject: s.currentProject })),
   );
   const [showModelPicker, setShowModelPicker] = useState(false);
-  /*
-   * 用户实报：暂停免费模型插件后，模型菜单没有刷新，仍能选已经停掉的免费模型。
-   * 菜单的 `models` 在 render 时计算；插件暂停只写设置、不触发本组件重渲染。
-   * 这里监听与其它设置写入一致的变更事件，强制重算一次（开关恢复后同理）。
-   */
+  /* 设置页改写模型/供应商后刷新菜单（菜单的 models 在 render 时计算）。 */
   const [, setModelSettingsTick] = useState(0);
   useEffect(() => {
     const handler = () => setModelSettingsTick((n) => n + 1);
@@ -732,19 +724,18 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
 
   const models = mode === "cli" ? MIMO_MODELS : getConfiguredApiModels();
   /**
-   * 模态标注：免费模型用插件自己的三态口径；普通供应商（含 AICodeWith）用
-   * provider `/models` 带回的 `inputModalities`。没有依据就不标，绝不按名字猜。
+   * 模态标注：按 provider `/models` 带回的 `inputModalities`；
+   * 没有依据就不标，绝不按名字猜。
    */
   const modelModalityLabel = (m: { id: string; inputModalities?: Array<"text" | "image"> }) => {
-    if (isFreeModelId(m.id)) return freeModelPlugin.models.modalityLabel(m.id, lang === "zh" ? "zh" : "en");
     return modalityLabelForModel(m.id, m.inputModalities, lang === "zh" ? "zh" : "en");
   };
   /* P1-2：模型本身没有 role 字段，按名字猜 Default/Fast/Thinking 会贴错标签；
      但**当前档案的槽位分配**是真实数据，作为角色徽标展示，不参与分组。 */
-  const menuModels = models.filter((m) => m.id === model || !freeModelPlugin.models.isUnavailable(m.id));
+  const menuModels = models;
   const menuKnown = menuModels.filter((m) => m.id === model || !isUnknownModelName(m.name));
   const menuUnknown = menuModels.filter((m) => m.id !== model && isUnknownModelName(m.name));
-  const menuGroups = groupModelsByFamily(menuKnown, isFreeModelId);
+  const menuGroups = groupModelsByFamily(menuKnown);
   const activeProfile = getModelProfileManager().getActiveProfile();
 
   const renderModelRoles = (modelId: string) => {
@@ -1722,9 +1713,7 @@ setStepTooltipLocked(false);
           <span className="model-arrow"><ChevronDown size={16} /></span>
           {showModelPicker && (
             <div className="model-picker" onClick={(e) => e.stopPropagation()}>
-              {/* 第 218 波（用户实报）：已知不可用的免费模型**不列出来**
-                  （当前选中的那个除外 —— 否则用户不知道自己在用哪个）。
-                  P1-2：按来源分组；选中项用 check，不用整行紫底。 */}
+              {/* P1-2：按来源分组；选中项用 check，不用整行紫底。 */}
               {menuGroups.map((group) => (
                 <div className="model-group" key={group.family}>
                   <div className="model-group-title">
@@ -1746,18 +1735,10 @@ setStepTooltipLocked(false);
                       {m.providerName && (
                         <span className="model-option-note" title={lang === "zh" ? "模型来源" : "Provider"}>{m.providerName}</span>
                       )}
-                      {/* 模态标注：免费模型三态；AICodeWith 等动态目录按 inputModalities 标「多模态/文本」 */}
+                      {/* 模态标注：按动态目录的 inputModalities 标「多模态/文本」 */}
                       {modelModalityLabel(m) && (
                         <span className="model-option-note">{modelModalityLabel(m)}</span>
                       )}
-                      {/* 第 215 波（用户实报：刷出来的模型一调就报"上游不可用"）：
-                          对话里的模型选择器也要标出**已知不可用**的免费模型 ——
-                          否则用户只能靠"选一次、报一次错"来发现。结论带时间戳，过期不标。 */}
-                      {isFreeModelId(m.id) && freeModelPlugin.models.unavailableSuffix(m.id, lang === "zh" ? "zh" : "en") ? (
-                        <span className="model-option-note">
-                          {freeModelPlugin.models.unavailableSuffix(m.id, lang === "zh" ? "zh" : "en")}
-                        </span>
-                      ) : null}
                       {model === m.id && (!providerId || !m.providerId || m.providerId === providerId) && <Check size={16} className="model-option-check" aria-label={lang === "zh" ? "当前模型" : "Current model"} />}
                     </div>
                   ))}

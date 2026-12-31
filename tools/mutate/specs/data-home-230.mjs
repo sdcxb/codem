@@ -8,7 +8,7 @@
  * | --- | --- | --- |
  * | MUT-1 | 应用数据目录的唯一入口不再看隔离根 | `ISO-S2` |
  * | MUT-2 | 运行日志目录不再看隔离根 | `ISO-S3` |
- * | MUT-3 | 插件目录退回真目录（`app_data_dir()` 又多一处） | `ISO-S2` / `ISO-S4` |
+ * | MUT-3 | 旧插件清理目录退回真目录（`app_data_dir()` 又多一处） | `ISO-S2` / `ISO-S4` |
  * | MUT-4 | 必需目录表少一条（表与消费方分叉） | `ISO-S5` |
  * | MUT-5 | TS 侧把 `sessions` 目录改名（表没跟着改） | `ISO-S5` |
  * | MUT-6 | 空串不再算「没设」（`filter(|s| !s.is_empty())` 被去掉） | `ISO-S1` |
@@ -49,13 +49,13 @@ export default {
       expectRed: true,
     },
     {
-      id: "MUT-3 插件目录退回真目录（ofm.rs）",
-      why: "ISO-S2 / ISO-S4：插件数据目录（含几百 MB 便携 Node）会写进真目录；同时 app_data_dir() 出现第二处调用",
+      id: "MUT-3 旧插件清理目录退回真目录（legacy_cleanup.rs）",
+      why: "ISO-S2 / ISO-S4：仍在用旧插件数据的用户升级后清理会找错目录；同时 app_data_dir() 出现第二处调用",
       patches: [
         {
-          file: "src-tauri/src/ofm.rs",
-          from: "    let dir = crate::app_data_dir_path(&app)\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(OFM_EXTENSION_DIR);",
-          to: "    let dir = app\n        .path()\n        .app_data_dir()\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(OFM_EXTENSION_DIR);",
+          file: "src-tauri/src/legacy_cleanup.rs",
+          from: "    Ok(crate::app_data_dir_path(app)\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(LEGACY_EXTENSION_DIR))",
+          to: "    Ok(app\n        .path()\n        .app_data_dir()\n        .map_err(|e| format!(\"取不到应用数据目录：{e}\"))?\n        .join(LEGACY_EXTENSION_DIR))",
         },
       ],
       tests: ["src/test/data-home-isolation-switch.test.ts"],

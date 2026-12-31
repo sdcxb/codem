@@ -1,0 +1,157 @@
+{
+  "wave": "remove-free-model-plugin-247",
+  "description": "移除 Our Free Model（免费模型插件）：安装包不再打包插件/内置 Node；升级启动时停旧进程、删旧目录，并清理设置中的供应商、模型选择、动态模型、健康缓存与配置方案槽位。判据见 removed-free-model-plugin.test.ts",
+  "runAt": "2026-12-31T03:04:54.961Z",
+  "specFingerprint": "09425ebd223393d173c3aa66a7e690d4db232df1",
+  "files": [
+    "src-tauri/tauri.conf.json",
+    "src/core/storage/legacy-free-model.ts",
+    "src-tauri/src/lib.rs"
+  ],
+  "tests": [
+    "src/test/removed-free-model-plugin.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 安装包重新打包插件资源",
+      "why": "构建配置测试：bundle.resources 不得再含 resources/ofm 或 resources/node",
+      "patches": [
+        {
+          "file": "src-tauri/tauri.conf.json",
+          "from": "    \"resources\": [\n      \"resources/host/web/**/*\",",
+          "to": "    \"resources\": [\n      \"resources/ofm/**/*\",\n      \"resources/host/web/**/*\","
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2134
+    },
+    {
+      "id": "MUT-2 升级迁移不调用 Rust 旧进程/旧文件清理命令",
+      "why": "启动迁移测试：必须先调用 cleanup_legacy_free_model_plugin 停旧进程、删旧目录",
+      "patches": [
+        {
+          "file": "src/core/storage/legacy-free-model.ts",
+          "from": "    return (await invoke(\"cleanup_legacy_free_model_plugin\")) ?? null;",
+          "to": "    return null;"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2098
+    },
+    {
+      "id": "MUT-3 升级迁移不清理免费模型供应商",
+      "why": "纯函数与迁移测试：providers 里带 free-model-plugin / free-model 的条目必须移除，其他供应商保留",
+      "patches": [
+        {
+          "file": "src/core/storage/legacy-free-model.ts",
+          "from": "      settings.providers = kept;",
+          "to": "      settings.providers = settings.providers;"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2155
+    },
+    {
+      "id": "MUT-4 升级迁移保留当前选中的免费模型",
+      "why": "纯函数与迁移测试：选中的免费模型必须清空，让引擎回退到已配置的正常供应商",
+      "patches": [
+        {
+          "file": "src/core/storage/legacy-free-model.ts",
+          "from": "    delete settings.model;",
+          "to": "    void settings.model;"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2177
+    },
+    {
+      "id": "MUT-5 升级迁移不删除动态模型里的 free-model 目录",
+      "why": "纯函数与迁移测试：codem-dynamic-models 中的 free-model 数组必须删掉，其余供应商保留",
+      "patches": [
+        {
+          "file": "src/core/storage/legacy-free-model.ts",
+          "from": "    delete dynamicModels[FREE_MODEL_PROVIDER_ID];",
+          "to": "    void dynamicModels[FREE_MODEL_PROVIDER_ID];"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2161
+    },
+    {
+      "id": "MUT-6 升级迁移不删除插件设置/健康缓存键",
+      "why": "迁移测试：codem-free-model-plugin 与 codem-free-model-health 必须从设置里移除",
+      "patches": [
+        {
+          "file": "src/core/storage/legacy-free-model.ts",
+          "from": "      removeSetting(key);",
+          "to": "      void key;"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2091
+    },
+    {
+      "id": "MUT-7 Rust 清理命令不再注册",
+      "why": "静态测试：lib.rs 必须注册旧插件清理命令，否则旧目录/旧进程永远无法回收",
+      "patches": [
+        {
+          "file": "src-tauri/src/lib.rs",
+          "from": "            legacy_cleanup::cleanup_legacy_free_model_plugin,",
+          "to": "            // legacy_cleanup::cleanup_legacy_free_model_plugin,"
+        }
+      ],
+      "tests": [
+        "src/test/removed-free-model-plugin.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2063
+    }
+  ]
+}
