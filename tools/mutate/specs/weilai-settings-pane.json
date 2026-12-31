@@ -1,0 +1,57 @@
+{
+  "description": "Weilai API 在 Codem 设置页显示为一个配置窗格：六个服务商分组各有一行独立 Key 输入，但共用一份 Base URL、一个刷新模型列表按钮、一个保存并刷新模型按钮；刷新会分别用各分组的 Key 拉取目录。Codem 侧 GPT/Codex/Claude 模型声明支持图像输入，不再硬编码为仅文本。判据见 weilaiapi-settings-group.test.tsx 与 weilaiapi-provider.test.ts。",
+  "mutations": [
+    {
+      "id": "MUT-1 设置页恢复成六张 Weilai 独立卡片",
+      "why": "设置 UI 判据：六个 Weilai provider 必须只渲染一个聚合窗格；不走聚合分支会让窗格消失并恢复重复卡片",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "            if (isWeilaiApiProviderId(provider.id)) {",
+          "to": "            if (provider.id === \"__never_group_weilai__\") {"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-settings-group.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 共用 Base URL 只改 OpenAI 分组",
+      "why": "设置 UI 判据：Base URL 输入必须更新全部六个 Weilai provider 的 baseUrl，不能只改第一组",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "        isWeilaiApiProviderId(provider.id) ? { ...provider, baseUrl } : provider,",
+          "to": "        provider.id === \"weilaiapi\" ? { ...provider, baseUrl } : provider,"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-settings-group.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 共享刷新只刷新第一个分组",
+      "why": "设置 UI 判据：共享刷新模型列表必须分别用每个已配置分组的 Key 拉取，不能只刷新第一组",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "    await Promise.all(targets.map((provider) => refreshProviderModels(provider.id)));",
+          "to": "    await refreshProviderModels(targets[0].id);"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-settings-group.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 Weilai GPT/Claude 又硬编码为仅文本",
+      "why": "Codem 与 DSH 插件同样需要声明 GPT/Codex/Claude 的 image 模态，否则实际有视觉能力的模型会被拒绝图片",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  return /^(?:gpt-|claude-|codex-)/i.test(id) ? [\"text\", \"image\"] : undefined;",
+          "to": "  return [\"text\"];"
+        }
+      ],
+      "tests": ["src/test/weilaiapi-provider.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

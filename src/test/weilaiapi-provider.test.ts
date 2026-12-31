@@ -53,7 +53,7 @@ describe("WEILAIAI 模型目录与设置", () => {
       "gpt-6-astra", "gpt-6-sol", "gpt-5.6-terra", "codex-auto-review",
     ]);
     const astra = WEILAIAPI_MODELS.find((m) => m.id === "gpt-6.3-astra")!;
-    expect(astra).toMatchObject({ name: "GPT-6.3 Astra", contextWindow: 1050000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true });
+    expect(astra).toMatchObject({ name: "GPT-6.3 Astra", contextWindow: 1050000, maxOutputTokens: 128000, supportsTools: true, supportsStreaming: true, inputModalities: ["text", "image"] });
     expect(WEILAIAPI_MODEL_METADATA.get("gpt-6.1-terra")?.efforts).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     expect(WEILAIAPI_MODEL_METADATA.get("gpt-5.4-mini")?.contextWindow).toBe(400000);
   });
@@ -207,7 +207,7 @@ describe("WEILAIAI 线上目录与请求", () => {
     });
     const fetched = await provider.fetchModelsFromServer();
     expect(fetched.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4-mini", "codex-auto-review"]);
-    expect(fetched.find((m) => m.id === "gpt-6.3-astra")).toMatchObject({ name: "GPT-6.3 Astra", contextWindow: 1050000, maxOutputTokens: 128000 });
+    expect(fetched.find((m) => m.id === "gpt-6.3-astra")).toMatchObject({ name: "GPT-6.3 Astra", contextWindow: 1050000, maxOutputTokens: 128000, inputModalities: ["text", "image"] });
     // Even a remote model outside the static fallback gets the official name/limits.
     expect(fetched.find((m) => m.id === "gpt-5.4-mini")).toMatchObject({ name: "GPT-5.4 Mini", contextWindow: 400000, maxOutputTokens: 128000 });
     expect((await provider.listModels()).map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4-mini", "codex-auto-review"]);
@@ -261,7 +261,7 @@ describe("WEILAIAI 线上目录与请求", () => {
     const fetched = await provider.fetchModelsFromServer();
     expect(fetched.map((m) => m.id)).toEqual(["claude-sonnet-5-6", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5"]);
     expect(fetched.find((m) => m.id === "claude-sonnet-5-6")).toMatchObject({
-      name: "Claude Sonnet 5.6", contextWindow: 1000000, maxOutputTokens: 128000,
+      name: "Claude Sonnet 5.6", contextWindow: 1000000, maxOutputTokens: 128000, inputModalities: ["text", "image"],
     });
     expect(fetched.find((m) => m.id === "claude-fable-5-2")).toMatchObject({ name: "Claude Fable 5.2", contextWindow: 1000000, maxOutputTokens: 128000 });
     expect((await provider.listModels()).some((m) => m.id === "claude-opus-5")).toBe(true);

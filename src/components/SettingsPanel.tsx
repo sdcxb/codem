@@ -57,6 +57,8 @@ import { RecoveryPanel } from "./RecoveryPanel";
 import { CorrectionModelConfig } from "./CorrectionModelConfig";
 import { PersonaManager } from "./PersonaManager";
 import { ComputerUseSettings } from "./ComputerUseSettings";
+import { WeilaiApiSettingsGroup } from "./WeilaiApiSettingsGroup";
+import { isWeilaiApiProviderId } from "../core/llm/weilaiapi-catalog";
 import { WechatSettings } from "./WechatSettings";
 import { RemoteAccessSettings } from "./RemoteAccessSettings";
 import { DeviceSyncSettings } from "./DeviceSyncSettings";
@@ -1173,6 +1175,34 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
     setRefreshingModels((prev) => ({ ...prev, [providerId]: false }));
   };
 
+  /** Weilai API 的六个分组共用一个配置窗格、一个 Base URL、一组刷新/保存动作。 */
+  const updateWeilaiSharedBaseUrl = (baseUrl: string) => {
+    dirtyLocalFields.current.add("providers");
+    setSettings((prev) => ({
+      ...prev,
+      providers: prev.providers.map((provider) =>
+        isWeilaiApiProviderId(provider.id) ? { ...provider, baseUrl } : provider,
+      ),
+    }));
+  };
+
+  const refreshWeilaiModels = async () => {
+    const targets = settings.providers.filter(
+      (provider) => isWeilaiApiProviderId(provider.id) && provider.apiKey.trim().length > 0,
+    );
+    if (targets.length === 0) {
+      setRefreshStatus((prev) => ({ ...prev, weilaiapi: "请先配置 API Key" }));
+      return;
+    }
+    await Promise.all(targets.map((provider) => refreshProviderModels(provider.id)));
+  };
+
+  const saveAndRefreshWeilaiModels = async () => {
+    const confirmed = await handleSave();
+    if (!confirmed) return;
+    await refreshWeilaiModels();
+  };
+
   const toggleShowKey = (id: string) => {
     setShowKeys((prev) => ({ ...prev, [id]: !prev[id] }));
   };
@@ -2203,7 +2233,27 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
 
           <div className="settings-section-title">{S.settings.apiConfig[lang]}</div>
 
-          {settings.providers.map((provider) => (
+          {settings.providers.map((provider) => {
+            if (isWeilaiApiProviderId(provider.id)) {
+              if (provider.id !== "weilaiapi") return null;
+              return (
+                <WeilaiApiSettingsGroup
+                  key="weilai-api-settings"
+                  providers={settings.providers.filter((item) => isWeilaiApiProviderId(item.id))}
+                  lang={lang}
+                  showKeys={showKeys}
+                  dynamicModels={dynamicModels}
+                  refreshingModels={refreshingModels}
+                  refreshStatus={refreshStatus}
+                  onUpdateApiKey={(id, apiKey) => updateProvider(id, { apiKey })}
+                  onToggleShowKey={toggleShowKey}
+                  onUpdateSharedBaseUrl={updateWeilaiSharedBaseUrl}
+                  onRefreshAll={refreshWeilaiModels}
+                  onSaveAndRefreshAll={saveAndRefreshWeilaiModels}
+                />
+              );
+            }
+            return (
             <div key={provider.id} className="provider-group">
               <div className="provider-header">
                 {provider.custom ? (
@@ -2438,7 +2488,8 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                 {S.settings.saveRefresh[lang]}
               </button>
             </div>
-          ))}
+            );
+          })}
 
           {/* 通用协议配置：添加自定义 OpenAI-compatible Provider（如 b.ai / 百川智能等） */}
           <div className="provider-group sp-group-dashed">

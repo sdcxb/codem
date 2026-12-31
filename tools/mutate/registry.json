@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "weilai-settings-pane": "Weilai API 在 Codem 设置页聚合为一个窗格（六个分组 Key 行、共用 Base URL / 刷新 / 保存），共享刷新遍历所有已配置分组；Codem 侧 GPT/Codex/Claude 声明图像输入而非硬编码仅文本",
     "event-retention-settings-ui": "事件归档设置入口、写后确认及分层设置当前项目路径的真实 DOM 行为",
     "storage-authority-concurrency-255": "会话删除走标准墓碑/中止流程、异步历史窗口采用 generation 所有权、事件归档先耐久追加再提交删除",
     "portable-node-find": "zvec portable Node 检测复用 core/portable-node 的唯一深度受限递归实现",
@@ -88,6 +89,7 @@
     "context-invariants-236": "第 236 波·不变量与 notes/memory：D3 自动 switch 不得调用 handoff_to_new_session；手动压缩 marker 拼 notes；混合检索语义权重。3 条变异（switch 调移交工具 / notes 置空 / 权重归零）"
   },
   "waves": [
+    "weilai-settings-pane",
     "event-retention-settings-ui",
     "storage-authority-concurrency-255",
     "portable-node-find",

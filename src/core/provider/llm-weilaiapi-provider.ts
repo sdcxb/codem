@@ -14,7 +14,7 @@
  */
 import type { Plugin } from '../cordis/src/index.ts'
 import { OpenAICompatibleProvider } from '../llm/provider'
-import { WEILAIAPI_CHANNELS, isWeilaiApiChatModel, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
+import { WEILAIAPI_CHANNELS, isWeilaiApiChatModel, weilaiapiInputModalities, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
 import { installWeilaiFetchShim } from '../llm/weilai-transport'
 
 /**
@@ -41,7 +41,7 @@ export class WeilaiApiProvider extends OpenAICompatibleProvider {
         maxOutputTokens: meta.maxOutputTokens,
         supportsTools: model.supportsTools ?? true,
         supportsStreaming: model.supportsStreaming ?? true,
-        inputModalities: ['text'] as Array<'text' | 'image'>,
+        ...(weilaiapiInputModalities(model.id) ? { inputModalities: weilaiapiInputModalities(model.id) } : {}),
       }
     })
     this.dynamicModels = decorated

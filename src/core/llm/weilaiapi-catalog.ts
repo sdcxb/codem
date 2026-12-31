@@ -116,7 +116,7 @@ export const WEILAIAPI_MODELS: ModelConfig[] = [
     maxOutputTokens: meta.maxOutputTokens,
     supportsTools: true,
     supportsStreaming: true,
-    inputModalities: ["text"] as Array<"text" | "image">,
+    ...(weilaiapiInputModalities(meta.id) ? { inputModalities: weilaiapiInputModalities(meta.id) } : {}),
   }];
 });
 
@@ -128,7 +128,7 @@ function modelConfigsFromMetadata(metadata: WeilaiApiModelMetadata[]): ModelConf
     maxOutputTokens: meta.maxOutputTokens,
     supportsTools: true,
     supportsStreaming: true,
-    inputModalities: ["text"] as Array<"text" | "image">,
+    ...(weilaiapiInputModalities(meta.id) ? { inputModalities: weilaiapiInputModalities(meta.id) } : {}),
   }));
 }
 
@@ -161,6 +161,15 @@ export const WEILAIAPI_CHANNELS: WeilaiApiProviderChannel[] = [
 
 export function isWeilaiApiProviderId(providerId: string): boolean {
   return providerId === "weilaiapi" || providerId.startsWith("weilaiapi-");
+}
+
+/**
+ * Modality declaration for known OpenAI GPT/Codex and Anthropic Claude
+ * families (verified with gpt-6.3-astra and claude-sonnet-5-6 on Weilai).
+ * Other families remain unknown instead of being falsely declared text-only.
+ */
+export function weilaiapiInputModalities(id: string): Array<"text" | "image"> | undefined {
+  return /^(?:gpt-|claude-|codex-)/i.test(id) ? ["text", "image"] : undefined;
 }
 
 /** Map a model family to the Weilai provider group that owns its key. */

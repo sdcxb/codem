@@ -21333,6 +21333,31 @@
     "color": "var(--accent)",
     "text-decoration": "none"
   },
+  "weilai-key-label": {
+    "color": "var(--text-secondary)",
+    "font-size": "var(--fs-sm)",
+    "font-weight": "500"
+  },
+  "weilai-key-list": {
+    "display": "flex",
+    "flex-direction": "column",
+    "gap": "var(--space-3)",
+    "margin-bottom": "var(--space-4)"
+  },
+  "weilai-key-row": {
+    "align-items": "center",
+    "display": "grid",
+    "gap": "var(--space-3)",
+    "grid-template-columns": "150px minmax(0, 1fr)"
+  },
+  "weilai-key-statuses": {
+    "color": "var(--text-muted)",
+    "display": "flex",
+    "flex-wrap": "wrap",
+    "font-size": "var(--fs-sm)",
+    "gap": "var(--space-2) var(--space-4)",
+    "margin-top": "var(--space-3)"
+  },
   "workbench": {
     "background": "var(--bg-secondary, #1a1a20)",
     "border": "1px solid var(--border-primary)",

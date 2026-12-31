@@ -5399,6 +5399,51 @@ background: var(--bg-secondary);
   font-size: var(--fs-md);
 }
 
+/* Weilai API: one pane, one shared Base URL / refresh / save; one key row per provider group. */
+.weilai-provider-group .sp-hint {
+  margin-bottom: var(--space-4);
+}
+
+.weilai-key-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.weilai-key-row {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.weilai-key-label {
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.weilai-key-row .api-key-input {
+  min-width: 0;
+}
+
+.weilai-key-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin-top: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+@media (max-width: 720px) {
+  .weilai-key-row {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+  }
+}
+
 /* ========== Mode Switch ========== */
 .settings-mode-switch {
   margin-bottom: var(--space-8);
