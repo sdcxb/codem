@@ -38,6 +38,25 @@ afterEach(() => {
 });
 
 describe("HWS-1 Host 使用传入的工作区（不是默认空目录）", () => {
+  it("workspace.read 与桌面网关一致：剥 BOM、按码点分页，末页和 EOF 不再截断", async () => {
+    const project = tempProject();
+    const content = "\ufeff甲🚀乙";
+    writeFileSync(join(project, "page.txt"), content);
+    expect(await readWorkspaceFile(project, "page.txt", 0, 2)).toMatchObject({
+      text: "甲🚀", size: Buffer.byteLength(content), encoding: "utf8", truncated: true,
+    });
+    expect(await readWorkspaceFile(project, "page.txt", 2, 1)).toMatchObject({ text: "乙", truncated: false });
+    expect(await readWorkspaceFile(project, "page.txt", 3, 1)).toMatchObject({ text: "", truncated: false });
+  });
+
+  it("workspace.read 非 UTF-8 的文件不应展示替换字符", async () => {
+    const project = tempProject();
+    writeFileSync(join(project, "bad.bin"), Buffer.from([65, 0xff]));
+    expect(await readWorkspaceFile(project, "bad.bin")).toMatchObject({
+      text: "", size: 2, encoding: "binary", truncated: false,
+    });
+  });
+
   it("workspace.list 列出项目的真实文件（目录在前）", async () => {
     const project = tempProject();
     const listing = await listWorkspaceDir(project, ".");

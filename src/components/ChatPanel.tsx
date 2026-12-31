@@ -178,8 +178,8 @@ interface ChatBlock {
   isTurnEnd: boolean;
   /** 本回合里有 assistant 回应（"任务完成"徽章的前提） */
   isTurnWithResponse: boolean;
-  /** 本回合末尾停在未验证提醒且没有回应 ⇒ 显示"待验证" */
-  turnHasUnverifiedNudge: boolean;
+  /** 只有引擎确认完成才报喜；缺少终态的旧记录不推断成功。 */
+  turnBadge: "completed" | "unverified" | null;
   /** 是不是整列最后一块（入场动画只给它） */
   isLatestBlock: boolean;
   /** 在 store 的**有界窗口**里的下标（分叉/重发/编辑用它；App 侧同口径） */
@@ -1002,23 +1002,22 @@ export function ChatPanel({ onSend, onCancel, onSendGuidance, onToggleSidebar, s
     prevLastMessageIdRef.current = lastId;
   }, [messages, isStreaming]);
 
-  // When streaming ends (task complete), scroll to the latest assistant answer
-  // so the user sees the conclusion immediately. The answer content is ABOVE the
-  // reasoning and tool calls in our layout, so we scroll the answer into view at
-  // the top of the viewport — not to the bottom of the message list.
-  const prevStreamingRef = useRef(false);
+  // 流式结束时锚定本轮页脚。切离正在运行的会话不是该会话结束。
+  const streamingSessionRef = useRef<string | null>(null);
   useEffect(() => {
-    const wasStreaming = prevStreamingRef.current;
-    prevStreamingRef.current = isSessionStreaming;
-if (wasStreaming && !isSessionStreaming) {
-      /* 合成提示音（默认关；设置 → 外观 里打开，判据 SOUND-*） */
-      playSoundCue("done");
-// Reset step tooltip lock when streaming ends
-setStepTooltipLocked(false);
+    const previous = streamingSessionRef.current;
+    streamingSessionRef.current = isSessionStreaming ? activeSessionId : null;
+    if (previous !== null && !isSessionStreaming) {
+      setStepTooltipLocked(false);
+      if (previous !== activeSessionId || windowAt !== "latest") return;
+      if (lastMessage?.role === "assistant" && lastMessage.metadata?.turnOutcome === "completed") {
+        playSoundCue("done");
+      }
       // Streaming just ended — scroll to the "task complete" badge so the user
       // sees the completion footer (产出物位置不固定，锚定到标签最稳定).
       // Use retry mechanism because React re-render + framer-motion animation
       // may delay the footer appearing in the DOM.
+      let timer: ReturnType<typeof setTimeout>;
       const scrollToFooter = (attempt: number) => {
         const container = messagesContainerRef.current;
         if (!container) return;
@@ -1029,15 +1028,16 @@ setStepTooltipLocked(false);
           lastFooter.scrollIntoView({ behavior: "smooth", block: "start" });
         } else if (attempt < 10) {
           // Retry: footer not yet rendered (animation delay), try again after 150ms
-          setTimeout(() => scrollToFooter(attempt + 1), 150);
+          timer = setTimeout(() => scrollToFooter(attempt + 1), 150);
         } else {
           // Final fallback: scroll to bottom
           messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
         }
       };
-      setTimeout(() => scrollToFooter(0), 150);
+      timer = setTimeout(() => scrollToFooter(0), 150);
+      return () => clearTimeout(timer);
     }
-  }, [isSessionStreaming]);
+  }, [activeSessionId, isSessionStreaming, windowAt, lastMessage?.id, lastMessage?.metadata?.turnOutcome]);
 
   // Reset initial load flag when session changes
   useEffect(() => {
@@ -1381,22 +1381,40 @@ setStepTooltipLocked(false);
      * 否则用户会看到第二次 Codem 思考，像同一问题跑了两轮。
      */
     const displayMessages: Message[] = [];
+    // 展示层会隐藏提醒及补答，但最终状态可能恰好写在那条补答上。
+    // 每个可见下标引用本轮事实，遇到真实用户消息才开新轮；无需在过滤后猜测终态。
+    type TurnFacts = { assistant?: Message; pendingNudge: boolean };
+    const turns: TurnFacts[] = [];
+    let turn: TurnFacts = { pendingNudge: false };
     let skipAssistantAfterNudge = false;
     for (const message of sourceMessages) {
+      if (message.role === "user" && !isMachineInjectedMessage(message)) {
+        turn = { pendingNudge: false };
+      }
       if (
         message.role === "user" &&
         isMachineInjectedMessage(message) &&
         /^(verify-nudge-|completion-nudges-)/.test(String(message.id))
       ) {
+        turn.pendingNudge = true;
         skipAssistantAfterNudge = true;
         continue;
       }
       if (skipAssistantAfterNudge && message.role === "assistant") {
+        // 收尾门的补答是机器隐藏行，但它携带真实 turnOutcome；不能因过滤而丢掉。
+        // 否则上一条可见 assistant 会被永久标成「待验证」，即使补答已 completed。
+        turn.assistant = message;
+        turn.pendingNudge = false;
         skipAssistantAfterNudge = false;
         continue;
       }
+      if (message.role === "assistant") {
+        turn.assistant = message;
+        turn.pendingNudge = false;
+      }
       skipAssistantAfterNudge = false;
       displayMessages.push(message);
+      turns.push(turn);
     }
     /**
      * 第 233 轮审计：先做**一次**后缀扫描，「i 之后还有没有 assistant」变成 O(1) 查询。
@@ -1455,32 +1473,12 @@ setStepTooltipLocked(false);
         /* 轮次边界必须排除机器注入的提醒（SYSINJ-5）：提醒不算"新的用户回合" */
         isTurnEnd = true;
       }
-      // 本回合末尾若停在机器提醒（verify-nudge / completion-nudges）且后面没有 assistant 回应，
-      // 就不能显示“任务完成”。
-      let turnHasUnverifiedNudge = false;
-      for (let i = effectiveIdx + 1; i < displayMessages.length; i++) {
-        const nextMsg = displayMessages[i];
-        if (nextMsg.role === "user" && !isMachineInjectedMessage(nextMsg)) break;
-        if (nextMsg.role === "assistant") {
-          turnHasUnverifiedNudge = false;
-          continue;
-        }
-        if (
-          nextMsg.role === "user" &&
-          isMachineInjectedMessage(nextMsg) &&
-          /^(verify-nudge-|completion-nudges-)/.test(String(nextMsg.id))
-        ) {
-          turnHasUnverifiedNudge = true;
-        }
-      }
-      // 本回合有没有 assistant 回应（往回找到本回合的 user 起点）
-      let isTurnWithResponse = false;
-      if (isTurnEnd) {
-        for (let j = effectiveIdx; j >= 0; j--) {
-          if (displayMessages[j].role === "user" && !isMachineInjectedMessage(displayMessages[j])) break;
-          if (displayMessages[j].role === "assistant") { isTurnWithResponse = true; break; }
-        }
-      }
+      const { assistant, pendingNudge } = turns[effectiveIdx] ?? { assistant: undefined, pendingNudge: false };
+      const isTurnWithResponse = isTurnEnd && !!assistant;
+      const outcome = assistant?.metadata?.turnOutcome;
+      const turnBadge = outcome === "completed" ? "completed"
+        : assistant?.metadata?.turnStatus?.code === "DOCUMENT_SYNC_UNVERIFIED" || (pendingNudge && !outcome)
+          ? "unverified" : null;
       return {
         msg: entry.msg,
         origIndex: entry.origIndex,
@@ -1489,7 +1487,7 @@ setStepTooltipLocked(false);
         isLatestMessage,
         isTurnEnd,
         isTurnWithResponse,
-        turnHasUnverifiedNudge,
+        turnBadge,
         // 入场动画只给整列最后一块：滚动加载时全列跑 framer-motion 会一次创建大量动画帧
         isLatestBlock: effectiveIdx === displayMessages.length - 1,
         // 分叉/重发/编辑的下标必须是**store 窗口**下标（App 侧同口径）
@@ -1506,7 +1504,7 @@ setStepTooltipLocked(false);
       isLatestMessage,
       isTurnEnd,
       isTurnWithResponse,
-      turnHasUnverifiedNudge,
+      turnBadge,
       isLatestBlock,
     } = block;
     const modelIdx = block.storeIndex;
@@ -1561,23 +1559,23 @@ setStepTooltipLocked(false);
             canEdit={editable}
           />
         )}
-        {/* 对标 HTML：turn foot 只放元信息，不放“任务完成”徽章。
-            未验证是状态线的语义，放在 footer 上方，避免把未完成说成完成。 */}
-        {isTurnEnd && isTurnWithResponse && !isSessionStreaming && turnHasUnverifiedNudge && (
+        {isTurnEnd && isTurnWithResponse && !isSessionStreaming && turnBadge === "unverified" && (
           <div className="qa-turn-status-line is-warning">
             <AlertTriangle className="icon-sm" />
-            <span>{lang === "zh" ? "待验证 · 最后一步后没有运行验证" : "Needs verification · no run after the last edit"}</span>
+            <span>{lang === "zh" ? "待验证 · 本轮仍有事项未核实" : "Needs verification · this turn has outstanding checks"}</span>
           </div>
         )}
-        {/* Task complete badge — rendered when turn has ended with assistant response. */}
+        {/* 失败、中断和旧记录仍可分叉或重新生成，不显示成功徽章。 */}
         {isTurnEnd && isTurnWithResponse && !isSessionStreaming && (
           <div className="qa-turn-footer">
-            <span className={`task-complete-badge${turnHasUnverifiedNudge ? " is-warning" : ""}`}>
-              {turnHasUnverifiedNudge ? <AlertTriangle className="icon-sm" /> : <Check size={16} />}
-              {turnHasUnverifiedNudge
-                ? (lang === "zh" ? "待验证" : "Needs verification")
-                : (lang === "zh" ? "任务完成" : "Done")}
-            </span>
+            {turnBadge && (
+              <span className={`task-complete-badge${turnBadge === "unverified" ? " is-warning" : ""}`}>
+                {turnBadge === "unverified" ? <AlertTriangle className="icon-sm" /> : <Check size={16} />}
+                {turnBadge === "unverified"
+                  ? (lang === "zh" ? "待验证" : "Needs verification")
+                  : (lang === "zh" ? "任务完成" : "Done")}
+              </span>
+            )}
             {onFork && modelIdx >= 0 && (
               <Tooltip>
                 <TooltipTrigger asChild>

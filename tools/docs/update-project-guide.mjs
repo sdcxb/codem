@@ -26,12 +26,11 @@ if (mode === "write") {
   console.log(`[docs] version=${facts.version} testFiles=${facts.testFiles} coreDirs=${facts.coreDirs} sqliteTables=${facts.sqliteTables} tauriCommandAnnotations=${facts.tauriCommandAnnotations}`);
   console.log("");
   console.log("仍需手动更新（发版前必须做）：");
-  console.log("  1. docs/project-guide/README.md —— 版本 / 发布日期 / HEAD / 测试基线 / 文档清单");
-  console.log("  2. docs/project-guide/00-AGENT-HANDBOOK.md —— 基线表（版本 / 发布 / 测试）");
-  console.log("  3. docs/project-guide/01-PRODUCT-OVERVIEW.md —— 版本 / 规模 / 版本历程（如需要）");
-  console.log("  4. docs/project-guide/09-CURRENT-STATE.md —— §1 版本与发布、§3 测试基线、§5 未完成项、§7 文档债");
-  console.log("  5. CHANGELOG.md —— 面向用户的版本段");
-  console.log("  6. docs/PROJECT-GUIDE.md —— 版本历史表（VERSION-4 判据守着）");
+  console.log("  1. 当前入口头部基线 —— AGENTS、NEW-SESSION-START、project-guide 的 README/00–09/11/12/20");
+  console.log("  2. 受本版变更影响的功能、架构、配置与调用链正文");
+  console.log("  3. docs/project-guide/09-CURRENT-STATE.md —— 版本、实测结果、未完成项和证据边界");
+  console.log("  4. CHANGELOG.md 与 docs/PROJECT-GUIDE.md 版本历史表（发布时）");
+  console.log("  5. 文件职责目录由 docs:sync 的下一步自动更新，摘要变化需核对源码职责");
   console.log("");
   console.log("完成后跑：npm run audit:docs");
   process.exit(0);

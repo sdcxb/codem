@@ -101,6 +101,34 @@ async function runLoadMore(sessionId: string, count?: number): Promise<void> {
 }
 
 describe("LM：翻页的「读不到」与「没有更多」必须分开", () => {
+  it.each(["delay", "success", "error"])("LM-6: A 的迟到回调不得清除 B 自己的翻页锁（%s）", async (phase) => {
+    await loadSession(SESSION_A);
+    const mod = await import("../core/storage/message");
+    const original = mod.listMessagesPage;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(mod, "listMessagesPage").mockImplementation(async (id, opts) => {
+      if (id === SESSION_A && opts?.beforeId) {
+        await gate;
+        if (phase === "error") throw new Error("old IPC failed");
+      }
+      return original(SESSION_A, opts);
+    });
+    vi.useFakeTimers();
+    const app = useAppStore.getState();
+    const old = app.loadMoreMessages(SESSION_A);
+    await vi.advanceTimersByTimeAsync(phase === "delay" ? 100 : 310);
+    await loadSession(SESSION_B);
+    const next = app.loadMoreMessages(SESSION_B);
+    release();
+    await vi.advanceTimersByTimeAsync(210);
+    await old;
+    expect(useAppStore.getState().isLoadingMore).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    await next;
+    expect(useAppStore.getState().isLoadingMore).toBe(false);
+  });
+
   it("LM-0: 首屏只取尾部 50 条，且**不调用**整会话 listMessages", async () => {
     const msgMod = await import("../core/storage/message");
     const fullRead = vi.spyOn(msgMod, "listMessages");

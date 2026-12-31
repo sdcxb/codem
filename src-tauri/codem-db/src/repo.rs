@@ -795,6 +795,33 @@ pub fn events_prune_older_than(engine: &Engine, p: &Value) -> DbResult<Value> {
 /// - 按 `seq` 升序取一批（`limit` 夹在 1..=1000），返回后由调用方写盘；
 /// - 删除与查询在**同一事务**里，返回的行就是实际被删的行。
 pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
+    // 仅兼容旧调用方；当前维护不能用这条先删后返回的命令。
+    engine.write_tx(|tx| archive_batch(tx, p, ArchiveMode::Legacy))
+}
+
+pub fn events_archive_prepare(engine: &Engine, p: &Value) -> DbResult<Value> {
+    engine.with_conn(|conn| archive_batch(conn, p, ArchiveMode::Prepare))
+}
+
+pub fn events_archive_commit(engine: &Engine, p: &Value) -> DbResult<Value> {
+    let rows = p.get("archived_rows").and_then(Value::as_array)
+        .ok_or_else(|| DbError::missing("archived_rows（已同步落盘的行数组）"))?;
+        if rows.len() > limit_of(p)?.clamp(1, 1000) as usize {
+            return Err(DbError::invalid("archived_rows", "归档确认不能超过批次上限"));
+    }
+    engine.write_tx(|tx| archive_batch(tx, p, ArchiveMode::Commit(rows)))
+}
+
+enum ArchiveMode<'a> {
+    Legacy,
+    Prepare,
+    Commit(&'a [Value]),
+}
+
+/// 三条命令共用筛选规则。确认时限定到预读的最后一个 seq，不能删掉随后追加的旧时间戳事件。
+/// 只在同一个写事务内重新读取、逐字段对齐后才删除；磁盘 I/O 不占用数据库锁。
+fn archive_batch(tx: &rusqlite::Connection, p: &Value, mode: ArchiveMode<'_>) -> DbResult<Value> {
+    const ARCHIVE_PAGE_BYTES: usize = 16 * 1024 * 1024;
     let session_id = req_text(p, "session_id")?;
     let before_ts = req_i64(p, "before_ts")?;
     let limit = limit_of(p)?.clamp(1, 1000) as i64;
@@ -809,7 +836,7 @@ pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
         })
         .unwrap_or_default();
 
-    engine.write_tx(|tx| {
+    {
         let mut sql = String::from(
             "SELECT seq, event_type, payload, timestamp FROM session_events \
              WHERE session_id = ?1 AND timestamp < ?2 AND event_type <> 'session_meta'",
@@ -826,6 +853,12 @@ pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
             }
             sql.push_str(&format!(" AND event_type NOT IN ({})", marks.join(",")));
         }
+        if let ArchiveMode::Commit(rows) = &mode {
+            let last = rows.last().and_then(|row| row["seq"].as_i64())
+                .ok_or_else(|| DbError::invalid("archived_rows.seq", "缺少批次末尾序号"))?;
+            vals.push(SqlValue::Integer(last));
+            sql.push_str(&format!(" AND seq <= ?{}", vals.len()));
+        }
         vals.push(SqlValue::Integer(limit));
         sql.push_str(&format!(" ORDER BY seq ASC LIMIT ?{}", vals.len()));
 
@@ -841,8 +874,22 @@ pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
             })
             .map_err(DbError::from)?;
         let mut collected = Vec::new();
+        let mut selected_bytes = 0usize;
         for row in mapped {
-            collected.push(row.map_err(DbError::from)?);
+            let row = row.map_err(DbError::from)?;
+            // Budget the actual JSON wire representation (including escaping), plus
+            // the IPC envelope reserve. Payload length alone undercounts quotes/control chars.
+            let wire_row = json!({"seq":row.0,"type":row.1,"payload":row.2,"timestamp":row.3});
+            let row_bytes = serde_json::to_vec(&wire_row).map_err(|e| DbError::other(e.to_string()))?.len()
+                .saturating_add(128);
+            if selected_bytes.saturating_add(row_bytes) > ARCHIVE_PAGE_BYTES {
+                if collected.is_empty() {
+                    return Err(DbError::invalid("archive page", "首条事件超过 16 MiB 归档页预算；事件保留在索引中"));
+                }
+                break;
+            }
+            selected_bytes += row_bytes;
+            collected.push(row);
         }
         drop(stmt);
         if collected.is_empty() {
@@ -850,6 +897,19 @@ pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
         }
 
         let seqs: Vec<i64> = collected.iter().map(|r| r.0).collect();
+        let rows: Vec<Value> = collected
+            .into_iter()
+            .map(|(seq, ty, payload, ts)| {
+                json!({ "seq": seq, "type": ty, "payload": payload, "timestamp": ts })
+            })
+            .collect();
+        match mode {
+            ArchiveMode::Prepare => return Ok(json!({ "removed": 0, "rows": rows })),
+            ArchiveMode::Commit(archived) if archived != rows.as_slice() => {
+                return Err(DbError::new(ErrorCode::Busy, "归档批次已变化，本次不删除任何事件"));
+            }
+            _ => {}
+        }
         let mut delete_sql =
             String::from("DELETE FROM session_events WHERE session_id = ?1 AND seq IN (");
         let mut dvals: Vec<SqlValue> = vec![SqlValue::Text(session_id.clone())];
@@ -864,14 +924,14 @@ pub fn events_archive_before(engine: &Engine, p: &Value) -> DbResult<Value> {
             .execute(&delete_sql, params_from_iter(dvals.iter()))
             .map_err(DbError::from)?;
 
-        let rows: Vec<Value> = collected
-            .into_iter()
-            .map(|(seq, ty, payload, ts)| {
-                json!({ "seq": seq, "type": ty, "payload": payload, "timestamp": ts })
-            })
-            .collect();
+        if removed != rows.len() {
+            return Err(DbError::new(ErrorCode::Busy, "归档删除数量不一致，已回滚"));
+        }
+        if matches!(mode, ArchiveMode::Commit(_)) {
+            return Ok(json!({ "removed": removed }));
+        }
         Ok(json!({ "removed": removed, "rows": rows }))
-    })
+    }
 }
 
 /// ???????? 233 ?????? B???????????

@@ -51,8 +51,8 @@ type PortableNodePhase = "downloading" | "extracting";
 
 type PortableNodePhaseCb = (phase: PortableNodePhase, message: string) => void;
 
-/** 递归查找 `node.exe`（深度限制，避免在巨大目录里翻到底）—— 只在本模块内部用 */
-async function findPortableNode(dir: string, depth = 0): Promise<string | null> {
+/** 递归查找 portable Node；同一份实现供安装器与 zvec 状态/导入路径复用。 */
+export async function findPortableNode(dir: string, depth = 0): Promise<string | null> {
   if (depth > 5) return null;
   let entries: Array<{ name: string; path: string; isDirectory: boolean }> = [];
   try {

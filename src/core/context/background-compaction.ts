@@ -24,10 +24,10 @@ import type { TokenUsage } from "../llm/types";
 export const BACKGROUND_COMPACTION_DELAY_MS = 1_500;
 
 /** 软水位比自动压缩阈值提前多少（按可用预算比例）。 */
-export const BACKGROUND_COMPACTION_LEAD_RATIO = 0.05;
+const BACKGROUND_COMPACTION_LEAD_RATIO = 0.05;
 
 /** 软水位下限：压缩阈值被调到极低时，不要退化成「每轮都压」。 */
-export const BACKGROUND_COMPACTION_MIN_SOFT_RATIO = 0.2;
+const BACKGROUND_COMPACTION_MIN_SOFT_RATIO = 0.2;
 
 export interface BackgroundCompactionGate {
   /** 自动压缩总开关（`enableCompaction`）。 */

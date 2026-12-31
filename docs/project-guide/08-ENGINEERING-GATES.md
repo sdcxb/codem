@@ -1,6 +1,6 @@
 # 08 · 工程质量、门禁、构建发布与改造配方
 
-> 基线：1.16.331 ｜ 2026-10-26
+> 基线：1.18.37 ｜ 2026-12-31，命令按当前 package scripts 核对；本轮执行结果见 09。
 > 这是“怎么证明改对了、怎么发出去”的文档。命令以 Windows PowerShell 为准；所有脚本相对仓库根 `C:\mimo-gui`。
 
 ---
@@ -44,7 +44,7 @@
 npm run dev                 # Vite 前端（浏览器调试；没有 Tauri IPC）
 npm run tauri:dev           # 完整桌面开发（Vite + Tauri）
 npx tsc --noEmit            # 类型检查（必须 0 错误）
-npx vitest run              # 全量（约 2.6 分钟；当前 786 文件 / 8791 用例）
+npx vitest run              # 全量，当前结果见 09-CURRENT-STATE.md
 npx vitest run src/test/<某个>.test.ts   # 单跑
 npm run test:e2e            # vitest.e2e.config.ts
 npm run test:snapshot       # vitest.snapshot.config.ts
@@ -90,13 +90,9 @@ node tools\maintenance\clean-orphan-test-browsers.mjs   # 清测试遗留 Edge
 | Rust 存储契约 | `src-tauri/codem-db/tests/*.rs` | `wire-fixtures.json` 金样本；`WIRE-0` 检查最近是否真跑过 |
 | 快照 / E2E | `vitest.snapshot.config.ts` / `vitest.e2e.config.ts` | 少量 |
 
-### 2.2 当前基线（2026-10-29 实测）
+### 2.2 验证基线
 
-```text
-Test Files  774 passed (774)
-Tests       8774 passed | 17 skipped (8791)
-Duration    157.55s
-```
+最近发布记录为 1076 文件 / 10934 用例，其中 10916 通过、18 跳过。本轮审计的实际结果、失败诊断与新增回归统一记录在 `09-CURRENT-STATE.md`，从完整命令输出核对退出码。
 
 > 2026-10-26 记录过两条失败（未跟踪游戏文档带 BOM / 两份 `MONOPOLY-*PLAN*` 缺历史横幅），
 > 2026-10-29 已随未跟踪内容清理而消失 —— **不是产品代码修复**。纪律不变：
@@ -125,8 +121,8 @@ Duration    157.55s
 |---|---|---|
 | 类型 | `npx tsc --noEmit` | 0 错误 |
 | 文档新鲜度 | `npm run audit:docs` | 版本/必读文档/BOM/索引/章节；版本变了文档没跟上会红 |
-| 全量测试 | `npx vitest run` | 8774 通过 / 17 跳过 / 0 失败 |
-| 上报点分诊 | `node tools/audit/scan-report-sites.mjs --check` | 278 = 278（三数相等：扫描/登记/缓存） |
+| 全量测试 | `npx vitest run` | 无失败、无未处理错误，数量见 09 |
+| 上报点分诊 | `node tools/audit/scan-report-sites.mjs --check` | 扫描/登记/缓存三数相等 |
 | 变异产物 | `node tools/mutate/check-artifacts.mjs` | 65+ 波、`restored=true`、未过期 |
 | 未使用导出 | `node tools/audit/knip-gate.mjs` | 不增长（历史基线 exports 49 / types 21 / entry 20，以脚本为准） |
 | 重复代码 | `npx jscpd` | 不高于基线（历史约 171 clones） |
@@ -187,7 +183,7 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "dummy"
 node node_modules\@tauri-apps\cli\tauri.js build
 ```
 
-- 退出码 **1 是预期的**（stderr 有 warning）；以产物为准；
+- 退出码非零时检查完整输出与本轮生成产物，核实构建、签名和包校验结果；warning 本身不足以证明构建成功；
 - 产物：`src-tauri\target\release\bundle\nsis\Codem_<版本>_x64-setup.exe`（+ `.sig`）；
 - MSI 同目录。
 
@@ -207,7 +203,7 @@ node tools\release\verify-update-manifest.mjs --remote # 比对 GitHub 上的 sh
 
 ```powershell
 gh release create vX.Y.Z --title "Codem vX.Y.Z" --notes-file <说明文件>
-# 上传 5 个资产：nsis exe + sig、msi + sig、latest.json
+# 上传 7 个资产：nsis exe + sig、msi + sig、latest.json、两个预览 APK
 gh release edit vX.Y.Z --latest
 node tools\release\verify-update-manifest.mjs --remote
 ```

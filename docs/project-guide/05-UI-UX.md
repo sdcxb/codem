@@ -1,8 +1,11 @@
 # 05 · UI/UX：外壳、导航、对话区、设计系统
 
-> 基线：1.17.0（待发布）｜ 2026-11-03（原 2026-10-26，本轮更新远程入口与行数）
-> 代码坐标：`src/App.tsx`（6432 行，外壳/视图状态）、`src/styles.css`（21507 行，令牌/默认皮肤）、`src/components/*`、`src/core/theme/*`、`src/core/ui/*`。
+> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；运行/测试证据见 `09-CURRENT-STATE.md`）
+
+设置→高级→事件归档提供启用和保留天数，复用维护模块同一配置读写并等待落盘确认。当前项目路径在高级→分层设置显示，本轮纠正了表达式优先级导致的未选择误报。
+> 代码坐标：`src/App.tsx`、`src/main.tsx`、`src/styles.css`、`src/styles/*`、`src/components/*`、`src/core/theme/*`、`src/core/ui/*`、`packages/ui/src/ui.css`。
 > 设计口径：`docs/UI-DESIGN-SYSTEM.md`（877 行，历史较全但部分计数过时）、`docs/ui-spec.md`（4 KB，当前令牌/交互常数唯一口径）。
+> 本轮 UI 状态隔离、选择时序与设置保存修复及验证分层见 [`TECHNICAL-DEBT-AUDIT.md`](TECHNICAL-DEBT-AUDIT.md)；别据组件接线推断最终集成已验。
 
 ---
 
@@ -13,7 +16,7 @@
 | 主窗 | `index.html` | `src/main.tsx` | 完整 SPA；1200×800，最小 800×600，`decorations:false`、`transparent:true` |
 | 宠物窗 | `pet.html` | `src/pet-main.tsx` | 独立轻量 bundle：React + `PetWindowApp` + `pet-window.css`；透明/无边框/置顶/不入任务栏 |
 
-主窗启动顺序：`main.tsx` 先应用外观镜像 → 探测 `native_material`（≤400ms）→ `AppErrorBoundary` → `App`。材质探测失败就保持不透明，不会出现“透明但没有材质”的空窗。
+主窗初始最大化。`main.tsx` 先应用外观镜像及 `applyUiLayer()`，再由 `startWithMaterialHint` 协调首帧和异步材质探测；不再阻塞等待 400ms。`AppErrorBoundary` 包住 `App`，`BootSplash` 可显示内容库迁移进度。
 
 ---
 
@@ -21,11 +24,11 @@
 
 | 皮肤 | 判定 | 布局 | 样式 | 主题 |
 |---|---|---|---|---|
-| **default** | 非 hub/dream | `App.tsx` 内直接拼 Sidebar + `.main-area` + RightSidebar | `styles.css` | 跟随 `codem-theme`：light / dark |
+| **default** | 非 hub/dream | `App.tsx`、`workspace/WorkspaceFrame.tsx`、主区及右栏 | `styles.css` + v2 覆盖层，亮色另见 `light-refresh.css` | 跟随 `codem-theme`：light / dark |
 | **hub** | `skin === "hub"` | `HubLayout`：TopNavbar + 三栏（sidebar / main / right） | `skin-hub.css`（深色科技 + 橙 `#ff6b00`） | 强制 dark |
 | **dream** | `skin === "dream"` | `DreamLayout`：背景图层 + 叠加 + 装饰 + children；右栏另挂 | `skin-dream.css`（浅色梦幻 + `--dream-c*` 调色板） | 按背景图色板 `isDark` 自适应 |
 
-共用外壳：
+三种皮肤共用 `WorkspaceMainColumn`，由 `WorkspaceFrame` 分别应用布局包裹；`App.tsx` 构造共用侧栏和右栏。共用外壳：
 
 ```text
 TooltipProvider
@@ -87,7 +90,8 @@ TooltipProvider
 
 ### 4.3 右侧栏 / 抽屉
 
-- `RightSidebar`：只剩 **Files**（文件树 + 预览/编辑）与 **Browser**（内嵌网页）；宽 360–620 可拖，折叠成 36px 细轨。
+- `RightSidebar`：**改动 / 文件 / 子代理 / 浏览器**。拖动范围 300–800px；初始宽度按视口选 360 或 400px，持久化值优先，折叠为 24px 细轨。
+- `FileEditor` 预览替换文件树，长路径放在悬停提示中；放大可铺满应用窗口，Esc 关闭并还原焦点；HTML 工具条可用默认浏览器打开。
 - `PanelSidebar`：浮动抽屉（portal），页签 **Git / 文件 / 变更 / 工作台 / 任务 / CI-CD**（后两者按插件启用条件）；
 - 位置读 `--chat-body-top/bottom`（兜底 48/140），宽 520（`--panel-sidebar-width`）。
 
@@ -96,7 +100,9 @@ TooltipProvider
 8 个 Tab：`overview / delegation / subagents / automation / issues / board / teams / inbox`。
 看板、子智能体、概览会自动加宽；旧 id `squads → teams`、`library → board` 自动归一。
 
-### 4.5 设置：23 个分区
+### 4.5 设置：24 个分区
+
+按 `SettingsPanel.tsx` 的 `activeTab`、分组导航和实际渲染分支核对。下表为索引，不是屏幕顺序。技能、MCP、插件管理是 `Sidebar` → `App` 独立管理器，不是额外设置分区。
 
 | # | 分区 | 主要内容 |
 |---:|---|---|
@@ -113,16 +119,23 @@ TooltipProvider
 | 11 | Ollama | 本地模型地址/模型 |
 | 12 | 工具 tools | 工具启停、终端设置 |
 | 13 | 人设 persona | 人设卡/激活 |
-| 14 | 电脑操作 computer | 读屏/鼠标键盘 |
+| 14 | 电脑操作 computer | 禁用、只读、手动批准、自动；手动模式通过 `/computer` 切换会话批准 |
 | 15 | 微信 wechat | ClawBot 登录/开关 |
-| 16 | 连接手机 phone | 桌面远程网关（启动/停止、一次性配对码、已配对设备数）/ AA 登录 |
+| 16 | 连接手机 phone | 桌面远程网关（自启、启停、配对码、设备列表、单台撤销）/ AA 登录 |
 | 17 | 代码图谱 codegraph | CodeGraph 开关/启动器 |
 | 18 | 宠物 pet | 宠物安装/大小/位置/气泡 |
-| 19 | 用量统计 usage | token/成本/今日/会话 |
+| 19 | 用量统计 usage | token/成本、价格、限额及服务商/模型每日预算 |
 | 20 | 性能 performance | DB/内存/耗时指标 |
 | 21 | 记忆体检 memory-checkup | 相似重复/归属失效/迁移回退 |
 | 22 | 高级 advanced | 智能体/心跳/重试/提示词/分层设置/纠偏/恢复/缓存统计 |
 | 23 | 帮助 help | 快捷键/教程/关于/版本 |
+| 24 | 设备同步 device-sync | 客户端配对、项目范围、自动/立即同步、可选记忆与冲突统计；默认关闭 |
+
+**易混入口**：
+
+- 设置 → 通用：Weilai API 的首张卡 `weilaiapi` 对应 OpenAI，其余分别是 Anthropic、DeepSeek、Kimi、智谱 GLM、MiniMax；各自填写 Key、刷新目录。模型选择器合并显示，不代表 Key 通用。Our Free Model 已移除。
+- 设置 → 电脑操作控制模式；`dsh-cua` 是随包 MCP 服务，不要求先安装 DSH。`cua_run_code` 在禁用/只读模式不可执行；手动模式需会话批准。`cua_get_api_reference` 和 `cua_reset` 不走该代码执行闸门。
+- 设置 → 连接手机提供本机桌面网关，手机看到电脑数据；设备同步是另一台电脑作为客户端向网关同步，不是手机本地模式。Flutter `mobile/lib/features/hosts/local_host_sheet.dart` 才是手机本机配置入口；本地工作区、模型与凭据在手机端管理。
 
 - 结构：`settings-overlay` > `settings-panel`（`role=dialog`）；侧栏 `useRovingFocus`（方向键移动），内容列 `useEdgeFade`（边缘渐隐）。
 - 标题栏内嵌搜索框：输入即过滤分区，命中跳转。
@@ -141,18 +154,18 @@ chat-panel
 │  ├─ 会话标题下拉（≤15 条）
 │  ├─ jobs-badge 槽
 │  ├─ 模型选择器 + 推理强度
-│  ├─ 五个视图开关：推理 / 智能体 / 快照 / 上下文 / 轨迹
+│  ├─ HeaderViewActions：完整历史 / 推理 / 智能体 / 快照 / 上下文 / 轨迹
 │  └─ 侧边面板 + 连接点
-├─ 搜索弹窗 / 断连横幅 / WaterLevelBanner
+├─ 搜索弹窗 / 断连横幅 / WaterLevelBanner（仅通知模式，默认不弹）
 ├─ chat-body
 │  ├─ messages-container（消息流）
 │  │  ├─ 消息（user/assistant/system/机器注入/reasoning/tool/error/stats/turn/plan）
 │  │  ├─ 回合末「任务完成」+ fork / regenerate
 │  │  ├─ 步进胶囊 + 执行计划 tooltip
 │  │  └─ 引导栏（运行中追加）
-│  ├─ 消息导航轨 / 到底指示 / 滚动条标记
-│  └─ workbench-split-pane（当前不可达）
-└─ InputArea + 多个 floating-overlay-panel（上下文/轨迹/智能体/快照/侧会话）
+│  ├─ VirtualChatList / 消息导航轨 / 到底指示 / 滚动条标记
+│  └─ SegmentDivider / FullHistoryPanel（分段与完整历史）
+└─ GoalModeBar / ContinueBar / InputArea + 上下文、轨迹等浮层
 ```
 
 ### 5.2 消息类型
@@ -168,6 +181,8 @@ chat-panel
 | turn | 最大 token / 重试倒计时 / 错误 |
 | plan | `PlanApprovalCard`（exit_plan_mode；批准 = 真切 default） |
 | 机器注入 | 居中的“系统说明”，无用户头像/编辑入口；轮次边界、总览、滚动条都不把它当用户提问 |
+
+**历史与终态**：主对话持有有界窗口，导航轨以 `turnOutline` 覆盖未加载的历史轮次，点击经 `jumpToTurn` 加载目标附近消息，`returnToLatest` 回到最新；完整历史另有分页面板。压缩检查点只裁剪模型视图，不删除聊天原文，也不再弹自动压缩横幅。回合结束时 `MessageBubble` 按 `present` 结果挂 `TurnDeliverables`，可打开预览或定位文件。`metadata.turnOutcome` 为 completed 或缺失时隐藏普通继续条，暂停目标的继续入口是 `GoalModeBar`。
 
 **工具卡细节**：
 
@@ -207,7 +222,7 @@ input-wrapper
 
 ---
 
-## 7. 设计系统（令牌唯一来源：`src/styles.css` `:root` 与主题档）
+## 7. 设计系统（基础令牌、主题与覆盖层）
 
 ### 7.1 核心令牌
 
@@ -233,13 +248,13 @@ input-wrapper
 
 | 维度 | default | hub | dream |
 |---|---|---|---|
-| 基调 | 浅色暖中性；深色可选 | 深色科技 + 橙 | 浅色梦幻 + 背景图 |
-| 强调 | `#6555e0` 紫 | `#ff6b00` 橙 | `--dream-accent` 注入 |
+| 基调 | 亮色 v5 墨白画廊；深色可选 | 深色科技 + 橙 | 浅色梦幻 + 背景图 |
+| 强调 | 亮色主操作近黑、选中底中性，古铜用于当前项/焦点 | `#ff6b00` 橙 | `--dream-accent` 注入 |
 | 明暗 | 用户可选 | 强制 dark | 按色板自适应 |
 | 背景 | 光斑场景层 | `--backdrop-blob-*` 覆盖 | 背景图/视频 + 三 blob |
 | 覆盖 | 宿主令牌 | 宿主 + `hub-*` 私有 | 宿主 + `--dream-c*` 编号调色板 |
 
-**已知缺口**：dream 皮肤没有定义 `--success/--warning/--error/--info/--dropdown-bg/--text-on-accent`，状态色与浮层底实际沿用基础 light/dark 档（`skin-dream.css` 0 处定义）。这是“皮肤覆盖不全”的真实风险，不是文档问题。
+`skin-dream.css` 已在亮、暗分支定义 `--success/--warning/--error/--info/--dropdown-bg/--text-on-accent`。问题排查要看 CSS 级联及运行时调色板，不要沿用早期「六个变量缺失」结论。
 
 ### 7.3 外观档与原生材质
 
@@ -261,11 +276,11 @@ input-wrapper
 | 项 | 现状 |
 |---|---|
 | 快捷键 | 全局表 `app-shortcuts.ts`；输入框内默认不抢键；close 不接管 |
-| 焦点 | `:focus-visible` 333 处；一规则三态（hover/focus/expanded）；高对比焦点环 3px |
+| 焦点 | `:focus-visible`；一规则三态（hover/focus/expanded）；高对比焦点环 |
 | Roving focus | 纯函数回绕/Home-End/步长 5/RTL 镜像；**只接入设置侧栏一处** |
-| 浮层关闭 | `useDismissableLayer` 22 个非测试文件 |
+| 浮层关闭 | `useDismissableLayer` 管理最上层弹窗和焦点恢复 |
 | 可访问名 | 设置关闭、皮肤卡 `aria-pressed`、设置页签 `aria-current`、排序 `menuitemradio`、标题栏图标按钮均有 `aria-label` |
-| 对话框 | 26 个对话框补 `role=dialog`/`alertdialog` + `aria-modal` + 可访问名；扫描量 ≥20 防空集 |
+| 对话框 | 检查 `role=dialog`/`alertdialog` + `aria-modal` + 可访问名；历史覆盖量不代表新弹窗已接入 |
 | 播报 | `aria-live` 少数；`StatusBanner` error assertive，其余 polite；流式正文故意不加 |
 | RTL | 只实现 roving 的 rtl 参数，全仓无 `dir="rtl"` ⇒ **未接入** |
 | 真渲染探针 | 无头 Edge 测弹窗几何/标签墙行数/窄容器/主题首帧；夹具在 `src/test/fixtures/*-probe.html` |
@@ -273,10 +288,13 @@ input-wrapper
 
 ---
 
-## 9. 最近的重要 UI 变化（1–2 个月）
+## 9. 重要 UI 变化（历史节点）
 
 | 日期 | 变化 |
 |---|---|
+| 1.18.36 | Weilai API 六组 Key；随包 DSH CUA 接入，复用电脑操作设置；移除旧免费模型 |
+| 1.18.34–35 | 墨白画廊亮色、右栏预览全屏、HTML 浏览器打开与宠物悬停气泡样式 |
+| 1.18.27–33 | 完整会话导航、迁移进度、交付卡与后台无感压缩 |
 | 2026-10-23 | 侧栏项目名完整显示；操作按钮收进溢出菜单；修 BOM 与 CSS 快照 |
 | 2026-10-18 | UI 工艺 P2 七项：边缘渐隐 / Diff 双视图 / 共享元素转场 / UI 文档与目录 / roving focus / 合成提示音 / 动效棘轮 |
 | 2026-10-18 | 运行中追加可见 + 附件到模型；窄容器 `@container`；流式滚动图钉 |
@@ -292,13 +310,13 @@ input-wrapper
 
 ## 10. UI 风险与“看起来有、其实没有”
 
-1. **单文件巨型化**：`styles.css` 21547 行 / 671 KB、`App.tsx` 6251、`SettingsPanel` 3989。改 CSS 前先跑 `node tools/ui-audit/css-contract.mjs`。
-2. **双基础样式表 + 加载顺序**：`main.tsx` 顺序为 `styles.css → skin-hub → skin-dream → notebook → codem-ui → task-center`；`codem-ui` 在皮肤之后加载，同特异度可覆盖皮肤。
-3. **皮肤靠 `!important`**：skin-dream 105 处、skin-hub 24 处、codem-ui 29 处；级联难推理。
-4. **dream 缺 6 个语义令牌**（见 §7.2）。
-5. **`ChatPanel.showWorkbench` 不可达**：只有 `setShowWorkbench(false)`，从未置 true ⇒ 分屏 Workbench 永不出现。
-6. **`SpaceSwitcher` 孤儿**：组件完整但侧栏无挂载点 ⇒ 当前没有“工作空间切换”UI。
-7. **设置分区口径**：代码是 **23** 个（`SettingsPanel.tsx:646`），旧文档说 22；`automation` 已是占位。
+1. **单文件职责多**：改 CSS 前先跑 `node tools/ui-audit/css-contract.mjs`。
+2. **加载顺序**：`main.tsx` 静态导入 `styles.css → core/theme/unslop-tokens.css → packages/ui/src/ui.css → skin-hub → skin-dream → codem-ui → unslop-v2 → light-refresh`；同特异度以后加载者为准。
+3. **覆盖范围**：`core/theme/ui-layer.ts` 默认 `data-ui=v2`；`?ui=v1` 仅本次回退，持久档由 `codem-ui-layer` 控制。
+4. **宠物窗样式独立**：`pet-main.tsx` 不继承主窗的完整样式链，悬停气泡、字号和层级需单独检查。
+5. **工作台**：`ChatPanel.showWorkbench` 已删除，查抽屉 `PanelSidebar` 的 `Workbench`。
+6. **侧栏**：`SpaceSwitcher` 已移除；不要把残留注释当成挂载点。
+7. **设置分区**：以分组导航及渲染分支为准；`automation` 是引导而不是第二套任务管理。
 8. **内联样式未清零**：侧栏未读徽章、项目更多菜单 `backdropFilter: blur(20px)`、抽屉几何、TitleBar opacity ⇒ 不随皮肤/主题切换。
 9. **视觉回归资产在仓库外**：`.preview-shot/` 被 gitignore；干净 clone 上无法复跑像素 diff/CDP 取证。
 10. **文档陈旧**：`UI-DESIGN-SYSTEM.md` 至少 3 处计数（1.4 万行、22 分区）与现状不符；以本文件 + `ui-spec.md` 为准。

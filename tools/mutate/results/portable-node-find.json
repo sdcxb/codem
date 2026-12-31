@@ -1,0 +1,35 @@
+{
+  "wave": "portable-node-find",
+  "description": "zvec 与 portable-node 复用唯一的深度受限 node.exe 查找实现",
+  "runAt": "2026-12-31T07:49:58.251Z",
+  "specFingerprint": "00d494ef3335bcaad62ed2ec1bac9229f45e504b",
+  "files": [
+    "src/core/zvec-grep/service.ts"
+  ],
+  "tests": [
+    "src/test/portable-node.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 zvec 脱离共享 portable node 查找器",
+      "why": "PN-FIND-1：共享行为判据必须覆盖被复用实现；恢复私有递归查找实现应当被引用拓扑判据捕获",
+      "patches": [
+        {
+          "file": "src/core/zvec-grep/service.ts",
+          "from": "import { findPortableNode, installPortableNode } from \"../portable-node\";",
+          "to": "import { installPortableNode } from \"../portable-node\";"
+        }
+      ],
+      "tests": [
+        "src/test/portable-node.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2323
+    }
+  ]
+}

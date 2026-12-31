@@ -108,7 +108,13 @@ function capOldestWindow(items: Message[], limit: number): { items: Message[]; r
   return { items: items.slice(0, limit), released: items.length - limit };
 }
 
-export function FullHistoryPanel({ open, sessionId, onClose }: FullHistoryPanelProps) {
+export function FullHistoryPanel(props: FullHistoryPanelProps) {
+  // 时间线、计数和分页锁属于同一次会话打开。只在 effect 里清空会晚一拍：
+  // 同一轮的检查点投影会先拿新 sessionId 和旧 timeline 写入错误的会话。
+  return props.open ? <SessionHistory key={props.sessionId} {...props} /> : null;
+}
+
+function SessionHistory({ open, sessionId, onClose }: FullHistoryPanelProps) {
   const [timeline, setTimeline] = useState<Message[]>([]);
   const [modelMessages, setModelMessages] = useState<Message[]>([]);
   const [totals, setTotals] = useState<{ timeline: number | null; model: number | null }>({

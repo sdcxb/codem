@@ -209,7 +209,7 @@ const STRUCTURED_CODES: Record<string, { code: string; actionability: StorageFai
 };
 
 /** 默认通知窗口：同一 fingerprint 的可操作失败 10 分钟内最多提示一次 */
-export const DEFAULT_NOTIFY_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_NOTIFY_WINDOW_MS = 10 * 60 * 1000;
 
 /** 合并刷新的延迟（毫秒）。同一窗口内的重复只写 1 行聚合。 */
 const FLUSH_DELAY_MS = 400;
@@ -313,11 +313,6 @@ export function setQuietStorageLogContext(next: Partial<QuietStorageContext>): v
 export function clearQuietStorageLogContext(): void {
   context = {};
   resetFileSinkState();
-}
-
-/** 当前上下文（诊断/测试用） */
-export function getQuietStorageLogContext(): QuietStorageContext {
-  return { ...context };
 }
 
 /** 根据上下文拼日志路径（同步部分；拿不到 appData 返回 null） */
@@ -834,12 +829,6 @@ export function getQuietStorageFailures(): QuietStorageFailureRecord[] {
   return [...aggregates.values()].map((r) => ({ ...r })).sort((a, b) => b.count - a.count);
 }
 
-/** 某个 fingerprint 的聚合（测试/诊断） */
-export function getQuietStorageFailure(fingerprint: string): QuietStorageFailureRecord | undefined {
-  const r = aggregates.get(fingerprint);
-  return r ? { ...r } : undefined;
-}
-
 /** 已落盘行数（测试用：验证"100 次同一错误只写 1 行"） */
 export function getQuietStorageLogLineCount(): number {
   return linesWritten;
@@ -898,9 +887,4 @@ export function configureQuietStoragePolicyForTest(opts: {
   if (opts.now) nowFn = opts.now;
   if (typeof opts.notifyWindowMs === "number") notifyWindowMs = opts.notifyWindowMs;
   if (typeof opts.maxLogLines === "number") maxLogLines = opts.maxLogLines;
-}
-
-/** 当前通知窗口（诊断用） */
-export function getQuietStorageNotifyWindowMs(): number {
-  return notifyWindowMs;
 }

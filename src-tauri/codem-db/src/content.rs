@@ -1044,18 +1044,19 @@ impl ContentEngine {
             None => String::new(),
         };
         let select_sql = format!(
-            "SELECT {cols}, rowid FROM \"{}\" WHERE rowid > ?1{filter_clause} ORDER BY rowid ASC LIMIT ?2",
+            "SELECT {cols}, rowid FROM \"{}\" WHERE rowid >= ?1{filter_clause} ORDER BY rowid ASC LIMIT ?2",
             spec.name
         );
 
-        let mut after_rowid: i64 = 0;
+        // SQLite 的 rowid 覆盖整个有符号 64 位区间。用闭下界保留最小值，也保留索引 seek。
+        let mut first_rowid = i64::MIN;
         loop {
             // 读一页（只持有主库锁）
             let page: Vec<(i64, Vec<SqlValue>)> = main.with_conn(|conn| {
                 let mut stmt = conn.prepare(&select_sql).map_err(DbError::from)?;
                 let ncols = spec.columns.len();
                 let rows = stmt
-                    .query_map(params![after_rowid, PAGE], |r| {
+                    .query_map(params![first_rowid, PAGE], |r| {
                         let mut vals: Vec<SqlValue> = Vec::with_capacity(ncols);
                         for i in 0..ncols {
                             vals.push(r.get::<_, SqlValue>(i)?);
@@ -1087,7 +1088,8 @@ impl ContentEngine {
             self.progress
                 .copied
                 .fetch_add(page.len() as i64, Ordering::AcqRel);
-            after_rowid = last;
+            let Some(next) = last.checked_add(1) else { return Ok(()) };
+            first_rowid = next;
         }
     }
 }

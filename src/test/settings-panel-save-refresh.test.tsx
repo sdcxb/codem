@@ -235,6 +235,37 @@ describe("provider 卡片「保存并刷新模型」= 真保存 + 真刷新（�
     ).toBe(true);
   });
 
+  it("SAVE-DELETE：删除自定义供应商不把并发更新的模型、来源和已清空的输出上限覆盖回去", async () => {
+    seedSettings();
+    const custom = { id: "custom-test", custom: true, name: "测试", apiKey: "", baseUrl: "https://example.invalid" };
+    const initial = { ...getSettingJSON(SETTINGS_KEY, {}), provider: "deepseek", maxTokens: 4096, providers: [...storedProviders(), custom] };
+    setSettingJSON(SETTINGS_KEY, initial);
+    setSettingJSON("codem-dynamic-models", { "custom-test": [{ id: "x" }] });
+    render(<SettingsPanel onClose={() => {}} />);
+    const fresh = { ...initial, provider: "openai", model: "gpt-4o", maxTokens: undefined };
+    setSettingJSON(SETTINGS_KEY, fresh);
+    await act(async () => { fireEvent.click(screen.getByTitle("删除此 Provider")); });
+    await waitFor(() => expect(getSettingJSON("codem-dynamic-models", {})).not.toHaveProperty("custom-test"));
+    expect(storedProviders().some(p => p.id === custom.id)).toBe(false);
+    expect(getSettingJSON(SETTINGS_KEY, {})).toMatchObject({ model: fresh.model, provider: fresh.provider });
+    expect(getSettingJSON(SETTINGS_KEY, {})).not.toHaveProperty("maxTokens");
+  });
+
+  it("SAVE-DELETE-FAIL：保存未确认要提示原因，不得提前清除该供应商模型缓存", async () => {
+    seedSettings();
+    const custom = { id: "custom-test", custom: true, name: "测试", apiKey: "", baseUrl: "https://example.invalid" };
+    setSettingJSON(SETTINGS_KEY, { ...getSettingJSON(SETTINGS_KEY, {}), providers: [...storedProviders(), custom] });
+    setSettingJSON("codem-dynamic-models", { "custom-test": [{ id: "x" }] });
+    render(<SettingsPanel onClose={() => {}} />);
+    const port = (await import("../core/storage/port")).getStoragePort();
+    setStoragePort(null);
+    try {
+      await act(async () => { fireEvent.click(screen.getByTitle("删除此 Provider")); });
+      expect(screen.queryByText(/未确认保存/)).toBeTruthy();
+    } finally { setStoragePort(port); }
+    expect(getSettingJSON("codem-dynamic-models", {})).toHaveProperty("custom-test");
+  });
+
   it("MAX-OUT-1：最大输出 Tokens 默认留空；填写后保存落库，清空恢复“不限制”", async () => {
     seedSettings();
     render(createElement(SettingsPanel, { onClose: () => {} }));

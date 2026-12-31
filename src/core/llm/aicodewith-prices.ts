@@ -14,8 +14,6 @@
  */
 import type { ModelCost } from "./cost-tracker";
 
-export const AICODEWITH_PRICES_AS_OF = "2026-12-16";
-
 type PriceRow = {
   modelId: string;
   inputPerM: number;

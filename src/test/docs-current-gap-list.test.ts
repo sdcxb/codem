@@ -9,14 +9,14 @@
  * 而且 `PROJECT-GUIDE.md` 的文档索引当时还写着 `TODO.md`"✅ 最新 / 了解当前待办" ——
  * 于是"缺口清单"变成了谣言来源，任何人照着它干活都会做无用功。
  *
- * 处置：**只保留一份**当前清单 `docs/GAP-LIST.md`，其余计划/缺口类文档一律加
- * 「历史文档（不再维护）」横幅并指回它。
+ * 当前状态位于 docs/project-guide/09-CURRENT-STATE.md。历史计划仍经 GAP-LIST 账本
+ * 导航，该账本首屏必须明确历史状态并链接当前状态，避免把原始旧结论当成当前事实。
  *
  * ## 判据
  *
  * | 编号 | 判据 |
  * | --- | --- |
- * | DOCS-1 | `docs/GAP-LIST.md` 必须存在，且写清"这是唯一清单"与"未关闭项"两件事 |
+ * | DOCS-1 | 历史账本保留未关闭项和核对依据，首屏必须链接当前状态 |
  * | DOCS-2 | 文件名匹配 `GAP\|PLAN\|ROADMAP\|TODO\|STATUS\|TRIAGE\|UNIMPLEMENTED\|REMEDIATION\|DEFERRED` 的 `docs/*.md` **必须**带横幅（白名单：`GAP-LIST.md`） |
  * | DOCS-3 | 横幅必须**指回** `GAP-LIST.md`（只有一句"历史文档"而没有出口 = 读者还是不知道该看哪） |
  * | DOCS-4 | `PROJECT-GUIDE.md` 的文档索引**不许**再把 `TODO.md` 说成"当前待办/最新"，且必须指向 `GAP-LIST.md` |
@@ -50,11 +50,14 @@ function staleDocs(): string[] {
     .sort();
 }
 
-describe("当前缺口清单只有一份（第 72 轮审计）", () => {
-  it("DOCS-1: `docs/GAP-LIST.md` 存在，并写明『唯一清单』与『未关闭项』", () => {
+describe("历史缺口账本能导航到当前状态", () => {
+  it("DOCS-1: 历史账本首屏链接当前状态，并保留核对证据", () => {
     expect(fs.existsSync(GAP_LIST), "当前清单必须存在 —— 否则所有历史文档又都像「当前」了").toBe(true);
     const text = fs.readFileSync(GAP_LIST, "utf8");
-    expect(text, "必须说清自己是唯一清单").toContain("唯一一份");
+    const header = text.split(/\r?\n/).slice(0, 12).join("\n");
+    expect(header).toContain(BANNER_MARK);
+    expect(header).toMatch(/\]\(project-guide\/09-CURRENT-STATE\.md\)/);
+    expect(fs.existsSync(path.join(DOCS, "project-guide/09-CURRENT-STATE.md"))).toBe(true);
     expect(text, "必须有『未关闭』一节（否则读者不知道还差什么）").toContain("未关闭");
     expect(text, "必须说明怎么核对（不能只有结论）").toContain("怎么核对的");
   });

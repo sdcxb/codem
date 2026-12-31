@@ -64,4 +64,15 @@ describe("CUSTPROV 自定义 Provider 保存", () => {
     expect(SRC).toContain('setSettingJSON("codem-settings", buildSavePayload(panel));');
     expect(SRC).toContain("setLang(panel.language);");
   });
+
+  it("CUSTPROV-5: 删除自定义 Provider 也必须走确认保存链，不能裸写覆盖并发设置", () => {
+    const start = SRC.indexOf("const removeCustomProvider = ");
+    expect(start, "removeCustomProvider 应当存在").toBeGreaterThan(0);
+    const end = SRC.indexOf("\n  };", start);
+    const body = SRC.slice(start, end + 4);
+    expect(body, "删除必须等待规范保存确认").toMatch(/async[^(]*\([^)]*\).*\{[\s\S]*await handleSave\(newSettings\)/);
+    expect(body, "保存失败时不能继续清理缓存并假装删除成功").toContain("if (!confirmed) return;");
+    expect(body, "删除不能再裸写 codem-settings，避免覆盖面板打开后的并发更新").not.toContain('setSettingJSON("codem-settings"');
+    expect(body.indexOf("codem-dynamic-models")).toBeGreaterThan(body.indexOf("if (!confirmed) return;"));
+  });
 });

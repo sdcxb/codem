@@ -16,7 +16,7 @@
 
 import type { ContentBlock, LLMMessage } from "./types";
 
-export const REQUEST_IMAGE_BUDGET = Object.freeze({
+const REQUEST_IMAGE_BUDGET = Object.freeze({
   maxImages: 50,
   /** Aggregate base64 payload, matching the safe order of the observed 413 limit. */
   maxBase64Bytes: 20 * 1024 * 1024,

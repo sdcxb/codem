@@ -14,6 +14,11 @@ import { join } from "node:path";
 import { ChatPanel } from "../components/ChatPanel";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { useAppStore, type Message } from "../store";
+import { buildTurnFinalize } from "../core/ui/loop-stream-state";
+import { describeTurnOutcome } from "../core/llm/turn-outcome";
+import { playSoundCue } from "../core/ui/sound-cues";
+
+vi.mock("../core/ui/sound-cues", () => ({ playSoundCue: vi.fn() }));
 
 vi.mock("../core/storage/context-history", () => ({
   readContextHistoryPage: vi.fn(async () => ({
@@ -45,8 +50,8 @@ function makeMessages(count: number, startIndex = 0, startTs = 1_000): Message[]
   return list;
 }
 
-function renderPanel() {
-  return render(
+function panel(sessionId = SESSION, onRegenerate?: (index: number) => void) {
+  return (
     <TooltipProvider>
       <ChatPanel
         onSend={() => undefined}
@@ -55,10 +60,16 @@ function renderPanel() {
         connected
         model="m"
         onModelChange={() => undefined}
-        sessionId={SESSION}
+        sessionId={sessionId}
+        currentSessionId={sessionId}
+        onRegenerate={onRegenerate}
       />
     </TooltipProvider>,
   );
+}
+
+function renderPanel() {
+  return render(panel());
 }
 
 /** 让滚动监听器的 rAF / 布局 effect 都跑完 */
@@ -93,6 +104,8 @@ beforeEach(() => {
     historyTotal: null,
     historyWindowTruncated: false,
     isStreaming: false,
+    activeSessions: new Set(),
+    windowAt: "latest",
     scrollPosition: "scrolled-up",
     displayMode: "unified",
   });
@@ -109,6 +122,73 @@ afterEach(() => {
     messagesReadUnavailable: false,
     historyWindowTruncated: false,
     historyTotal: null,
+  });
+});
+
+describe("CPW：ChatPanel 回合完成状态", () => {
+  // 走与 App 收尾完全相同的两个出口：助手结构化终态 + 可选系统通知。
+  function turn(result?: unknown): Message[] {
+    const messages = makeMessages(2);
+    const { update } = buildTurnFinalize({ assistantMsgId: messages[1].id, lastEvent: { type: "end", result }, generatedFiles: [], lang: "zh" });
+    Object.assign(messages[1], update);
+    const notice = describeTurnOutcome(result).notice;
+    if (notice) messages.push({ id: "loop-outcome-1", role: "system", status: "error", content: notice, timestamp: 1002 });
+    return messages;
+  }
+
+  it.each([
+    ["failed", { type: "error", error: "model failed" }],
+    ["aborted", { type: "aborted" }],
+    ["overflow", { type: "overflow" }],
+    ["stopped", { type: "stop", reason: "plan_stale" }],
+    ["regression", { type: "stop", reason: "completed", regressionRedTests: ["red.test.ts"] }],
+    ["unverified", { type: "stop", reason: "completed", documentSyncUnverified: { changed: ["guide.md"] } }],
+    ["legacy", undefined],
+  ] as const)("CPW-9：%s 不许报任务完成，保留重新生成操作", (kind, result) => {
+    useAppStore.setState({ messages: turn(result), loadedSessionId: SESSION });
+    const onRegenerate = vi.fn();
+    const { container } = render(panel(SESSION, onRegenerate));
+    const footer = container.querySelector(".qa-turn-footer")!;
+    expect(footer.textContent).not.toContain("任务完成");
+    if (kind === "unverified") expect(container.querySelector(".qa-turn-status-line")?.textContent).toContain("待验证");
+    if (kind === "legacy") expect(screen.queryByTestId("continue-bar")).toBeNull();
+    fireEvent.click(footer.querySelector("button")!);
+    expect(onRegenerate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["verify-nudge-", "completion-nudges-"])("CPW-10：%s 未回应时待验证，隐藏补答的真实终态生效，不串下一轮", (prefix) => {
+    const done = { type: "stop", reason: "completed" };
+    const pending: Message[] = [...turn(), { id: prefix + "1", role: "user", content: "隐藏提示", timestamp: 1002, status: "done" }];
+    const next = turn(done).map(m => ({ ...m, id: `next-${m.id}`, timestamp: m.timestamp + 100 }));
+    useAppStore.setState({ messages: [...pending, ...next], loadedSessionId: SESSION });
+    const { container } = renderPanel();
+    const badges = () => [...container.querySelectorAll(".qa-turn-footer")].map(el => el.textContent);
+    expect(badges()).toEqual(["待验证", "任务完成"]);
+    const reply = (result: unknown) => ({ ...turn(result)[1], id: prefix + "answer", timestamp: 1003, content: "隐藏补答" });
+    act(() => useAppStore.setState({ messages: [...pending, reply({ type: "aborted" }), ...next] }));
+    expect(badges()).toEqual(["", "任务完成"]);
+    act(() => useAppStore.setState({ messages: [...pending, reply(done), ...next] }));
+    expect(badges()).toEqual(["任务完成", "任务完成"]);
+    expect(container.textContent).not.toContain("隐藏提示");
+    expect(container.textContent).not.toContain("隐藏补答");
+  });
+
+  it("CPW-11：切离运行中会话或中止不播完成音，同会话正常完成只播一次", () => {
+    const done = turn({ type: "stop", reason: "completed" });
+    vi.mocked(playSoundCue).mockClear();
+    useAppStore.setState({ messages: turn(), loadedSessionId: SESSION, activeSessions: new Set([SESSION]) });
+    const { rerender } = renderPanel();
+    act(() => {
+      useAppStore.setState({ messages: done, loadedSessionId: "another" });
+      rerender(panel("another"));
+    });
+    expect(playSoundCue).not.toHaveBeenCalled();
+    act(() => useAppStore.setState({ activeSessions: new Set(["another"]) }));
+    act(() => useAppStore.setState({ messages: turn({ type: "aborted" }), activeSessions: new Set() }));
+    expect(playSoundCue).not.toHaveBeenCalled();
+    act(() => useAppStore.setState({ activeSessions: new Set(["another"]) }));
+    act(() => useAppStore.setState({ messages: done, activeSessions: new Set() }));
+    expect(playSoundCue).toHaveBeenCalledExactlyOnceWith("done");
   });
 });
 

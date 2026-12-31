@@ -16,7 +16,7 @@ import {
   parseNodeVersion,
   type ZvecPaths,
 } from "./runtime";
-import { exists, executeCommand, listDirectory, deleteDirectoryPermanent, readFile, writeFile } from "../file-api";
+import { exists, executeCommand, deleteDirectoryPermanent, readFile, writeFile } from "../file-api";
 import {
   ZVEC_MCP_SERVER,
   ZVEC_PACK_URL,
@@ -28,7 +28,7 @@ import {
 } from "./types";
 import { getSettingJSON } from "../storage/settings";
 // 第 202 波：便携版 Node 的下载/回退只有一份实现（插件也用同一份）
-import { installPortableNode } from "../portable-node";
+import { findPortableNode, installPortableNode } from "../portable-node";
 
 // ========== 内部工具 ==========
 
@@ -49,26 +49,6 @@ async function detectSystemNode(): Promise<{ ok: boolean; version: [number, numb
   } catch {
     return { ok: false, version: null };
   }
-}
-
-/** 递归查找 portable node.exe（深度限制） */
-async function findPortableNode(dir: string, depth = 0): Promise<string | null> {
-  if (depth > 5) return null;
-  let entries: Array<{ name: string; path: string; isDirectory: boolean }> = [];
-  try {
-    entries = await listDirectory(dir);
-  } catch {
-    return null;
-  }
-  for (const e of entries) {
-    if (!e.isDirectory) {
-      if (e.name.toLowerCase() === "node.exe") return e.path;
-      continue;
-    }
-    const found = await findPortableNode(e.path, depth + 1);
-    if (found) return found;
-  }
-  return null;
 }
 
 /** 运行 zg CLI（PowerShell 引号安全） */

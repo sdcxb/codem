@@ -781,6 +781,12 @@ describe("SQL：一次性写丢失必须可见（QF-3）", () => {
    */
   it("SQL-34：quiet-log 抑制类扫描（src/**/*.ts(x)）—— 写路径只许 WRITE_LOST / 真排队 DEFERRED / 白名单", () => {
     const hits = scanQuietWriteSentinels();
+    // 变异只重新解析被替换的文件；用全仓结果中一个确有命中的文件校验两条路径逐项等价。
+    const control = "src/core/storage/maintenance.ts";
+    const controlAbs = join(__dirname, "..", "..", control);
+    const expected = hits.filter((h) => h.file === control);
+    expect(expected.length).toBeGreaterThan(0);
+    expect(scanQuietWriteSentinels(new Map([[controlAbs, readFileSync(controlAbs, "utf8")]]))).toEqual(expected);
     const allowlist = JSON.parse(
       readFileSync(join(__dirname, "..", "..", "tools", "audit", "storage-quiet-log-allowlist.json"), "utf8"),
     ) as {
@@ -1203,12 +1209,12 @@ function structuredStorageCode(
  * 为什么只扫 report 调用的消息：抑制只发生在 `reportFailure` 内部（`isStorageFailureScope`），
  * 一个从不被上报的 `new Error(...)` 再像写丢失也不会被静默。显式 throw 的哨兵由第 1 条守着。
  *
- * @param overrides 测试用：绝对路径 → 替换后的源码（变异自证时不必写盘）
+ * @param overrides 变异自证只解析指定文件（绝对路径 → 源码），不传时仍完整扫描生产目录。
  */
 function scanQuietWriteSentinels(overrides?: ReadonlyMap<string, string>): QuietSentinelHit[] {
   const root = join(__dirname, "..");
   const hits: QuietSentinelHit[] = [];
-  for (const abs of productionSources(root)) {
+  for (const abs of overrides?.keys() ?? productionSources(root)) {
     const text = overrides?.get(abs) ?? readFileSync(abs, "utf8");
     // 便宜的前置过滤：一个关键词都没有就不可能命中抑制类（中英词表都覆盖，
     // 否则 `new Error("write lost / queued / storage unavailable")` 这类英文消息会被漏扫）

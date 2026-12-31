@@ -274,6 +274,31 @@ fn migration_preserves_every_column_and_is_idempotent() {
     assert!(health["migrated_at"].as_i64().unwrap() > 0);
 }
 
+#[test]
+fn migration_copies_full_signed_rowid_range_across_pages() {
+    let dir = tmpdir();
+    let engine = open_split(&dir);
+    seed_session(&engine, "s", "历史会话");
+    // SQLite 允许显式写入非正 rowid；首页没有游标，不能拿 0 或 i64::MIN 当排他下界。
+    engine.with_conn(|conn| {
+        conn.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(-498) UNION ALL SELECT n+1 FROM seq WHERE n<2) \
+             INSERT INTO messages(rowid,id,session_id,role,content,timestamp) \
+             SELECT n,'m'||n,'s','user','body'||n,n+500 FROM seq; \
+             INSERT INTO messages(rowid,id,session_id,role,content,timestamp) VALUES \
+             (-9223372036854775808,'min','s','user','first',1), \
+             (9223372036854775807,'max','s','user','last',999);",
+        ).map_err(DbError::from)
+    }).unwrap();
+    activate(&engine);
+    assert_eq!(content_counts(&engine), (503, 0, 0));
+    for (id, body) in [("min", "first"), ("m0", "body0"), ("max", "last")] {
+        let row = call(&engine, "messages.get", json!({"id": id}));
+        assert_eq!(row["item"]["content"], json!(body), "{row}");
+    }
+    assert_eq!(migrate(&engine)["skipped"], json!(true));
+}
+
 // ========== 3. 迁移失败：回滚、标记不写、主库不动 ==========
 
 #[test]

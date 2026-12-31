@@ -1,0 +1,83 @@
+{
+  "description": "Host 取消/启动失败返回语义与共享工作区文本分页行为",
+  "mutations": [
+    {
+      "id": "MUT-1 执行中取消误标成超时",
+      "why": "BASH-5：取消必须是 cancelled=true、timedOut=false，不能混淆用户取消和超时",
+      "patches": [
+        {
+          "file": "packages/host/src/bash-run.ts",
+          "from": "      cancelled = true;",
+          "to": "      timedOut = true;"
+        }
+      ],
+      "tests": ["src/test/host-bash-run.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 无退出码启动失败伪装为成功",
+      "why": "BASH-2：spawn error 的 exitCode=null 不是退出码 0，必须返回 isError=true",
+      "patches": [
+        {
+          "file": "packages/host/src/bash-run.ts",
+          "from": "isError: timedOut || cancelled || code === null || code !== 0,",
+          "to": "isError: timedOut || cancelled || (code ?? 0) !== 0,"
+        }
+      ],
+      "tests": ["src/test/host-bash-run.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 审批期间取消后仍 spawn",
+      "why": "BASH-5：审批等待期间 AbortSignal 已触发时必须在进程创建前结束",
+      "patches": [
+        {
+          "file": "packages/host/src/bash-run.ts",
+          "from": "  if (opts.signal?.aborted) return notStarted;\n  if (!decision.allowed) {",
+          "to": "  if (!decision.allowed) {"
+        }
+      ],
+      "tests": ["src/test/host-bash-run.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 预览分页重新按 UTF16 偏移",
+      "why": "HWS-1：Host 与桌面协议用 Unicode 码点分页；emoji 必须作为一个字符，不可在 surrogate pair 中间切分",
+      "patches": [
+        {
+          "file": "packages/host/src/workspace.ts",
+          "from": "    to += ch.length;",
+          "to": "    to += 1;"
+        }
+      ],
+      "tests": ["src/test/host-shared-workspace.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-5 预览未剥除 BOM",
+      "why": "HWS-1：桌面网关和 Host 预览的 offset=0 都要剥 UTF-8 BOM，不能把 BOM 当用户文本字符",
+      "patches": [
+        {
+          "file": "packages/host/src/workspace.ts",
+          "from": "    text = new TextDecoder(\"utf-8\", { fatal: true }).decode(buf);",
+          "to": "    text = new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true }).decode(buf);"
+        }
+      ],
+      "tests": ["src/test/host-shared-workspace.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-6 启动清理绕过耐久归档直接调用旧 prune",
+      "why": "EA-6：若启动任务直接调用 storage.prune_old_events，事件就会在 append+commit 归档运行前被删，磁盘失败也无法恢复；兼容 wrapper 可继续存在但启动必须不调用",
+      "patches": [
+        {
+          "file": "src-tauri/src/lib.rs",
+          "from": "            // session_events 只允许经渲染层 event-archive 的 prepare → sync append → commit 清理。\n            // 启动时不能直接调用 prune_all：那会在归档维护运行前删除不可重建事件。",
+          "to": "            storage::prune_old_events(&state, 5000, 0);"
+        }
+      ],
+      "tests": ["src/test/event-archive.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

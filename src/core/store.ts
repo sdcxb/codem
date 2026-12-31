@@ -136,18 +136,45 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
      * 单次删除超过 50 行必须显式 `confirm_bulk`。用户点"删除项目"并在确认框里确认，
      * 就是明确的破坏性意图 —— 这里如实传达（与大项目一起失效的会是"删不掉"这个假象）。
      */
-    try { ProjectStorage.deleteProject(projectId, { confirmBulk: true }); } catch (e) { reportPersistFailure("store.deleteProject", e); }
-    /*
-     * 删项目的会话：**显式表达"我在做批量删除"**。
-     *
-     * 第 32 轮加了批量删除闸门（`confirm_bulk`）：受保护表上单次删除超过 50 行
-     * 必须显式确认 —— 因为事故形态正是"删 2 个会话却级联带走 821 条消息"，
-     * 规模不体现在调用参数里。用户点"删除项目"是明确的破坏性意图，
-     * 这里如实传达该意图（否则删一个大项目会被闸门拦下，看起来像"删不掉"）。
-     */
+    // Grouped reader has a distinct unavailable result; never treat a failed read as an
+    // empty cascade. Include the current in-memory list as protection against stale snapshots.
+    const visible = SessionStorage.listSessionsGroupedByProject();
+    if (visible === null) {
+      reportActionFailure("store.deleteProject.read", new Error("会话清单不可读，项目未删除"), "未能读取项目会话清单，可稍后重试删除");
+      return;
+    }
+    // SessionStorage's directory API intentionally omits internal child sessions.
+    // The store owns the complete current session set, including those hidden rows;
+    // use the grouped durable projection plus internal in-memory rows.
+    const visibleSessions = visible.get(projectId) ?? [];
+    const sessions = [...new Map([
+      ...visibleSessions,
+      ...get().sessions.filter((s) => s.projectId === projectId),
+    ].map((s) => [s.id, s])).values()];
+    const knownSessionIds = new Set(sessions.map((session) => session.id));
+    const childRows = SessionStorage.listAllSessionsForProject(projectId);
+    if (childRows === null) {
+      reportActionFailure("store.deleteProject.read", new Error("内部会话清单不可读，项目未删除"), "未能读取内部任务会话，可稍后重试删除");
+      return;
+    }
+    for (const child of childRows) if (!knownSessionIds.has(child.id)) sessions.push(child);
+    // Cancel before writing tombstones: no active loop can race a later delete.
+    for (const session of sessions) {
+      abortSessionLoop(session.id);
+      markSessionDeleted(session.id);
+    }
     try {
-      const sessions = SessionStorage.listSessions(projectId);
-      for (const s of sessions) SessionStorage.deleteSession(s.id, { confirmBulk: true });
+      ProjectStorage.deleteProject(projectId, { confirmBulk: true });
+    } catch (e) {
+      for (const session of sessions) clearSessionDeleted(session.id);
+      reportPersistFailure("store.deleteProject", e);
+      return;
+    }
+    // The project row is authoritative. Only after it is gone do canonical session
+    // cleanup (JSONL tombstone, caches, drafts and residue) run for each member. This
+    // confirms the local synchronous mirror only; write-through durability is asynchronous.
+    for (const session of sessions) get().deleteSession(session.id);
+    try {
       /**
        * 第 47 轮补（只读审计 P1-3）：**级联删掉的会话也必须从"上次打开的会话"里摘掉**。
        *
@@ -176,6 +203,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     set({
       projects: get().projects.filter((p) => p.id !== projectId),
       currentProject: get().currentProject?.id === projectId ? null : get().currentProject,
+      sessions: get().sessions.filter((s) => s.projectId !== projectId),
+      currentSession: get().currentSession?.projectId === projectId ? null : get().currentSession,
     });
   },
 

@@ -65,8 +65,8 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 |---:|---|---|
 | 1 | 对话与 Agent 循环 | 流式回答、推理、工具调用、计划步骤、运行中引导、中止/重试、完成态收尾门禁 |
 | 2 | 工具系统 | 文件读写/编辑、glob/grep、bash/PowerShell、终端 PTY、LSP、Web 搜索/抓取、MCP、子代理、任务、技能、PPT、浏览器、GitHub、Figma、图片/TTS、run_code |
-| 3 | 模型与供应商 | MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、自定义 OpenAI 兼容接口、免费模型插件 OFM |
-| 4 | 上下文与记忆 | token 预算、水位、工具输出/参数折叠、70% 自动压缩、90% 提示、前缀缓存、三层记忆、记忆体检 |
+| 3 | 模型与供应商 | MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、AI Code With、Weilai API 六组 Key、自定义兼容接口 |
+| 4 | 上下文与记忆 | token 预算、水位、后台软压缩、工具输出/参数折叠、Session Brief、混合原话检索、前缀缓存、三层记忆 |
 | 5 | 技能 / 插件 / MCP | 技能市场与安装、Cordis 插件、YAML 装配、UI 槽位、MCP 市场/运行时、CodeGraph、zvec-grep |
 | 6 | 知识笔记本 | 笔记本、来源导入、分块/向量索引、RAG、笔记/双链、知识图谱、闪卡 SM-2、学习路径、导出 |
 | 7 | 任务与自动化 | 任务中心（8 个页签）、委派、子智能体、自动化触发器、Issues、看板、收件箱、目标、团队模板 |
@@ -75,7 +75,7 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 | 10 | Git / 工作树 / CI-CD | Git 面板、分支、worktree 创建/切换/清理/合并、冲突选边、回合级文件变更、Actions 只读/重跑 |
 | 11 | 安全与权限 | 三档安全模式（ask/auto/full）、审批、受保护路径、工作区/允许目录沙箱、`dsh1:` 凭据封存、导出脱敏 |
 | 12 | 连接与远程 | 桌面远程网关（6 位配对码）、Android 本机模式、Agents Anywhere、微信 ClawBot（iLink）、Computer Use、浏览器自动化 |
-| 13 | UI / UX 与个性化 | 默认（亮/暗）、Hub（深色三栏）、梦幻（背景图/透明卡片/毛玻璃/装饰）；23 个设置分区、命令面板、@ 提及、/ 命令、Diff、图片画廊、提示音、桌面宠物 |
+| 13 | UI / UX 与个性化 | 默认（亮/暗）、Hub（深色三栏）、梦幻（背景图/透明卡片/毛玻璃/装饰）；24 个设置分区、命令面板、@ 提及、/ 命令、Diff、图片画廊、提示音、桌面宠物 |
 | 14 | 内容生产 | PPT 生成/编辑/放映、PDF/DOCX/XLSX/图片/视频查看、Mermaid/KaTeX/Shiki 渲染 |
 | 15 | 可观测与运维 | 用量/成本、遥测、轨迹、性能面板、恢复、心跳、重试、日志、崩溃取证、更新器 |
 | 16 | 实验与原型 | 大富翁 Phaser 插件（5 地图）、Godot 2.5D 财富岛原型（实验，未接主入口） |
@@ -96,8 +96,8 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 
 ### 上下文与记忆
 
-- **Context OS**：token 预算、水位、工具结果/参数折叠、按距离压缩、前缀缓存稳定性；70% 自动压缩，90% 提示。
-- **Compaction**：长会话自动压缩；最近轮次不被切断，摘要和阈值可见。
+- **Context OS**：token 预算、水位、工具结果/参数折叠、按距离压缩、稳定前缀与用户原话锚点。
+- **Compaction**：长会话压力压缩与回合结束后的后台软压缩，聊天历史继续保留，完整历史可分页回查。
 - **三层记忆**：平台 / 项目 / 会话；自动提取、同批合并、相似查重、待批准/批量批准、拒绝记录、记忆体检、导出脱敏。
 - **Memory Graph**：事实抽取、合并、去重、作用域检索、团队记忆。
 - **Document OS**：项目文档索引、doc ledger、引用与产物。
@@ -115,8 +115,7 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 
 ### 扩展与模型
 
-- 模型供应商：MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、自定义 OpenAI 兼容接口；支持多套 Provider 配置、模型下拉切换、方案面板。
-- 内置免费模型插件（OFM，受上游策略影响）。
+- 模型供应商：MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、AI Code With、Weilai API与自定义兼容接口；支持多套配置、独立Key、模型目录刷新和方案面板。
 - **Skills**：`SKILL.md` 文件系统技能，技能市场浏览/搜索/安装/卸载、增量搜索、从 URL/ZIP 安装。
 - **MCP**：MCP 市场、服务器配置、工具运行时、资源读取。
 - **Plugins**：Cordis 依赖注入 + YAML 装配清单 + UI 槽位；插件可以带自己的工具、面板和命令。
@@ -125,7 +124,7 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 ### 桌面与内容
 
 - **宠物市场**：Petdex（MIT，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）包格式，市场浏览/搜索/安装/卸载；9 状态精灵动画、独立窗口、拖拽/置顶/透明度、任务事件驱动的气泡。
-- **三套皮肤**：默认（亮/暗）、Hub（深色三栏）、梦幻（背景图、透明卡片、毛玻璃、装饰元素）；23 个设置分区。
+- **三套皮肤**：默认（亮/暗）、Hub（深色三栏）、梦幻（背景图、透明卡片、毛玻璃、装饰元素）；24 个设置分区。
 - **PPT**：生成、编辑、放映。
 - **知识笔记本**：笔记本、来源/PDF/DOCX/文本/URL/音视频转写、分块/向量索引、RAG、笔记/双链、知识图谱、闪卡 SM-2、学习路径、导出。
 - **富内容**：PDF / DOCX / XLSX / 图片 / 视频查看，Mermaid / KaTeX / Shiki 渲染。
@@ -137,7 +136,7 @@ Codem 不是把终端输出套进一个聊天窗口。它把 Agent 循环做成�
 - **Android 本机模式 / APK（预览）**：手机自己的 Host、数据和项目，本机模型用 Android Keystore 加密；与桌面库独立。
 - **多终端**：桌面 PTY 终端工具（open/send/read/signal/close/list）、手机共享 UI、远程网关；会话和审批在手机上继续。
 - **微信 ClawBot（iLink）**：扫码登录后可在微信里收发消息，接入同一个 Agent。
-- **Agents Anywhere**、浏览器自动化、Computer Use。
+- **Agents Anywhere**、浏览器自动化、随包 Computer Use（Next）。
 - 远程不是另一套数据：优先复用桌面工作区和会话。
 
 ### 安全、可观测与运维
@@ -211,7 +210,7 @@ Agent runtime
 
 ## 最新版本
 
-**v1.18.23** — 右栏本轮摘要、检查与内联 diff；完成态与继续条对齐；长任务与远程链路继续收敛。
+**v1.18.37** — 事件耐久归档与设置入口，修复会话历史窗口、项目删除、任务完成态、取消链路与Host文件预览。完整验证见项目状态文档。
 
 [下载 Windows 安装包](https://github.com/sdcxb/codem/releases/latest) · [Release notes](https://github.com/sdcxb/codem/releases) · [完整 CHANGELOG](CHANGELOG.md)
 

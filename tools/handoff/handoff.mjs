@@ -1,5 +1,5 @@
 /**
- * 交接脚本（2026-12-15）—— 给新对话接手 P0-1 / P0-2 用。
+ * 交接脚本。status 使用当前源码与文档；check/retest 保留导航和冷库迁移专项复测。
  *
  * 为什么要有它：本轮改动多、工作区是未提交状态，新对话需要一份**可运行**的现状与
  * 验收口径，而不是再读一遍长日志。三个子命令：
@@ -32,7 +32,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const COLD_BASE = "C:\\stress-codem\\appdata5m-cold";
 const COLD_RUN = "C:\\stress-codem\\appdata5m-cold-run";
-const SETUP_EXE = path.join(ROOT, "src-tauri", "target", "release", "bundle", "nsis", "Codem_1.18.27_x64-setup.exe");
+const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+const SETUP_EXE = path.join(ROOT, "src-tauri", "target", "release", "bundle", "nsis", `Codem_${version}_x64-setup.exe`);
 const HANDOFF_DOC = path.join(ROOT, "docs", "HANDOFF-NEXT-SESSION.md");
 const PREVIEW = path.join(ROOT, ".preview-shot");
 const mode = process.argv[2] || "status";
@@ -59,6 +60,7 @@ const NOISE = [
   /^docs\/marketing\//,
   /^\.tmp-aicodewith\//,
   /^dsh-aicodewith-plugin\//,
+  /^dsh-weilaiapi-plugin\//,
   /^docs\/project-guide\/(21|22|22A|23|27|28)-/,
   /^\.preview-shot\//,
 ];
@@ -74,50 +76,33 @@ function git(args) {
 
 function status() {
   console.log("== 交接状态（只读）==");
+  console.log(`当前源码版本 ${version}`);
   console.log(git(["status", "-sb"]).split(/\r?\n/).slice(0, 1).join("\n"));
   const lines = git(["status", "--porcelain"]).split(/\r?\n/).filter(Boolean);
   const relevant = lines.filter((l) => !NOISE.some((re) => re.test(l.slice(3))));
   console.log(`本轮相关改动（排除运行时/评审噪音）：${relevant.length} 个`);
   for (const l of relevant) console.log("  " + l);
-  console.log("\n== 关键新文件 ==");
+  console.log("\n== 当前接手文档 ==");
   const files = [
-    "src/core/storage/turn-outline.ts",
-    "src/core/boot/migrate-progress.ts",
-    "src-tauri/codem-db/tests/turn_outline.rs",
-    "src-tauri/codem-db/tests/messages_page_after.rs",
-    "src-tauri/codem-db/tests/content_migrate_progress.rs",
-    "src/test/boot-derived-writes-no-writelost.test.ts",
+    "docs/project-guide/00-AGENT-HANDBOOK.md",
+    "docs/project-guide/09-CURRENT-STATE.md",
+    "docs/project-guide/02-CODE-MAP.md",
+    "docs/project-guide/08-ENGINEERING-GATES.md",
+    "docs/project-guide/20-HEAVY-TASK-HANDOFF.md",
+    "docs/project-guide/FILE-INVENTORY.md",
   ];
   for (const f of files) console.log(`  ${fs.existsSync(path.join(ROOT, f)) ? "✓" : "✗"} ${f}`);
   console.log("\n== 冷库与安装包 ==");
   console.log(`  母本旧主库 ${fs.existsSync(path.join(COLD_BASE, "codem-db-rust.bin")) ? "✓" : "✗"} ${COLD_BASE}`);
   console.log(`  复测副本运行目录 ${fs.existsSync(COLD_RUN) ? "存在（retest 会重建）" : "不存在（retest 会创建）"}`);
   console.log(`  安装包 ${fs.existsSync(SETUP_EXE) ? "✓ " + SETUP_EXE : "✗（需要重新构建）"}`);
-  console.log("\n== 交接文档 ==");
+  console.log("\n== 最近工程日志 ==");
   if (fs.existsSync(HANDOFF_DOC)) {
     const ls = fs.readFileSync(HANDOFF_DOC, "utf8").split(/\r?\n/);
-    ls.forEach((l, i) => {
-      if (/^## 2026-12-1[45]/.test(l)) console.log(`  L${i + 1}: ${l}`);
-    });
+    const sections = ls.flatMap((line, i) => /^## 20\d{2}-/.test(line) ? [`  L${i + 1}: ${line}`] : []);
+    for (const section of sections.slice(-3)) console.log(section);
   }
-  console.log(`
-== 下一步 ==
-1. node tools/handoff/handoff.mjs check      # tsc + 本轮判据 + 上报点 + 变异产物
-2. 构建安装包并静默安装（见 AGENTS.md §3；发版前先问用户）
-3. node tools/handoff/handoff.mjs retest     # 冷库首次启动复测（约 6–8 分钟；期间别开 Codem）
-4. 通过后只加显式路径提交，不整树 git
-
-== 新对话开场白（可直接粘贴） ==
-你在 C:\\mimo-gui 接手 Codem。先读 docs/HANDOFF-NEXT-SESSION.md 最后两节
-（2026-12-14 与 2026-12-15 09:50 的移交记录），或直接跑：
-  node tools/handoff/handoff.mjs status
-  node tools/handoff/handoff.mjs check
-当前工作区有未提交改动（P0-1 完整会话导航轨道 + P0-2 5M 冷启动修复，均已带判据与变异自证）。
-下一步：重建安装包 → node tools/handoff/handoff.mjs retest 复测
-（验收：Responding 全程 True、启动屏有进度、无「数据保存失败 / 操作没有生效 / 超过 60 秒」横幅）。
-通过后按用户指示提交（只加显式路径，不整树 git）；发版前先问用户。
-硬规则：先写判据 + 变异自证；不弱化完成门/验证门；不用 goal mode；只按 PID 杀自己 spawn 的进程；
-中文引号用「」；新文件 UTF-8 无 BOM。`);
+  console.log("\n按09中的当前状态与用户任务选择下一步，导航/冷库专项可用 check/retest。通用交接提示词由 tools/handoff/prompt.mjs 生成。");
 }
 
 function check() {

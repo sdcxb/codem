@@ -31,13 +31,13 @@ import {
   setSetting,
 } from "../storage/settings";
 
-export const SESSION_BRIEF_VERSION = 1;
-/** settings 键前缀；导出给判据/诊断用。 */
-export const SESSION_BRIEF_STORAGE_PREFIX = "codem-session-brief:";
+const SESSION_BRIEF_VERSION = 1;
+/** 模块内部使用的 settings 键前缀。 */
+const SESSION_BRIEF_STORAGE_PREFIX = "codem-session-brief:";
 /** 单条用户原话最多保留多少个字符（只截断，不改写）。 */
-export const SESSION_BRIEF_ENTRY_MAX_CHARS = 600;
+const SESSION_BRIEF_ENTRY_MAX_CHARS = 600;
 /** 最多保留多少条带约束/决定信号的历史用户消息。 */
-export const SESSION_BRIEF_MAX_CONSTRAINTS = 3;
+const SESSION_BRIEF_MAX_CONSTRAINTS = 3;
 /** 注入尾部消息的总字符预算（约 600 个中文字符/token 量级）。 */
 export const SESSION_BRIEF_PROMPT_MAX_CHARS = 2_400;
 

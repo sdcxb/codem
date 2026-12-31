@@ -658,28 +658,10 @@ struct ReadFileLinesResult {
     dropped_chars: usize,
 }
 
-/// Read a file with line-level pagination. Only the requested [offset, offset+limit)
-/// lines are read into memory and returned — the full file is never loaded into
-/// the JS heap. This is the backend for the `read` tool when offset/limit are
-/// specified, and the recommended path for any large file.
-///
-/// Design rationale (对标 DSH TextRetainer): DSH's OutputCollector and
-/// TextRetainer only materialise the bytes they need — head, tail, or a
-/// window — rather than reading the entire stream. This command applies the
-/// same principle to file I/O: BufReader iterates lines lazily, skipping
-/// `offset` lines and collecting only `limit` more. Memory is O(limit), not
-/// O(file_size).
+/// 独立命令与 read_file(encoding=base64) 共用整读上限，限制的是编码前字节数。
 #[tauri::command]
 async fn read_file_base64(path: String) -> Result<String, String> {
-    let path_for_blocking = path.clone();
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        use base64::Engine;
-        let bytes = std::fs::read(&path_for_blocking)
-            .map_err(|e| format!("read {}: {e}", path_for_blocking))?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    read_file(path, Some("base64".into())).await
 }
 
 /// 系统临时目录（webview 无 process.env，供临时脚本/截图落盘用）。
@@ -916,61 +898,43 @@ fn settle_line(
     Ok(())
 }
 
+/// 第 68 轮：前端靠稳定前缀 E_FILE_TOO_LARGE: 将大 JSONL 切到分窗读取。
+fn check_whole_file_size(size: u64) -> Result<(), String> {
+    if size > READ_FILE_FULL_MAX_BYTES {
+        return Err(format!(
+            "E_FILE_TOO_LARGE: file is {size} bytes (whole-file read limit {READ_FILE_FULL_MAX_BYTES} bytes). \
+Use the paginated reader (`read_file_lines`) or the windowed reader (`read_text_window`) instead."
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn read_file(path: String, encoding: Option<String>) -> Result<String, String> {
-    match encoding.as_deref() {
-        Some("base64") => {
-            // Read binary file and encode as base64
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        check_whole_file_size(size)?;
+        // 日志可能在 metadata 之后继续追加；多读一个字节检测超限，不可静默截断。
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(READ_FILE_FULL_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        check_whole_file_size(bytes.len() as u64)?;
+        if encoding.as_deref() == Some("base64") {
             use base64::Engine;
-            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+            return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-        _ => {
-            // Read as UTF-8 text, strip BOM if present
-            let p = std::path::Path::new(&path);
-
-            // Size guard for full-file reads. Large files should use
-            // read_file_lines (paginated) instead. This is not a user-facing
-            // restriction — the frontend `read` tool automatically routes
-            // to read_file_lines when offset/limit are specified.
-            //
-            // ⚠️ 第 68 轮：错误文本里带上**稳定的机器可读前缀 `E_FILE_TOO_LARGE:`**。
-            // 起因是真机取证：会话的权威 JSONL 日志涨到 600 MB 后，所有整读日志的路径
-            // 都撞在这个上限上，而前端只能靠"错误文本里有没有 File is large"来判断
-            // 该不该切到分窗读取 —— 文本判据太脆（改一个词就失效）。
-            // 另外旧文本写的是"Use read tool with offset/limit parameters"，
-            // 那是**给模型看的**措辞，出现在用户控制台里只会让人困惑（GUI 里没有"read tool"）。
-            let metadata = tokio::fs::metadata(&p).await.map_err(|e| e.to_string())?;
-            if metadata.len() > READ_FILE_FULL_MAX_BYTES {
-                return Err(format!(
-                    "E_FILE_TOO_LARGE: file is {} bytes (whole-file read limit {} bytes). \
-Use the paginated reader (`read_file_lines`) or the windowed reader (`read_text_window`) instead.",
-                    metadata.len(),
-                    READ_FILE_FULL_MAX_BYTES
-                ));
-            }
-
-            // Use spawn_blocking so the synchronous read_to_string does not
-            // stall the Tauri async runtime's worker thread.
-            let path_for_blocking = path.clone();
-            let content =
-                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_for_blocking))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-
-            // Strip UTF-8 BOM (EF BB BF) — some Windows tools (Notepad, VS Code) add it
-            let content = if content.starts_with('\u{FEFF}') {
-                content.trim_start_matches('\u{FEFF}').to_string()
-            } else {
-                content
-            };
-            Ok(content)
-        }
-    }
+        let content = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        Ok(if content.starts_with('\u{FEFF}') {
+            content.trim_start_matches('\u{FEFF}').to_string()
+        } else {
+            content
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 写侧沙箱的**唯一判定**（`write_file` 的守卫，返回"拒绝原因"或 `None`=放行）。
@@ -5232,48 +5196,8 @@ path_exists,
                     }
                 });
             }
-            /**
-             * 第 233 轮（用户拍板 B）：**事件保留策略，默认开**。
-             *
-             * `session_events` 是库体积的大头（本机实测 164 210 行 / 520 MB，占 898 MB 的 58%）。
-             * 策略是**按 TTL 删旧事件**（不是快照压缩 —— 后者会改变 `runtime-invariants` /
-             * tool 配对 / `time-context` 这些「读事件」消费方的输入，理由见 `maintenance.ts`）。
-             *
-             * 两条下界：每个会话**永远保留最近 5000 条**；只删 **30 天前**的。
-             * 放后台线程 + 延迟 3 秒：不阻塞首帧（删十几万行要几百毫秒到几秒）。
-             */
-            {
-                const EVENT_RETENTION_KEEP: i64 = 5000;
-                const EVENT_RETENTION_DAYS: i64 = 14;
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    let before = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0)
-                        - EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-                    let state = handle.state::<storage::StorageState>();
-                    match storage::prune_old_events(&state, EVENT_RETENTION_KEEP, before) {
-                        Ok(0) => runtime_log::append_line(
-                            "INFO",
-                            &format!(
-                                "events retention: nothing to prune (keep={EVENT_RETENTION_KEEP}, ttl={EVENT_RETENTION_DAYS}d)"
-                            ),
-                        ),
-                        Ok(n) => runtime_log::append_line(
-                            "INFO",
-                            &format!(
-                                "events retention: pruned {n} old event(s) (keep={EVENT_RETENTION_KEEP}, ttl={EVENT_RETENTION_DAYS}d)"
-                            ),
-                        ),
-                        Err(e) => runtime_log::append_line(
-                            "WARN",
-                            &format!("events retention skipped: {e}"),
-                        ),
-                    }
-                });
-            }
+            // session_events 只允许经渲染层 event-archive 的 prepare → sync append → commit 清理。
+            // 启动时不能直接调用 prune_all：那会在归档维护运行前删除不可重建事件。
             // ===== 运行时日志：清理过期文件 + 启动记录（对标 dsh log-files）=====
             app.manage(phone::aa_account::AaAccountStore::new(phone::phone_dir(app.handle())));
             runtime_log::purge_old_logs();
@@ -5963,6 +5887,39 @@ mod wire_naming_tests {
             "前端读的是 totalLines / hasMore / droppedLines / droppedChars —— 不一致会让\
              「还有更多行 / 还差多少」的提示永不出现（静默截断）"
         );
+    }
+}
+
+#[cfg(test)]
+mod whole_file_tests {
+    use super::*;
+
+    #[test]
+    fn limit_includes_exact_size() {
+        assert!(check_whole_file_size(READ_FILE_FULL_MAX_BYTES).is_ok());
+        assert!(check_whole_file_size(READ_FILE_FULL_MAX_BYTES + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn base64_commands_share_text_size_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        file.as_file().set_len(READ_FILE_FULL_MAX_BYTES + 1).unwrap();
+        let text = read_file(path.clone(), None).await.err();
+        let encoded = read_file(path.clone(), Some("base64".into())).await.err();
+        let direct = read_file_base64(path).await.err();
+        for (name, err) in [("text", text), ("encoded", encoded), ("direct", direct)] {
+            assert!(err.as_deref().is_some_and(|e| e.starts_with("E_FILE_TOO_LARGE:")), "{name}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn base64_commands_preserve_binary_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        std::fs::write(file.path(), [0, 255, 0]).unwrap();
+        assert_eq!(read_file_base64(path.clone()).await.unwrap(), "AP8A");
+        assert_eq!(read_file(path, Some("base64".into())).await.unwrap(), "AP8A");
     }
 }
 

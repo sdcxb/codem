@@ -503,18 +503,9 @@ const handleDrop = useCallback((e: React.DragEvent, targetSessionId: string, pro
       if (session) switchSession(sessionId);
       return;
     }
+    // openProject 同步写入 Zustand 的项目和会话列表；延迟选择会覆盖用户的下一次点击。
     openProject(projectId);
-    const tryLoad = (attempt: number) => {
-      const state = useProjectStore.getState();
-      if (state.currentProject?.id === projectId || attempt > 20) {
-        const sessions = getProjectSessions(projectId);
-        const session = sessions.find((s: any) => s.id === sessionId);
-        if (session) switchSession(sessionId);
-      } else {
-        setTimeout(() => tryLoad(attempt + 1), 30);
-      }
-    };
-    setTimeout(() => tryLoad(0), 30);
+    if (useProjectStore.getState().currentProject?.id === projectId) switchSession(sessionId);
   };
 
   // #4: Session context menu — right-click opens a custom positioned menu
@@ -589,7 +580,7 @@ const handleDrop = useCallback((e: React.DragEvent, targetSessionId: string, pro
         <div className="sidebar-rail-divider" />
         <Tooltip>
           <TooltipTrigger asChild>
-            <button aria-label={S.sidebar.newChat[lang]} className="sidebar-rail-btn" onClick={() => { clearMessages(); if (currentProject) createSession(); }}>
+            <button aria-label={S.sidebar.newChat[lang]} className="sidebar-rail-btn" onClick={() => { clearMessages(); createSession(); }}>
               <PencilLine size={16} />
             </button>
           </TooltipTrigger>
@@ -1400,5 +1391,4 @@ function SessionItem({
     </div>
   );
 }
-
 

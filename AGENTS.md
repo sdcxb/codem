@@ -1,7 +1,9 @@
 # AGENTS.md —— 快速操作规程（**当前文档集：`docs/project-guide/README.md`**）
 
+> 基线：1.18.37 ｜ 2026-12-31，Windows构建与本地签名校验已完成；远端Release状态见 `docs/project-guide/09-CURRENT-STATE.md`。
+
 > ★★ **2026-10-26 起，先读 `docs/project-guide/00-AGENT-HANDBOOK.md`** ✓ —— 这是给任何 AI / Agent 平台的接手手册（开工清单 / 硬规则 / 基线 / 坑 / 任务路由）。
-> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.36**（已发布）。
+> 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.37**。
 >
 > ★★ 旧入口（仍可参考）：**先读 `docs/PROJECT-GUIDE.md` 开头的「从这里开始」一节** ✓ —— 那是本项目的**历史核心文档**，
 
@@ -17,9 +19,9 @@
 （所以仓库里**大量中文注释在解释"为什么"** ✓ —— 改动前先读注释，很多坑已经写在那里了 ✓）。
 
 - 仓库：`github.com/sdcxb/codem`（主分支 `master`）
-- 当前版本：**1.18.36**（Weilai API 多服务商模型与六个独立 Key 输入；随包 DSH Computer Use（Next），无需本机安装 DSH；DSH 外部插件升级修复；移除 Our Free Model）
+- 当前版本：**1.18.37**（事件耐久归档与设置入口；历史窗口、项目删除、完成态、取消和Host契约修复）
 - 1.18.24–1.18.30 包含：会话显示视图切换事实落库；存储错误静默聚合；5M 首次升级优化；右侧导航圆点修复与完整会话导航轨道；模型输出上限根治；Gemini 用量/费用、Gemini 4 系统指令与按模型/供应商每日预算；AI Code With 请求级图片预算；压缩循环/沙箱误报/目标规划超时与 DSH 风格逐轮交付卡片。
-- 测试规模：**1076 个测试文件 / 10934 个用例**（10916 通过 / 18 skipped / 0 失败，见 `docs/project-guide/09-CURRENT-STATE.md`），`tsc` 零错误；Rust codem-db 295 passed / 1 ignored
+- 本轮完整验证为1080个测试文件 / 10991个用例（10973通过 / 18跳过），Rust codem-db 298 passed / 1 ignored。完整命令与计时预算见 `docs/project-guide/09-CURRENT-STATE.md`。
   （个别计时敏感用例在全量并行满载下偶发抖动，单独跑必过 ⇒ 先单跑确认，别急着改代码 ✗）
 
 ## 1. 先读哪几个文件（按这个顺序）
@@ -48,7 +50,7 @@ src/core/environment/ 工作区变更追踪（file-change-tracker.ts）
 src/core/prompt/      系统提示词与外置模板
 src/core/knowledge/   知识与动画类小工具（字体/嵌入/PPT 生成等）
 src/components/       React 界面组件（含技能管理、设置面板、任务中心等）
-src/test/             1076 个测试文件（判据都写在这里）
+src/test/             1080 个测试文件（判据都写在这里）
 tools/eval/           评测口径（配对报告、去重）
 tools/audit/          结构审计（上报点分诊、可达性门禁等）
 .preview-shot/        评测脚手架与运行产物（**已被 .gitignore 忽略**，不进仓库）
@@ -60,7 +62,7 @@ docs/releases/        1.0 前 26 版发布说明（留档）
 ```powershell
 # 开发 / 检查 / 测试
 npx tsc --noEmit                        # 类型检查（必须 0 错误）
-npx vitest run                          # 全量测试（约 3 分钟；1076 文件 / 10934 用例）
+npx vitest run                          # 全量测试（1080 文件 / 10991 用例）
 npx vitest run src/test/<某个>.test.ts  # 单跑一个判据文件
 
 # 结构审计（动过上报点/新增未接线文件后要跑）
@@ -73,7 +75,7 @@ node tools/audit/scan-report-sites.mjs --check     # 上报点分诊闸门（应
 # 构建 + 签名（⚠️ 必须带签名环境变量，否则 CLI 会卡在交互输密码）
 $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content .tauri\codem-updater.key -Raw).Trim()
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "dummy"
-node node_modules\@tauri-apps\cli\tauri.js build     # 退出码 1 是**预期的**（stderr 有 warning）；以产物为准
+node node_modules\@tauri-apps\cli\tauri.js build     # 检查退出码、完整输出、本轮产物与签名
 # 产物：src-tauri\target\release\bundle\nsis\Codem_<版本>_x64-setup.exe（+ .sig）
 
 # 清理开发中间产物（target/debug、历史安装包、缓存与日志；默认只打印计划，--apply 才删）
@@ -81,7 +83,7 @@ node tools\maintenance\clean-dev-artifacts.mjs            # 看计划
 node tools\maintenance\clean-dev-artifacts.mjs --apply    # 执行（2026-10-15 实测一次释放 105 GB）
 
 # 生成更新器清单 + 校验（发布前必做）
-node .preview-shot\_audit\make-latest-json.mjs <版本> "<一句话说明>"
+node tools\release\make-latest-json.mjs <版本> "<一句话说明>"
 node tools\release\verify-update-manifest.mjs            # 本地四项
 node tools\release\verify-update-manifest.mjs --remote   # 再比对 GitHub 上的 sha256
 
@@ -89,7 +91,7 @@ node tools\release\verify-update-manifest.mjs --remote   # 再比对 GitHub 上�
 Start-Process "<setup.exe 路径>" -ArgumentList '/S' -Wait
 ```
 
-## 4. 当前开发状态（2026-12-17）
+## 4. 当前开发状态（2026-12-31）
 
 **能力水平（对标 DSH，同一套任务、同一模型、同一推理强度）**
 
@@ -118,7 +120,7 @@ Start-Process "<setup.exe 路径>" -ArgumentList '/S' -Wait
 - **Android arm64 真机**：PRoot / WebView / 厂商保活未验证；APK 仍是 debug 签名预览包。
 - **项目工作台真实模型 3 并发**：未证明；自动压缩极端 80 万 token 会话仍是边界。
 - **E1+E2、持久 pwsh、应用内搜索性能**：已评估不做（收益 < 风险）。
-- **297 波遗留四项**：Job Object `KILL_ON_JOB_CLOSE`、WebView2 去节流、回退/假绿守卫、npx 税。
+- **历史结构债需按源码复核**：Job Object 已覆盖 exec/MCP，WebView2 去节流已有启动参数；PTY与异常退出的完整覆盖、回退守卫和命令启动开销按当前证据继续检查。
 
 ## 5. 开发纪律（这个仓库最看重的东西，违反会被判据挡住 ✗）
 
@@ -177,7 +179,7 @@ node .preview-shot\_gate-evidence.mjs                                  # 收尾�
 2. **文档基线**（版本号改完后）：`npm run docs:sync` → 按输出清单更新 `docs/project-guide/{README,00,01,09}` 与 CHANGELOG/PROJECT-GUIDE → `npm run audit:docs` ✓（`verify` / `audit` 已含这道门禁；`.github/` 当前被忽略，CI 可选）
 3. `CHANGELOG.md` 顶部加 `## [x.y.z]` 段 ✓（**面向用户**的说明，不写内部编号 ✗）
 4. 构建 + 签名（见 §3）✓ → 生成并校验 `latest.json` ✓
-5. `gh release create vX.Y.Z --title "Codem vX.Y.Z" --notes-file <说明文件>` + 上传全部资产（Windows 4 个 + `latest.json` + 两个 APK，共 7 个）✓
+5. 发布资产：Windows NSIS/MSI 与各自签名、`latest.json`、两个 Android 预览 APK，另附市场索引 `stacks-index.json` 与签名。先创建草稿，逐项核对摘要后发布为 Latest。
 6. **发布说明用标准样式** ✓：`发布日期/类型/下载 → 本版要点 → 对标结果（通过多少真实任务、
    哪些方面优于/齐平/仍弱于 DSH）→ 健壮性 → 变更 → 升级说明 → 已知问题 → 校验` ✓
    **不许**出现：测试轮数/对数/通过率、"采样波动"、服务端占比、波次号、内部任务编号 ✗
@@ -188,7 +190,7 @@ node .preview-shot\_gate-evidence.mjs                                  # 收尾�
 ## 8. 交接约定
 
 - **重型任务**：先读 `docs/project-guide/20-HEAVY-TASK-HANDOFF.md`；它包含当前事实、证据等级、任务候选、验收口径和开场白。
-- **短入口**：`docs/NEW-SESSION-START.md` 已重写为 2026-12-14 版本，只导向 `20` / `00` / `09`。
+- **短入口**：`docs/NEW-SESSION-START.md` 随当前版本同步，导向 `20` / `00` / `09`。
 - **逐轮工程日志**：`docs/HANDOFF-NEXT-SESSION.md`（3000+ 行 ✓）。新发现、失败尝试、教训都追加在那里 ✓；
   用 grep 检索关键词即可 ✓，不要通读 ✗。
 - **历史版本说明**：`docs/releases/<tag>.md`（1.0 前 26 版 ✓，与 GitHub Releases 同步 ✓）。

@@ -125,7 +125,7 @@ export function LayeredSettingsPanel() {
             ? "查看设置来源优先级链。高优先级来源覆盖低优先级。当前项目: "
             : "View settings source priority chain. Higher priority overrides lower. Current project: "}
           <span className="layered-path">
-            {currentProject?.path || zh ? "(未选择)" : "(none)"}
+            {currentProject?.path || (zh ? "(未选择)" : "(none)")}
           </span>
         </div>
       </div>

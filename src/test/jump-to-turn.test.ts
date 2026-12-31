@@ -107,6 +107,59 @@ afterEach(() => {
 });
 
 describe("JT：按 turn 跳转 + 完整大纲", () => {
+  it("JT-9: 迟到的跳转不得替换较新的窗口，大纲请求独立完成", async () => {
+    const app = useAppStore.getState();
+    await app.loadMessages(SESSION);
+    const read = MessageStorageProbe.listMessagesPageAfter;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(MessageStorageProbe, "listMessagesPageAfter").mockImplementationOnce(async (...args) => {
+      await gate;
+      return read(...args);
+    });
+    const old = app.jumpToTurn(SESSION, { id: "t-20", timestamp: 10_200 });
+    const next = app.jumpToTurn(SESSION, { id: "t-150", timestamp: 11_500 });
+    expect(await next).toBe(true);
+    await app.loadTurnOutline(SESSION);
+    release();
+    expect(await old).toBe(false);
+    expect(useAppStore.getState().messages[0].id).toBe("t-150");
+    expect(useAppStore.getState().turnOutlineStatus).toBe("ready");
+  });
+
+  it("JT-10: 大纲和首屏重读的迟到失败不得覆盖最新成功", async () => {
+    const app = useAppStore.getState();
+    await app.loadMessages(SESSION);
+    let reject!: (e: Error) => void;
+    const pending = new Promise<never>((_, fail) => { reject = fail; });
+    vi.spyOn(MessageStorageProbe, "listMessagesPage").mockImplementationOnce(() => pending);
+    const outline = await import("../core/storage/turn-outline");
+    vi.spyOn(outline, "listTurnOutline").mockImplementationOnce(() => pending);
+    const old = [app.loadMessages(SESSION), app.loadTurnOutline(SESSION)];
+    await app.loadMessages(SESSION);
+    await app.loadTurnOutline(SESSION);
+    reject(new Error("old IPC failed"));
+    await Promise.all(old);
+    expect(useAppStore.getState().turnOutlineStatus).toBe("ready");
+    expect(useAppStore.getState().messages.at(-1)?.id).toBe("r-299");
+  });
+
+  it("JT-11: 较早的 jump 不得覆盖之后的 returnToLatest", async () => {
+    await useAppStore.getState().loadMessages(SESSION);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const original = MessageStorageProbe.listMessagesPageAfter;
+    vi.spyOn(MessageStorageProbe, "listMessagesPageAfter").mockImplementationOnce(async (...args) => {
+      await gate;
+      return original(...args);
+    });
+    const jump = useAppStore.getState().jumpToTurn(SESSION, { id: "t-20", timestamp: 10_200 });
+    await useAppStore.getState().returnToLatest(SESSION);
+    release();
+    expect(await jump).toBe(false);
+    expect(useAppStore.getState().messages.at(-1)?.id).toBe("r-299");
+  });
+
   it("JT-1/JT-3: 点窗口外的 turn ⇒ 换成包含它的一段，长度 ≤200，且不整会话读", async () => {
     const fullRead = vi.spyOn(MessageStorageProbe, "listMessages");
     await useAppStore.getState().loadMessages(SESSION);
@@ -212,4 +265,3 @@ describe("JT：按 turn 跳转 + 完整大纲", () => {
     expect(s.messages.length, "大纲失败不许影响主对话窗口").toBeGreaterThan(0);
   });
 });
-

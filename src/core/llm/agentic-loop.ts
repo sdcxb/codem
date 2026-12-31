@@ -131,6 +131,7 @@ import { nextConsecutiveCompactions, planCompactionKeep, alignKeepToRoundBoundar
   recentToolResultIds,
 } from "./compaction-budget";
 import { summarizeModelContext, estimateRawContextTokens } from "./compaction-budget";
+import { waitForSettlementOrAbort } from "./subagent-settlement-wait";
 import { buildContextEpochMetadata, contextCutoffExclusions, readContextEpochOf, applyContextCutoff, type ContextEpoch, type ContextEpochMessageLike } from "../context/context-view";
 import { epochActionForLoop, shouldDeferBoundaryCompaction } from "../context/segment-switch";
 import { resolveStewardPolicy, type StewardPolicy } from "../context/steward-policy";
@@ -4338,7 +4339,11 @@ yield { type: "step_progress", step: this.macroStep, total: this.activePlan.tota
           if (pendingPromises.length > 0) {
             console.log(`[AgenticLoop] Awaiting ${pendingPromises.length} background subagent settlement(s) — no polling, no injection.`);
             // 等待至少一个 settlement 到达
-            await Promise.race(pendingPromises).catch(() => {});
+            const settlementOutcome = await waitForSettlementOrAbort(
+              pendingPromises,
+              this.abortController!.signal,
+            );
+            if (settlementOutcome === "aborted") continue;
             // settlement 到达后，通知已写入 DB，下一轮 buildMessages 自然看到
             // 不需要注入任何提醒消息
             continue;

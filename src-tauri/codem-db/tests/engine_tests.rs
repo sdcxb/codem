@@ -4021,6 +4021,52 @@ fn archive_before_batches_by_limit() {
     assert_eq!(second["removed"], 2);
 }
 
+#[test]
+fn archive_before_prepare_is_non_destructive_and_commit_checks_exact_rows() {
+    let (_dir, engine) = temp_engine("archive_prepare");
+    call(&engine, "sessions.upsert", json!({"id":"s1"}));
+    append_events(&engine, "s1", 5, 1000, 10);
+    let mut params = json!({"session_id":"s1", "before_ts":2000, "limit":2, "keep_types":["tool_call"]});
+    let count = || call(&engine, "events.count", json!({"session_id":"s1"}))["count"].clone();
+    let batch = call(&engine, "events.archive_prepare", params.clone());
+    assert_eq!(batch["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["removed"], 0);
+    assert_eq!(count(), 5);
+    assert_eq!(call(&engine, "events.archive_prepare", params.clone()), batch);
+    assert!(dispatch(&engine, "events.archive_commit", &params).is_err());
+    params["archived_rows"] = batch["rows"].clone();
+    let mut wrong = params.clone();
+    wrong["archived_rows"][0]["payload"] = json!("stale");
+    assert!(dispatch(&engine, "events.archive_commit", &wrong).is_err());
+    assert_eq!(count(), 5);
+    call(&engine, "events.append", json!({
+        "session_id":"s1", "event_type":"turn_end", "payload":{}, "timestamp":1111
+    }));
+    let committed = call(&engine, "events.archive_commit", params.clone());
+    assert_eq!(committed["removed"], 2);
+    // 并发归档或崩溃重放旧确认时，下一页不许被当成已写盘的这一批删掉。
+    let repeated = call(&engine, "events.archive_commit", params);
+    assert_eq!(repeated["removed"], 0);
+    assert_eq!(count(), 4);
+    let remaining = call(&engine, "events.list", json!({"session_id":"s1","limit":100}));
+    assert!(remaining["items"].as_array().unwrap().iter().any(|r| r["type"] == "turn_end"));
+}
+
+#[test]
+fn archive_before_prepare_never_returns_a_single_row_over_wire_budget() {
+    let (_dir, engine) = temp_engine("archive_wire_budget");
+    call(&engine, "sessions.upsert", json!({"id":"s1"}));
+    let payload = json!("\"".repeat(4_500_000));
+    call(&engine, "events.append", json!({
+        "session_id":"s1", "event_type":"turn_end", "payload":payload, "timestamp":1
+    }));
+    let result = dispatch(&engine, "events.archive_prepare", &json!({
+        "session_id":"s1", "before_ts":2, "limit":10, "keep_types":[]
+    }));
+    assert!(result.is_err(), "首行超过 JSON 编码预算必须报错而不归档");
+    assert_eq!(call(&engine, "events.count", json!({"session_id":"s1"}))["count"], json!(1));
+}
+
 /// PRUNE-1：只删「早于 TTL 且不在最近 keep 条里」的事件；meta 永不删；重复执行幂等。
 #[test]
 fn prune_older_than_keeps_tail_and_meta() {

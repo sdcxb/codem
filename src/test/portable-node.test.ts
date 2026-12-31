@@ -31,7 +31,7 @@ vi.mock("../core/zvec-grep/runtime", () => ({
   pickNodeLtsVersion: (...a: unknown[]) => pickLtsMock(...a),
 }));
 
-import { installPortableNode } from "../core/portable-node";
+import { findPortableNode, installPortableNode } from "../core/portable-node";
 
 const TARGET = "C:\\appdata\\portable-node\\runtime";
 
@@ -51,6 +51,40 @@ beforeEach(() => {
 });
 
 describe("PORTABLE-NODE：便携版 Node 的下载契约", () => {
+  it("PN-FIND-1：共享递归查找返回嵌套 node.exe，遇到不可读目录继续安全失败", async () => {
+    listDirectoryMock.mockImplementation(async (dir: string) => {
+      if (dir === TARGET) return [
+        { name: "unreadable", path: `${TARGET}\\unreadable`, isDirectory: true },
+        { name: "runtime", path: `${TARGET}\\runtime`, isDirectory: true },
+      ];
+      if (dir.endsWith("unreadable")) throw new Error("denied");
+      if (dir.endsWith("runtime")) return [
+        { name: "node-v24", path: `${TARGET}\\runtime\\node-v24`, isDirectory: true },
+      ];
+      if (dir.endsWith("node-v24")) return [
+        { name: "NODE.EXE", path: `${TARGET}\\runtime\\node-v24\\NODE.EXE`, isDirectory: false },
+      ];
+      return [];
+    });
+
+    await expect(findPortableNode(TARGET)).resolves.toBe(`${TARGET}\\runtime\\node-v24\\NODE.EXE`);
+    expect(listDirectoryMock.mock.calls.map(([dir]) => dir)).toEqual([
+      TARGET,
+      `${TARGET}\\unreadable`,
+      `${TARGET}\\runtime`,
+      `${TARGET}\\runtime\\node-v24`,
+    ]);
+  });
+
+  it("PN-FIND-2：zvec 的状态、在线、离线路径都引用共享查找实现", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const source = fs.readFileSync(path.join(__dirname, "../core/zvec-grep/service.ts"), "utf8");
+    expect(source).toContain("import { findPortableNode, installPortableNode } from \"../portable-node\";");
+    expect(source).not.toMatch(/async function findPortableNode\(/);
+    expect((source.match(/findPortableNode\(/g) ?? []).length).toBeGreaterThanOrEqual(3);
+  });
+
   it("PN-1：目标目录里已经有 node.exe ⇒ **不下载**，直接复用它", async () => {
     listDirectoryMock.mockResolvedValue([
       { name: "node.exe", path: `${TARGET}\\node.exe`, isDirectory: false },

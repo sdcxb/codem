@@ -41,7 +41,7 @@ import {
   type ContextEpoch,
 } from "../context/context-view";
 
-export type DisplaySwitchState = "unknown" | "no" | "yes";
+type DisplaySwitchState = "unknown" | "no" | "yes";
 
 export interface DisplayToken {
   timestamp: number;
@@ -106,7 +106,7 @@ function normalizeSwitch(value: unknown): DisplaySwitchState {
  * 把落库的 epoch JSON 归一成 `ContextEpoch`（与 `readContextEpoch` 同一套默认值）。
  * 坏数据返回 null：宁可"没有缓存"（回落扫描），也不拿半截 metadata 去裁视图。
  */
-export function normalizeStoredEpoch(value: unknown): ContextEpoch | null {
+function normalizeStoredEpoch(value: unknown): ContextEpoch | null {
   if (!value || typeof value !== "object") return null;
   const o = value as Record<string, unknown>;
   if (typeof o.epochId !== "string" || o.epochId.length === 0) return null;

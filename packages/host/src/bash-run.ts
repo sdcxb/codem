@@ -27,6 +27,7 @@ export interface BashRunResult {
   isError: boolean;
   exitCode: number | null;
   timedOut: boolean;
+  cancelled: boolean;
   durationMs: number;
 }
 
@@ -34,9 +35,9 @@ const OUTPUT_CAP = 120_000;
 
 export async function executeBash(opts: BashRunOptions): Promise<BashRunResult> {
   const command = opts.command.trim();
-  if (!command) return { output: "Error: command 不能为空", isError: true, exitCode: null, timedOut: false, durationMs: 0 };
+  if (!command) return { output: "Error: command 不能为空", isError: true, exitCode: null, timedOut: false, cancelled: false, durationMs: 0 };
   if (command.length > 20_000) {
-    return { output: "Error: command 太长（>20000 字符）", isError: true, exitCode: null, timedOut: false, durationMs: 0 };
+    return { output: "Error: command 太长（>20000 字符）", isError: true, exitCode: null, timedOut: false, cancelled: false, durationMs: 0 };
   }
 
   const base = resolve(opts.workspace);
@@ -47,17 +48,25 @@ export async function executeBash(opts: BashRunOptions): Promise<BashRunResult> 
       isError: true,
       exitCode: null,
       timedOut: false,
+      cancelled: false,
       durationMs: 0,
     };
   }
 
+  // AbortSignal 不会重放 abort 事件；审批前和等待后都要检查，取消不能被误报为用户拒绝。
+  const notStarted: BashRunResult = {
+    output: "命令未执行（已取消）", isError: true, exitCode: null, timedOut: false, cancelled: true, durationMs: 0,
+  };
+  if (opts.signal?.aborted) return notStarted;
   const decision = await opts.approve();
+  if (opts.signal?.aborted) return notStarted;
   if (!decision.allowed) {
     return {
       output: `命令未执行（用户拒绝${decision.note ? `：${decision.note}` : ""}）`,
       isError: true,
       exitCode: null,
       timedOut: false,
+      cancelled: false,
       durationMs: 0,
     };
   }
@@ -72,6 +81,7 @@ export async function executeBash(opts: BashRunOptions): Promise<BashRunResult> 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
     let finished = false;
     const append = (prev: string, chunk: Buffer) =>
       prev.length >= OUTPUT_CAP ? prev : prev + chunk.toString("utf8").slice(0, OUTPUT_CAP - prev.length);
@@ -110,15 +120,17 @@ export async function executeBash(opts: BashRunOptions): Promise<BashRunResult> 
       const ms = Date.now() - started;
       const parts = [
         `$ ${command}`,
-        timedOut ? `(已超时 ${timeoutMs}ms，进程树已终止)` : `(exit ${code ?? "null"}，${ms}ms)`,
+        timedOut ? `(已超时 ${timeoutMs}ms，进程树已终止)` : cancelled ? "(已取消，进程树已终止)" : `(exit ${code ?? "null"}，${ms}ms)`,
         stdout ? `--- stdout ---\n${stdout.trimEnd()}` : "",
         stderr ? `--- stderr ---\n${stderr.trimEnd()}` : "",
       ].filter(Boolean);
       done({
         output: parts.join("\n"),
-        isError: timedOut || (code ?? 0) !== 0,
+        // 启动失败、被信号终止的退出码都可能是 null；只有明确的 0 代表成功。
+        isError: timedOut || cancelled || code === null || code !== 0,
         exitCode: code,
         timedOut,
+        cancelled,
         durationMs: ms,
       });
     };
@@ -128,7 +140,9 @@ export async function executeBash(opts: BashRunOptions): Promise<BashRunResult> 
       killTree();
     }, timeoutMs);
     const onAbort = () => {
-      timedOut = true;
+      if (finished || timedOut) return;
+      clearTimeout(timer);
+      cancelled = true;
       killTree();
     };
     opts.signal?.addEventListener?.("abort", onAbort, { once: true });

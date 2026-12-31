@@ -73,7 +73,7 @@
       "reasonKind": "loud-throw",
       "reason": "`forkSession` 在会话行没落地时**显式 throw**（调用方拿到异常、分叉当场失败），不是 report 哨兵；这个字符串只用来让 UI 显示原因，不会被 quiet-log 抑制。",
       "evidence": {
-        "line": 399,
+        "line": 428,
         "function": "forkSession",
         "snippet": "分叉失败：源会话不存在或写入未被接受"
       }

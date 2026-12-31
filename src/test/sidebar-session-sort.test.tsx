@@ -20,6 +20,8 @@ import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { useProjectStore } from "../core/store";
 import { Sidebar } from "../components/Sidebar";
+import { TooltipProvider } from "../components/ui/tooltip";
+import { S } from "../core/i18n/lang";
 import * as SessionStorage from "../core/storage/session";
 import { SESSION_SORT_SETTING_KEY } from "../core/session/session-sort";
 import { getSetting } from "../core/storage/settings";
@@ -110,6 +112,31 @@ afterEach(() => {
 });
 
 describe("SORT-UI：侧栏排序入口（O-57）", () => {
+  it("NAV-1：从项目外连续点击同项目两条会话，旧选择不许延迟覆盖新选择", () => {
+    vi.useFakeTimers();
+    try {
+      seedStore();
+      useProjectStore.setState({ currentProject: null });
+      const { getByText } = render(<Sidebar identity={null} />);
+      fireEvent.click(getByText(PROJECT.name));
+      fireEvent.click(getByText("AAA"));
+      fireEvent.click(getByText("BBB"));
+      expect(useProjectStore.getState().currentSession?.id).toBe("sess-b");
+      act(() => vi.advanceTimersByTime(1000));
+      expect(useProjectStore.getState().currentSession?.id).toBe("sess-b");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("NAV-2：折叠侧栏的全局新建会话不能只清空消息还指向旧会话", () => {
+    const old = { ...SessionStorage.listSessions(PROJECT.id)[0], projectId: "" };
+    useProjectStore.setState({ currentProject: null, currentSession: old, sessions: [old] });
+    const { getByRole } = render(<TooltipProvider><Sidebar identity={null} collapsed /></TooltipProvider>);
+    fireEvent.click(getByRole("button", { name: S.sidebar.newChat.zh }));
+    const next = useProjectStore.getState().currentSession;
+    expect(next?.projectId).toBe("");
+    expect(next?.id).not.toBe(old.id);
+  });
+
   it("SORT-UI-1：默认档 = 最近对话 · 倒序（与升级前逐字一致），菜单四项齐全且当前档被标出", async () => {
     const container = await act(async () => renderSidebar());
 

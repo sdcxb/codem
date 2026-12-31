@@ -1,16 +1,14 @@
 /**
- * 事件保留（2026-10-29）：把过期的高频事件**先归档到文件、再从索引删除**。
+ * 事件保留：先无损预读，append_file sync 成功后按整行精确确认删除。
  *
  * 为什么不是直接 `events.prune_older_than`：那条命令除 `session_meta` 外**全删**，
  * 而 `compaction` / `tool_call` / `tool_result` 是不可重建的（快照压缩会丢配对与时间上下文）。
- * 引擎新增的 `events.archive_before` 只删 `keep_types` 之外的类型，并把被删行返回；
- * 本模块负责把返回行写成 JSONL，再让下一次维护继续。
+ * 旧 `events.archive_before` 保留兼容；生产采用 prepare → durable append → commit，失败不丢行。
  *
  * 默认策略（可由设置覆盖）：90 天；保留 `session_meta` / `compaction` / `tool_call` /
  * `tool_result`；每次维护最多处理 100 个会话 × 每会话 2000 条，避免启动被拖住。
  *
- * 失败语义：归档写盘失败时**如实上报**（这批行已经从索引删除，文本事件仍可从会话 JSONL
- * 重建，但归档文件缺失）；不静默吞。
+ * 失败语义：append 失败时不 commit，下一次维护仍能 prepare 同一批。
  */
 import path from "node:path";
 import { appendFile } from "../file-api";
@@ -44,7 +42,7 @@ export interface EventArchiveResult {
 
 /** 归档目录按**本地日**分桶（与 UI 的「今天」同口径） */
 
-function readEventRetentionConfig(): EventRetentionConfig {
+export function readEventRetentionConfig(): EventRetentionConfig {
   const raw = getSettingJSON<Partial<EventRetentionConfig>>(EVENT_RETENTION_SETTING, {});
   const days = Number(raw.days ?? 90);
   const keepTypes = Array.isArray(raw.keepTypes) && raw.keepTypes.length > 0
@@ -58,7 +56,7 @@ function readEventRetentionConfig(): EventRetentionConfig {
 }
 
 /** 写入保留策略（设置面板/维护首次落地都用这一处；与 `readEventRetentionConfig` 成对） */
-function setEventRetentionConfig(partial: Partial<EventRetentionConfig>): EventRetentionConfig {
+export function setEventRetentionConfig(partial: Partial<EventRetentionConfig>): EventRetentionConfig {
   const next = { ...readEventRetentionConfig(), ...partial };
   setSettingJSON(EVENT_RETENTION_SETTING, next);
   return next;
@@ -80,23 +78,26 @@ export async function archiveSessionEventsBefore(
   if (!hasStoragePort()) return 0;
   const port = getStoragePort();
   if (!port.data.command) return 0; // 测试双/旧端口没有结构化命令：不做（不是失败）
-  const keepTypes = opts.keepTypes ?? [...DEFAULT_EVENT_KEEP_TYPES];
+  // 自定义列表只能补充保留项；不能让一次配置修改把不可重建的语义事件移出在线库。
+  const keepTypes = [...new Set([...DEFAULT_EVENT_KEEP_TYPES, ...(opts.keepTypes ?? [])])];
   const limit = Math.min(Math.max(opts.limit ?? 500, 1), 1000);
   const maxBatches = Math.max(opts.maxBatches ?? 4, 1);
 
   let archived = 0;
   for (let batch = 0; batch < maxBatches; batch += 1) {
+    const params = {
+      session_id: sessionId,
+      before_ts: beforeTs,
+      keep_types: keepTypes,
+      limit,
+    };
     const res = await port.data.command<{ removed?: number; rows?: Array<Record<string, unknown>> }>(
-      "events.archive_before",
-      {
-        session_id: sessionId,
-        before_ts: beforeTs,
-        keep_types: keepTypes,
-        limit,
-      },
+      "events.archive_prepare",
+      params,
     );
-    const rows = Array.isArray(res?.rows) ? res.rows : [];
-    if (!res?.removed || rows.length === 0) break;
+    if (!Array.isArray(res?.rows) || res.removed !== 0) throw new Error("归档预读未返回有效的只读批次");
+    const rows = res.rows;
+    if (rows.length === 0) break;
 
     try {
       const base = (await resolveDataRoot()).root;
@@ -104,14 +105,23 @@ export async function archiveSessionEventsBefore(
       const dir = path.join(base, "archives", "events", day);
       const file = path.join(dir, `${safeName(sessionId)}.jsonl`);
       // `append_file`（Rust）会递归创建父目录，这里不需要额外 mkdir
-      const lines = rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+      // Rust append_file_impl uses writeln! and supplies the final newline itself.
+      const lines = rows.map((r) => JSON.stringify(r)).join("\n");
       await appendFile(file, lines);
+      const commit = await port.data.command<{ removed?: number }>("events.archive_commit", {
+        ...params,
+        archived_rows: rows,
+      });
+      if (commit?.removed === 0) break; // 并发维护已确认同一批，不重复计数
+      if (commit?.removed !== rows.length) {
+        throw new Error(`归档已写入但索引确认不完整（期望 ${rows.length}，删除 ${String(commit?.removed)}）`);
+      }
     } catch (e) {
       /**
-       * 行已经从索引删除；归档失败必须可见。不抛给维护（否则整轮维护失败），
-       * 但调用方能在日志/返回值里看到缺口。
+        * append 或 commit 失败都必须可见。append 失败保留索引行；commit 失败可安全重试，
+        * 因此维护不能将它记作已成功归档。
        */
-      console.error(`[event-archive] 会话 ${sessionId} 的归档写盘失败（${rows.length} 行）:`, e);
+      console.error(`[event-archive] 会话 ${sessionId} 的归档写盘或确认失败（${rows.length} 行）:`, e);
       throw e;
     }
     archived += rows.length;
@@ -154,6 +164,7 @@ export async function runEventArchiveMaintenance(
   const maxSessions = Math.max(opts.maxSessions ?? 100, 1);
   let sessions = 0;
   let archived = 0;
+  let failedSessions = 0;
   try {
     const page = await getStoragePort().data.query<{ id: string }>("crud.list", {
       table: "sessions",
@@ -168,13 +179,15 @@ export async function runEventArchiveMaintenance(
       try {
         archived += await archiveSessionEventsBefore(sid, beforeTs, { keepTypes: cfg.keepTypes });
       } catch (e) {
+        failedSessions += 1;
         console.warn(`[event-archive] 会话 ${sid} 归档失败（继续下一个）:`, e);
       }
     }
-    setSettingJSON(EVENT_ARCHIVE_LAST_RUN, now);
-    return { sessions, archived };
+    if (failedSessions === 0) setSettingJSON(EVENT_ARCHIVE_LAST_RUN, now);
+    return failedSessions === 0
+      ? { sessions, archived }
+      : { sessions, archived, skipped: `partial: ${failedSessions} session(s) failed; retry remains enabled` };
   } catch (e) {
-    setSettingJSON(EVENT_ARCHIVE_LAST_RUN, now);
     return { sessions, archived, skipped: `error: ${e instanceof Error ? e.message : String(e)}` };
   }
 }

@@ -1,0 +1,44 @@
+{
+  "description": "设置页展示真实项目路径并提供单一真源的事件归档配置入口与写后确认",
+  "mutations": [
+    {
+      "id": "MUT-1 Layered project path 被语言条件吞掉",
+      "why": "SETTINGS-PATH-1：有当前项目路径时必须展示路径本身，不能因语言条件优先级而展示未选择占位",
+      "patches": [
+        {
+          "file": "src/components/LayeredSettingsPanel.tsx",
+          "from": "{currentProject?.path || (zh ? \"(未选择)\" : \"(none)\")}",
+          "to": "{currentProject?.path || zh ? \"(未选择)\" : \"(none)\"}"
+        }
+      ],
+      "tests": ["src/test/event-retention-settings-ui.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 归档配置保存绕开写后确认",
+      "why": "EVENT-RETENTION-UI-1：设置界面不得把排队写入误报成已保存；必须使用现有 settings write probe/flush",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "            const report = await flushSettingsWrites(probe);",
+          "to": "            const report = { accepted: true, portFailures: 0, areas: [], pending: 0, newFailures: 0, newAreas: [], settled: false };"
+        }
+      ],
+      "tests": ["src/test/event-retention-settings-ui.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 保存等待期间仍允许改值",
+      "why": "EVENT-RETENTION-UI-2：await 确认期间用户不能编辑或再次保存，否则成功状态与持久化内容可能错位",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "className=\"sp-btn sp-btn--sm sp-btn--primary\"\n        disabled={eventRetentionSaving}\n        onClick={async () => {",
+          "to": "className=\"sp-btn sp-btn--sm sp-btn--primary\"\n        onClick={async () => {"
+        }
+      ],
+      "tests": ["src/test/event-retention-settings-ui.test.tsx"],
+      "expectRed": true
+    }
+  ]
+}

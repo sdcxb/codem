@@ -4,7 +4,7 @@
  * WS3：数据源改成**分页**入口，mock 也按页给（`readContextHistoryPage` + 计数）。
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { createFakeStoragePort } from "./fake-storage-port";
 import { setStoragePort } from "../core/storage/port";
@@ -36,6 +36,8 @@ vi.mock("../core/storage/context-history", () => ({
 }));
 
 import { FullHistoryPanel } from "../components/FullHistoryPanel";
+import { readContextHistoryCounts, readContextHistoryPage } from "../core/storage/context-history";
+import { listContextEpochs } from "../core/storage/context-epochs";
 
 afterEach(() => {
   cleanup();
@@ -62,4 +64,31 @@ it("FH-7: 切到空会话后不残留上一个会话的检查点索引", async (
   rerender(createElement(FullHistoryPanel, { open: true, sessionId: "s2", onClose: () => {} }));
   await screen.findByText("这个会话还没有历史消息。");
   await waitFor(() => expect(screen.queryByText(/检查点索引/)).toBeNull());
+  expect(await listContextEpochs("s2"), "旧会话的 marker 不得被投影写入空会话").toHaveLength(0);
+});
+
+it("FH-7b：旧会话迟到的隐藏计数不许给空会话显示回填入口", async () => {
+  let release!: () => void;
+  vi.mocked(readContextHistoryCounts).mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ total: 25, visible: 1, hidden: 24 });
+  }));
+  const { rerender } = render(<FullHistoryPanel open sessionId="s1" onClose={() => {}} />);
+  await screen.findByText(/历史 1 条/);
+  rerender(<FullHistoryPanel open sessionId="s2" onClose={() => {}} />);
+  await screen.findByText("这个会话还没有历史消息。");
+  await act(async () => release());
+  expect(screen.queryByText(/旧压缩隐藏 24 条/)).toBeNull();
+});
+
+it("FH-7c：旧会话迟到的分页错误不许覆盖新会话的空态", async () => {
+  let rejectOld!: (error: Error) => void;
+  vi.mocked(readContextHistoryPage).mockImplementationOnce(() => new Promise((_resolve, reject) => {
+    rejectOld = reject;
+  }));
+  const { rerender } = render(<FullHistoryPanel open sessionId="s1" onClose={() => {}} />);
+  rerender(<FullHistoryPanel open sessionId="s2" onClose={() => {}} />);
+  await screen.findByText("这个会话还没有历史消息。");
+  await act(async () => rejectOld(new Error("old session failed")));
+  expect(screen.queryByTestId("history-unavailable")).toBeNull();
+  expect(screen.getByText("这个会话还没有历史消息。")).toBeTruthy();
 });

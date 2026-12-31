@@ -11,6 +11,7 @@
 
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { TextDecoder } from "node:util";
 
 import { HostError } from "./errors";
 import { resolveInsideRoot } from "./tools";
@@ -65,10 +66,23 @@ export async function readWorkspaceFile(
   const info = await stat(abs);
   if (!info.isFile()) throw new HostError("INVALID_PARAMS", `不是普通文件：${path}`);
   const buf = await readFile(abs);
-  if (buf.includes(0)) {
-    return { path, size: info.size, truncated: false, text: "", encoding: "binary" };
+  const binary: WorkspaceFileText = { path, size: info.size, truncated: false, text: "", encoding: "binary" };
+  if (buf.includes(0)) return binary;
+  let text: string;
+  try {
+    // 与桌面网关一致：剥开头的 BOM，非法 UTF-8 不展示替换字符。
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return binary;
   }
-  const text = buf.toString("utf8");
-  const slice = text.slice(Math.max(0, offset), Math.max(0, offset) + Math.max(1, limit));
-  return { path, size: info.size, truncated: slice.length < text.length, text: slice, encoding: "utf8" };
+  // Rust chars() 按码点计数；只扫描到窗口末尾，避免把整个文件展开成字符数组。
+  const start = Math.max(0, offset);
+  const end = start + Math.max(1, limit);
+  let index = 0, from = 0, to = 0;
+  for (const ch of text) {
+    if (index >= end) break;
+    to += ch.length;
+    if (index++ < start) from = to;
+  }
+  return { path, size: info.size, truncated: to < text.length, text: text.slice(from, to), encoding: "utf8" };
 }

@@ -1,0 +1,31 @@
+{
+  "description": "当前接手入口头部基线与交接命令输出必须和源码版本一致",
+  "mutations": [
+    {
+      "id": "MUT-1 当前入口重新退化为全文版本搜索",
+      "why": "正文含新版本不能掩盖头部旧基线；独立夹具的旧版本入口必须失败",
+      "patches": [
+        {
+          "file": "tools/docs/project-guide-lib.mjs",
+          "from": "    if (versions[0] !== facts.version) {",
+          "to": "    if (!readText(p).includes(facts.version)) {"
+        }
+      ],
+      "tests": ["src/test/project-guide-freshness.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 交接命令重新使用硬编码旧版本",
+      "why": "正常CLI入口输出必须读取源码配置的当前版本",
+      "patches": [
+        {
+          "file": "tools/handoff/prompt.mjs",
+          "from": "process.stdout.write(`当前源码版本 ${version}\\n\\n${prompt.trim()}\\n`);",
+          "to": "process.stdout.write(`当前源码版本 1.18.27\\n\\n${prompt.trim()}\\n`);"
+        }
+      ],
+      "tests": ["src/test/handoff-prompt-command.test.ts"],
+      "expectRed": true
+    }
+  ]
+}

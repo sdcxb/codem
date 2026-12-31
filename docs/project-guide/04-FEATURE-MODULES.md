@@ -1,9 +1,9 @@
 # 04 · 功能模块全清单（按域）
 
-> 基线：1.17.0（待发布）｜ 2026-11-03
-> 本文是**当前状态**的功能目录，不是逐条宣传语。功能叶子库见 `docs/CODEM-FEATURES.md`（2779 条，2026-09-09/10-22 生成）；本文在其上做“域 → 关键功能 → 入口 → 证据 → 成熟度”的重编，并补 10 月/11 月新增项。
+> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；运行/测试证据见 `09-CURRENT-STATE.md`）
+> 本文按功能域索引源码和实际入口。§0 旧叶子库、§16 历史节点仅供沿革对照，不能用来判断功能仍在。
 >
-> 成熟度：**稳定** = 有判据 + 真机使用；**可用** = 有入口/判据但边界明确；**受限** = 依赖外部条件；**占位/不可达** = 代码在但当前无入口或未接线。
+> **稳定**指常规产品路径；**可用**指有入口但边界明确；**受限**依赖外部条件。源码接线不等于本轮实机验证，模型、设备、性能证据另见 09。
 
 ---
 
@@ -31,7 +31,7 @@
 | slice18 | LLM 工具全集 | 31 | 52 |
 | **合计** | | **362** | **2779** |
 
-> 这是 2026-09-09 的代码审计口径；10 月新增的项目工作台、OFM、DeepSeek 搜索、插件详情页等**不在其中**，已补在 §16。
+> 这是 2026-09-09 的历史审计口径，不含后来的项目工作台、文档索引、设备同步等；当前入口见下表。
 
 ---
 
@@ -51,14 +51,16 @@
 | 工具卡：Terminal/Diff/Read/Search/Web | 消息内 | `ToolCallCard.tsx`、`ToolCallGroup.tsx` | 稳定 |
 | Diff 统一/分屏 + 行号 | 工具卡 | `DiffBlockCard.tsx`、`diff-view.ts` | 稳定 |
 | 图片画廊 / 共享元素转场 | 图片附件 | `ImageGallery.tsx`、`view-transition.ts` | 稳定 |
-| 上下文水位条 | 对话顶部 | `WaterLevelBanner.tsx` | 稳定 |
+| 上下文水位 | 上下文面板、右栏 | `ContextMonitor.tsx`、`RightSidebar.tsx` | 自动压缩不再弹主聊天横幅 |
 | 上下文面板（手动压缩/统计） | 对话头 → 上下文 | `ContextMonitor.tsx` | 可用（默认不展开） |
 | 轨迹 / 智能体 / 快照 / 侧会话面板 | 对话头开关 | `TrajectoryPanel`、`AgentPanel`、`SnapshotPanel`、`SideSessionPanel` | 可用 |
-| 会话搜索（当前会话） | 对话头搜索 | `ChatPanel` 搜索弹窗 | 稳定 |
+| 当前窗口搜索 / 完整历史 | 对话内搜索、完整历史面板 | `ChatPanel`、`FullHistoryPanel`、`storage/thread-history.ts` | 区分已加载窗口和全会话回查 |
+| 虚拟列表与会话全轮次导航 | 消息右侧导航轨 | `VirtualChatList`、`ScrollbarMarkers`、`storage/turn-outline.ts` | 支持跳到未加载轮次并返回最新 |
+| 逐轮交付卡 | 收尾消息、文件预览 | `present.ts` → `MessageBubble` / `TurnDeliverables` | 只展示合格产物，不以回复中的路径自动代替声明 |
 | 会话总览 / 关闭确认 | 消息头/关闭 | `ConversationOverview.tsx`、`CloseConfirmDialog.tsx` | 可用 |
 | 任务完成提示音 | 设置 → 外观 | `sound-cues.ts` | 可用（默认关） |
 
-**已知不可达**：`ChatPanel.showWorkbench` 从不置 true ⇒ 分屏 Workbench 永不出现（`ChatPanel.tsx:350,948,1347`）。
+`ChatPanel` 挂载 `GoalModeBar` 与条件显示的 `ContinueBar`。前者恢复目标，后者针对可继续的未完成回合；旧 `showWorkbench` 分屏已删除，工作台入口是 `PanelSidebar`。
 
 ---
 
@@ -66,15 +68,16 @@
 
 | 功能 | 入口 | 证据 | 状态 |
 |---|---|---|---|
-| Agent 主循环（无固定 token/迭代上限） | 自动 | `agentic-loop.ts::run` | 稳定 |
+| Agent 主循环（无默认固定迭代上限） | 自动 | `agentic-loop.ts::run` | 仍受预算、窗口、停滞和中止约束 |
 | 模型感知上下文窗口 | 自动 | `resolveModelContextWindow`、`TokenTracker` | 稳定 |
-| 自动压缩（70% 阈值 / 保留 40% / 最近 3 轮不切） | 自动 | `doCompactMessages`、`compaction-budget.ts` | 稳定（真机边界见 09） |
+| 后台软压缩、前台检查点 | 回合空闲 / 模型上下文压力 | `context/background-compaction.ts`、`doCompactMessages` | 模型视图裁剪，不删聊天原文；极端长轮受预算约束 |
+| Session Brief / 换段与原话检索 | 压缩后注入、历史工具 | `context/session-brief.ts`、`segment-switch.ts`、`llm/tools/thread-history.ts` | 初始目标、最近诉求及约束保留原话，正文全文检索与工具参数/结果精确检索并用 |
 | 工具输出折叠 | 自动 | `tool-output-fold.ts`、`context-fold.ts` | 稳定 |
 | 旧工具参数折叠 | 自动 | `write/edit/multi_edit` 只留 path | 稳定 |
 | 前缀缓存稳定性 | 自动 | `prompt.ts` 缓存边界、尾部易变消息 | 稳定 |
-| 多模型：MiMo/OpenAI/Anthropic/DeepSeek/Moonshot/Gemini/Ollama/自定义 | 设置 → 模型 / 对话模型选择器 | `provider.ts`、`SettingsPanel`、`model-config.ts` | 稳定 |
-| 免费模型插件（OFM） | 插件管理 → Our Free Model | `free-model-plugin/service.ts`、`src-tauri/src/ofm.rs` | 受限（上游政策） |
-| 模型可用性/模态标注 | 模型列表 | `model-index.ts`、`catalog-health.ts` | 稳定 |
+| 多模型：MiMo/OpenAI/Anthropic/DeepSeek/Moonshot/Gemini/AI Code With/Ollama/自定义 | 设置 → 通用或 Ollama / 对话模型选择器 | `provider.ts`、`SettingsPanel`、`model-config.ts` | 可用；能力与账号相关 |
+| Weilai API 多服务商模型 | 设置 → 通用（OpenAI / Anthropic / DeepSeek / Kimi / 智谱 GLM / MiniMax 六组独立 Key） | `provider/llm-weilaiapi-provider.ts`、`llm/weilaiapi-catalog.ts`、`weilai-transport.ts` | 各组独立刷新 `/v1/models`，合并展示，过滤非对话项 |
+| 输出上限与用量 | 设置 → 通用 / 用量统计 | `provider.ts`、`UsageStats.tsx`、`TokenPricesPanel.tsx` | 输出配置与目录元数据不同；支持按模型、服务商日预算 |
 | 推理强度（low→ultra） | 对话模型菜单 | `reasoning-effort.ts`、`SettingsPanel` | 稳定 |
 | 视觉代理（图片→文本描述） | 设置 → 多模态 | `vision-proxy.ts` | 可用 |
 | 多模态：TTS/STT/ImageGen/Embedding/Ollama | 设置 → 多模态/语音/Ollama | `multimodal.ts`、`voice`、`ollama-provider.ts` | 可用 |
@@ -96,7 +99,11 @@
 
 **任务/计划**：`update_plan`、`create_goal/get_goal/update_goal`、`show_todo`、`ask_clarification`、`exit_plan_mode`、`project_report`、`workflow`、`squad_*`、`issue_*`。
 
-**知识与技能**：`load_skill`、`search_notebook`、`note_create/edit/link`、`codegraph`、`zvec_grep_*`、MCP 工具/资源。
+**知识与技能**：`load_skill`、`search_notebook`、`create_note`、`edit_note`、`link_notes`、`delete_note`、CodeGraph、`zvec_grep_*`、MCP 工具/资源。会话级 `notes_*` 与笔记本区分。
+
+**项目文档**：附件投递或路径摄取 → `core/document/` → Rust `documents/` → `documents/index.db`。`doc_outline`、`doc_search`、`doc_read`、`doc_status`、`doc_cross_search`、`doc_ledger`、`doc_compile` 分别支撑目录、检索、阅读、进度、跨文档、台账和编排；OCR/向量依赖运行资源与模型。与知识笔记本 RAG 分开。
+
+**历史与记忆**：`thread_history_search/read`、`thread_segment_list` 面向本会话；`session_search` 跨会话；`memory_search` / `memory_read` 读取记忆。`present` 声明可交付文件，不负责生成文件。
 
 **联网**：`web_search`（MiMo/Exa/Perplexity/DeepSeek 后端）、`web_fetch`（DeepSeek Fetch）、`github_tool`、`figma_fetch`、`browser_automate`。
 
@@ -107,7 +114,7 @@
 - plan 模式隐藏写工具；
 - 无文档附件时隐藏 `read_attachment`；
 - 延迟工具不进每轮 schema；
-- 并发白名单只读工具。
+- 并发按工具契约判定，未注入查询器才用白名单；破坏性和等待用户输入的工具独占。
 
 ---
 
@@ -118,17 +125,17 @@
 | 技能安装（仓库/本地/ZIP） | 技能管理 | `core/skill/installer.ts`、`SkillManager.tsx` | 稳定 |
 | 技能市场（GitHub Trees API） | 技能管理 → 市场 | `skill-market-client.ts` | 可用 |
 | `SKILL.md` 渐进式加载 | `load_skill` | `src/core/llm/tools/load-skill.ts` | 稳定 |
-| 内置技能包（PPT 74 风格等） | `core/skills/` | 102 文件 | 可用 |
-| 插件管理（启停/详情/依赖/服务/风险） | 设置 → 插件管理 | `PluginManager.tsx`、`plugin-manager-service.ts` | 稳定 |
+| 内置技能包 | `core/skills/` | `SKILL.md` 与资源目录 | 可用 |
+| 插件管理（启停/详情/依赖/服务/风险） | 侧栏 → 插件管理 | `PluginManager.tsx`、`plugin-manager-service.ts` | 稳定 |
 | 外部 DSH 插件检查更新/升级 | 插件管理 → 已安装 | `external-dsh-plugins.ts` | 可用 |
 | 插件市场（内置 + DSH 目录） | 插件管理 → 市场 | `plugin-market/`、`builtin-registry.ts` | 可用 |
 | Cordis DI / YAML 装配 | 自动 | `core/cordis/`、`plugin-loader/yaml-loader.ts` | 稳定 |
 | UI 槽位（single/list/keyed/chain） | 自动 | `core/slots/`、`SlotBridge` | 稳定 |
-| MCP 服务器管理/市场/连接 | 设置 → MCP / 插件 | `core/mcp/mcp.ts`、`McpManager.tsx` | 可用 |
+| MCP 服务器管理/市场/连接 | 侧栏 → MCP | `core/mcp/mcp.ts`、`McpManager.tsx` | 可用 |
 | MCP 工具/资源/提示 | 自动 | `mcp-resources-tool.ts` | 可用 |
 | CodeGraph（代码图谱/索引） | 设置 → 代码图谱 | `src/core/llm/tools/codegraph-tool.ts`、`codegraph_install` 命令 | 可用 |
 | zvec-grep 语义检索 | 插件/工具 | `core/zvec-grep/` | 实验 |
-| JS 沙箱（run_code/workflow） | 工具 | `src-tauri/js_sandbox*.rs` | 可用 |
+| JS 沙箱（run_code/workflow） | 工具 | `src-tauri/src/js_sandbox*.rs` | 可用 |
 | 动态插件（cordis_*） | 工具 | `dynamic-plugin-tools.ts` | 实验 |
 
 ---
@@ -155,6 +162,7 @@
 | 功能 | 入口 | 证据 | 状态 |
 |---|---|---|---|
 | 三层记忆（平台/项目/对话） | 记忆管理 | `memory/memory.ts` | 稳定 |
+| 团队记忆、合并与检索索引 | 团队上下文、记忆检索 | `memory/team-memory.ts`、`merge.ts`、`memory-index.ts` | 可用，向量重排按配置 |
 | 自动提取 + 同批合并 + 相似查重 | 回合结束 | `extractMemoriesFromSession`、`candidate-merge.ts`、`similarity.ts` | 稳定 |
 | 待批准 / 批量批准 / 拒绝记录 | 记忆 → 待批准 | `MemoryManager.tsx` | 稳定 |
 | 一键关闭项目级逐条审批 | 待批准区 | `MemoryManager.tsx`、`memory-quick-toggle` 判据 | 稳定 |
@@ -169,18 +177,18 @@
 
 | 功能 | 入口 | 证据 | 状态 |
 |---|---|---|---|
-| 任务中心 8 Tab | 侧栏/标题栏 | `TaskCenter.tsx`、`task-center/*` | 稳定 |
+| 任务中心 8 Tab | 侧栏 → 任务管理 | `TaskCenter.tsx`、`task-center/*` | 稳定 |
 | 概览（运行中/待你/待评审/完成） | Tab overview | `OverviewTab.tsx` | 稳定 |
 | 委派列表 | Tab delegation | `DelegationTab.tsx` | 可用 |
 | 子智能体列表 | Tab subagents | `SubagentsTab.tsx` | 稳定 |
-| 自动化触发器（定时/文件监听） | Tab automation / 设置 | `automation-manager.ts` | 可用 |
+| 自动化触发器（定时/文件监听） | Tab automation | `automation-manager.ts` | 可用 |
 | Issues（创建/状态/优先级/标签/评论/看板） | Tab issues/board | `issue.ts`、`IssueBoard.tsx` | 可用 |
 | 收件箱（全局通知/未读） | Tab inbox | `inbox.ts`、`InboxTab.tsx` | 可用 |
 | 团队模板（Squad）+ 运行时团队 | Tab teams | `squad.ts`、`agent-teams/` | 可用 |
-| 目标（create/get/update） | 工具/GoalBar | `goal.ts` | 可用（GoalBar 默认不渲染） |
+| 长程目标：只读规划、阶段执行、验收、恢复、受控重规划 | 多阶段输入 → 输入区上方 `GoalModeBar` | `goal/runtime.ts`、`planner.ts`、`runner.ts`、`checkpoint.ts` | 可用；权限仍由用户批准，不是旧 GoalBar 槽 |
 | 后台 Jobs（列表/终止） | 抽屉 → 任务 / 底部 jobs | `JobsPanel.tsx`、`job-tools.ts` | 稳定 |
 
-> `automation` 设置分区已变为占位文案“已移至任务管理面板”（`SettingsPanel.tsx:2451-2461`）。
+> `automation` 设置分区只提示前往任务管理，不在这里编辑触发器。
 
 ---
 
@@ -255,19 +263,20 @@
 
 ## 12. 连接与远程（1.17 起：桌面网关 + Android 本机）
 
-> **PC 远程只有一条入口**：桌面远程网关。**Host 只服务 Android 本机模式**（手机自己的数据/项目）。
+> **PC 远程只有一条 Codem 入口**：桌面远程网关。**`packages/host` 服务 Android 本机模式**（手机自己的数据/项目）；设备同步使用的「Host」是网关提供端电脑。
 > 桌面 Host sidecar 与旧 LAN/TLS/二维码配对都已删除；不要再把 Host 写成 “PC 远程入口”。
 
 | 功能 | 入口 | 证据 | 状态 |
 |---|---|---|---|
-| 桌面远程网关（PC 远程唯一入口） | 设置 → 连接手机 | `RemoteGatewaySection.tsx`、`src/core/remote/gateway-*.ts`、`src-tauri/src/phone/gateway/` | 可用（手动启动；发消息/流式/审批/取消、文件树/预览/diff/变更） |
-| 远程访问设置（唯一入口） | 设置 → 连接手机 | `RemoteAccessSettings.tsx`、`SettingsPanel.tsx` | 可用（启动/停止、一次性配对码、已配对设备数） |
-| Android 本机模式 | 手机 App（本机模式） | `packages/host/`、`android-shell/`、共享 UI | 可用（独立 Host/数据/项目；本机模型 Keystore；随机端口 + 本地鉴权） |
-| 手机端共享 UI | 手机/平板 | `src/components/`（Markdown/工具卡/审批卡/文件树/diff/变更/附件） | 可用（只读/可写由能力表决定；暂不支持手机新建会话或上传附件） |
+| 桌面远程网关（PC 远程唯一入口） | 设置 → 连接手机 | `RemoteGatewaySection.tsx`、`remote/gateway-engine.ts`、Rust `phone/gateway/` | 默认自启；新建项目/会话、发送、流式、审批、取消、文件树、预览、diff、变更 |
+| 配对、设备管理 | 设置 → 连接手机 | `RemoteAccessSettings.tsx`、`phone/gateway/pairing.rs` | 一次性码或符合条件的 Tailscale Serve 身份；支持单设备撤销，手动停止撤销全部 |
+| 设备同步 | 设置 → 设备同步 | `DeviceSyncSettings.tsx`、`storage/sync-engine.ts`、`remote/gateway-sync*.ts` | 默认关闭；项目范围、增量事件、首次/落后快照、可选记忆，不搬原始 JSONL 和附件正文 |
+| Android 本机模式 | Flutter 主机面板 → 本机 | `mobile/lib/platform/local_host.dart`、`LocalHostRuntime.java`、`packages/host/` | 手机独立模型、数据和工作区；Keystore 与本地鉴权。arm64 设备表现待验 |
+| 手机/平板 | Flutter 原生客户端、Web 客户端与独立 `android-shell/` | `mobile/lib/features/`、`packages/ui/` | 按 `host.hello` 能力表显示；桌面网关未开放 `attachment.put`、`run.guidance`、`plugins.list` |
 | Agents Anywhere（AA 账号远程） | 设置 → 连接手机 | `AaRemoteSection.tsx`、`aa_account.rs`、`aa_connector.rs` | 实验/受限（需账号） |
 | 桌面引擎桥（AA 数据面） | 内部回环 | `desktop-engine.ts`、`src-tauri/src/phone/mod.rs` | 可用（只绑 127.0.0.1） |
 | 微信 ClawBot（iLink 登录/收发） | 设置 → 微信 | `wechat-bridge.ts`、`ilink/` | 可用（需扫码登录） |
-| Computer Use（读屏/鼠标键盘） | 设置 → 电脑操作 | `computer-use.ts` | 可用（权限敏感） |
+| Computer Use（Next） | 设置 → 电脑操作；内置 `dsh-cua` MCP | `mcp/dsh-cua.ts`、`llm/tools/dsh-cua-tool.ts`、`computer-use.ts` | 随包 Node 与 DSH CUA，不依赖本机 DSH；`cua_get_api_reference` / `cua_run_code` / `cua_reset`，代码执行受电脑模式与会话审批控制 |
 | 浏览器自动化（Playwright） | `browser_automate` | `browser-automate.ts` | 可用（需启用） |
 | 内嵌浏览器窗口 | 右侧栏 Browser | `create_browser_window` | 可用 |
 
@@ -282,7 +291,7 @@
 | 高对比 / 密度档 | 设置 → 外观 | `appearance-modes.ts` | 稳定 |
 | 自定义字体/字号/字重 | 设置 → 外观 | `applyStoredUiFont` | 稳定 |
 | 原生材质 Mica/Acrylic | 自动 | `lib.rs::native_material` | 可用（Win11） |
-| 23 个设置分区 | 设置 | `SettingsPanel.tsx:646` | 稳定 |
+| 24 个设置分区（含设备同步与自动化引导） | 设置 | `SettingsPanel.tsx` 的 `activeTab`、导航定义和渲染分支 | 稳定 |
 | 命令面板/搜索 | Ctrl+K | `SearchDialog.tsx` | 稳定 |
 | @提及文件 / /命令 / 技能选择 | 输入区 | `MentionMenuPortal`、`SlashCommandMenu` | 稳定 |
 | 快速短语 / 草稿 / 输入历史 | 输入区 | `quick_phrases`、`prompt_drafts` | 可用 |
@@ -306,6 +315,7 @@
 | 图片/视频/音频查看 | 附件 | `ImageGallery`、`VideoPlayer`、`AudioPlayer` | 稳定 |
 | Markdown/Shiki/Mermaid/KaTeX | 消息 | `MessageBubble`、`ShikiCodeBlock`、`rich-content/` | 稳定 |
 | 文件编辑器 / Diff / 变更列表 | 右侧栏/抽屉 | `FileEditor`、`DiffViewer`、`FileChangesList` | 可用 |
+| 文件全屏预览 / HTML 默认浏览器打开 | 右侧预览头部及 HTML 工具条 | `FileEditor.tsx` | 应用内全屏，Esc 退出 |
 | 富内容卡片（表格/代码/Mermaid/图片） | 消息 | `rich-content/` | 稳定 |
 
 ---
@@ -327,10 +337,12 @@
 
 ---
 
-## 16. 近两月新增 / 变化（旧叶子库未覆盖）
+## 16. 历史版本节点（旧入口不代表当前可用）
 
 | 版本 | 变化 | 位置 |
 |---|---|---|
+| 1.18.36 | Weilai API 六组 Key、随包 Computer Use（Next）、外部 DSH 插件升级使用 profile 自带 pnpm；移除 Our Free Model，仅保留升级清理 | `external-dsh-plugins.ts`、`storage/legacy-free-model.ts`、`src-tauri/src/legacy_cleanup.rs` |
+| 1.18.0–35 | 长程目标、Flutter、网关免码分支、文档索引、设备同步、完整导航、交付卡、后台压缩与 Session Brief、亮色与预览优化 | 详见 01 §6 与 09 |
 | 1.17.0 | 桌面远程网关（PC 远程唯一入口，6 位一次性配对码/HttpOnly cookie/设备撤销/敏感文件读审批）+ Android 本机模式（独立 Host/数据/项目、Keystore 本机模型、随机端口 + 本地鉴权）；共享 UI 与能力表、平板双列/三列、diff 统一、附件与文件变更列表；移除旧 LAN/TLS/二维码配对与桌面 Host sidecar | `src/core/remote/gateway-*.ts`、`src-tauri/src/phone/gateway/`、`packages/host/`、`android-shell/` |
 | 1.16.330 | 外部 DSH 插件检查更新/一键升级；统一插件详情页；免费模型面板收进详情 | `external-dsh-plugins.ts`、`PluginManager.tsx` |
 | 1.16.330 | 删除运行中会话立即杀命令进程树 + 事件墓碑短路 | `session-abort-registry.ts`、`session-tombstones.ts` |
@@ -344,7 +356,7 @@
 | 1.16.321 | Windows `bash` 走真 bash（shell-ops）；插件/技能安装手册 | `src/plugins/shell-ops/`、`docs/manuals/` |
 | 1.16.320 | 上下文自动折叠；占用数字不再系统性偏低 | `context-fold.ts`、`tool-output-fold.ts` |
 | 1.16.319 | 压缩按距离分档（近端 3 轮/中间 20 条/远端分块） | `compaction-budget.ts` |
-| 1.16.309–318 | 免费模型插件（内置 Node/检测可用性/模态标注/残留进程恢复） | `free-model-plugin/`、`ofm.rs` |
+| 1.16.309–318 | 免费模型插件（内置 Node/检测可用性/模态标注/残留进程恢复；1.18.36 已移除） | 历史 `free-model-plugin/`、`ofm.rs` |
 | 10-22/23 | 项目工作台 MVP（协调者/thread/Overview/审批/gate 重验/PR 只读/项目自动化） | `core/project/`、`docs/PROJECTS-*` |
 
 ---
@@ -353,11 +365,10 @@
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| `automation` 设置分区 | 占位文案，指向任务中心 | `SettingsPanel.tsx:2451-2461` |
-| `game` 底部页签 | **刻意无入口**（用户决定，GAME-4 钉住） | `bottom-tab-entries.ts:146-148` |
-| `SpaceSwitcher` | 组件完整但侧栏无挂载点 ⇒ 不可达 | `Sidebar.tsx:14,601` |
-| `ChatPanel` 分屏 Workbench | 从未置 true ⇒ 不可达 | `ChatPanel.tsx:350,948,1347` |
-| `needs_you_pending` / `agent_messages` | 有表无读写；队列在内存 | `needs-you-queue.ts:8`、`agent-message-queue.ts:8` |
+| `automation` 设置分区 | 占位文案，指向任务中心 | `SettingsPanel.tsx` |
+| `game` 底部页签 | **刻意无入口**（用户决定，GAME-4 钉住） | `bottom-tab-entries.ts` |
+| `SpaceSwitcher`、`ChatPanel.showWorkbench` | 旧组件或状态已删除；工作台在抽屉 | `Sidebar.tsx`、`PanelSidebar.tsx` |
+| `needs_you_pending` / `agent_messages` | 已写穿并支持重启回填，不是仅内存 | `llm/pending-persistence.ts` |
 | `@codem/ui-*` 部分旧插件 | 已下架（无消费者/假承诺） | `config/codem.base.yml` 注释 |
-| `GoalBar` | 槽 fallback=null，默认不渲染 | `InputArea.tsx:1355-1359` |
+| `GoalBar` 与 `GoalModeBar` | 不要据旧槽推断长程目标不可达 | `ChatPanel.tsx` 直接挂载 `GoalModeBar` |
 | `src/core/provider/index.ts` | 1.16.321 删除；不要找 `loadDefaultProviders` | git 历史 |

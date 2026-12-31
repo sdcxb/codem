@@ -10,8 +10,56 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 import * as ProjectStorage from "../core/storage/project";
+import * as SessionStorage from "../core/storage/session";
+import { useProjectStore } from "../core/store";
+import { registerSessionAbort, unregisterSessionAbort } from "../core/session-abort-registry";
+import { isSessionDeleted, clearSessionDeleted } from "../core/storage/session-tombstones";
+import { setStoragePort } from "../core/storage/port";
 
 describe("项目删除不依赖 localStorage", () => {
+  it("CASCADE-1: 删除前中止含隐藏会话的全部任务，清掉当前选择并保留其它项目", () => {
+    const p = { id: "cascade", name: "cascade", path: "", createdAt: 1, lastAccessedAt: 1 };
+    const a = { id: "cascade-a", projectId: p.id, title: "A", createdAt: 1, lastMessageAt: 1, messageCount: 0 };
+    const child = { ...a, id: "cascade-internal", title: "子智能体 worker", isInternal: true };
+    const b = { ...a, id: "other-s", projectId: "other" };
+    ProjectStorage.createProject(p);
+    SessionStorage.createSession(a);
+    SessionStorage.createSession(child);
+    const ids = [a.id, child.id, b.id];
+    const controllers = ids.map((id) => {
+      const c = new AbortController();
+      registerSessionAbort(id, c);
+      return c;
+    });
+    const prior = useProjectStore.getState();
+    useProjectStore.setState({ projects: [p], currentProject: p, sessions: [a, child, b], currentSession: a });
+    const events: string[] = [];
+    controllers.forEach((c, i) => c.signal.addEventListener("abort", () => events.push(ids[i])));
+    const projectDelete = vi.spyOn(ProjectStorage, "deleteProject").mockImplementation(() => { events.push("project"); });
+    const sessionDelete = vi.spyOn(SessionStorage, "deleteSession").mockImplementation(() => {});
+    try {
+      prior.deleteProject(p.id);
+      expect(events).toEqual([a.id, child.id, "project"]);
+      expect(sessionDelete.mock.calls.map(([id]) => id)).toEqual([a.id, child.id]);
+      expect(ids.map(isSessionDeleted)).toEqual([true, true, false]);
+      expect(useProjectStore.getState()).toMatchObject({ currentProject: null, currentSession: null, sessions: [b] });
+    } finally {
+      ids.forEach((id) => { unregisterSessionAbort(id); clearSessionDeleted(id); });
+      sessionDelete.mockRestore();
+      projectDelete.mockRestore();
+      useProjectStore.setState(prior);
+    }
+  });
+
+  it("CASCADE-2: 会话清单读不到时不能把项目当空项目删除", () => {
+    setStoragePort(null);
+    const del = vi.spyOn(ProjectStorage, "deleteProject").mockImplementation(() => {});
+    try {
+      useProjectStore.getState().deleteProject("unreadable");
+      expect(del).not.toHaveBeenCalled();
+    } finally { del.mockRestore(); }
+  });
+
   beforeEach(async () => {
     localStorage.clear();
   });

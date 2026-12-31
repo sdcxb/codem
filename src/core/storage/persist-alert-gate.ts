@@ -23,7 +23,7 @@
  * - `drop`：安静丢掉（不可操作、且从没提示过；或复发已经提示过一次、窗口还没到）。
  */
 
-export type PersistAlertDecision = "drop" | "renew" | "surface";
+type PersistAlertDecision = "drop" | "renew" | "surface";
 
 export interface PersistAlertGateInput {
   /** quiet-log 的结论：false = 只进日志（窗口内 / 不可操作） */

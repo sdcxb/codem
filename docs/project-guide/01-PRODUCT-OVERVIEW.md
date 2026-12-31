@@ -1,7 +1,8 @@
 # 01 · 产品总览：Codem 是什么、能做什么、边界在哪
 
-> 基线：**1.18.36**（2026-12-31 已发布；上一版 1.18.35）｜ 2026-10-26 重编，2026-12-31 更新 Weilai API、随包 Computer Use 与插件调整
+> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；运行/测试证据见 `09-CURRENT-STATE.md`）
 > 本文回答“产品层”的问题；实现细节见 `02`–`08`，当前状态见 `09`。
+> 本轮源码修复与验证范围另见 [`TECHNICAL-DEBT-AUDIT.md`](TECHNICAL-DEBT-AUDIT.md)；该报告明确区分定向判据与尚未完成的集成验证。
 
 ---
 
@@ -30,13 +31,13 @@
 | 场景 | Codem 的做法 |
 |---|---|
 | 让 AI 改一个真实仓库的 bug | 对话 → 计划 → `read/grep/glob` 侦查 → `edit/write` → `bash` 跑测试 → 收尾门禁 |
-| 长会话上下文不够 | 水位监测 → 工具输出/参数折叠 → 70% 自动压缩（最近 3 轮不切断）→ 90% 才提示 |
-| 同时推进 3–8 个任务 | 项目工作台：协调者会话 + 并行 thread + 独立 git worktree + `project_report` 证据 |
+| 长会话上下文不够 | 水位监测 → 工具输出/参数折叠 → 后台软压缩或前台检查点 → 原文仍可回查，长轮受预算限制 |
+| 拆成多个并行任务 | 项目工作台：协调者会话 + 并行 thread + 独立 git worktree + `project_report` 证据 |
 | 把重复工作自动化 | 任务中心：定时/文件监听触发器、Issues、看板、收件箱、团队模板 |
-| 在手机/微信上继续 | **桌面远程网关**（6 位一次性配对码）：手机直接看/操作桌面自己的项目、会话与历史，数据仍由桌面拥有；Android 手机也可用**本机模式**跑自己的 Host 与数据；Agents Anywhere（登录后在它的应用里操作桌面会话）；微信走 ClawBot 桥 |
+| 在手机/微信上继续 | **桌面远程网关**（一次性配对码或符合条件的 Tailscale Serve 身份）：手机直接看/操作桌面自己的项目、会话与历史，数据仍由桌面拥有；Android 手机也可用**本机模式**跑自己的 Host 与数据；Agents Anywhere（登录后在它的应用里操作桌面会话）；微信走 ClawBot 桥 |
 | 让 AI 用外部能力 | MCP 服务器、技能（SKILL.md）、插件（Cordis/YAML 装配）、CodeGraph、语义检索 |
 | 做演示/文档 | 内置 PPT 生成与编辑器、知识笔记本（NotebookLM 风格）、富内容渲染 |
-| 摸鱼 | 桌面宠物（独立窗口、精灵动画、市场）、三套皮肤、内置大富翁 |
+| 摸鱼 | 桌面宠物（独立窗口、精灵动画、市场）、三套皮肤；大富翁插件刻意无入口 |
 
 **非目标（至少当前版本）**
 
@@ -61,28 +62,28 @@
 
 ## 4. 能力地图（16 个域）
 
-> 成熟度：**稳定** = 有判据 + 真机使用；**可用** = 有判据/入口但边界明确；**受限** = 依赖外部条件或只读；**实验** = 代码在但入口/稳定性未收口。
+> 成熟度仅作导航：**稳定**指常规路径，**可用**指有入口但边界明确，**受限**依赖外部条件，**实验**指入口或稳定性未收口。实际验证范围见 09；不能据此推断本轮已做真机或模型测试。
 
 | # | 域 | 关键能力 | 成熟度 |
 |---|---|---|---|
 | 1 | 对话与 Agent 循环 | 流式、推理、工具调用、计划步骤、引导（运行中追加）、中止/重试、收尾门禁 | 稳定 |
-| 2 | 工具系统 | 文件读写/编辑、glob/grep、bash/PowerShell、终端、LSP、web 搜索/抓取、MCP、子代理、任务、技能、PPT、浏览器、GitHub、Figma、图片/TTS、run_code | 稳定（部分工具默认关闭/延迟加载） |
-| 3 | 模型与供应商 | MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、自定义 OpenAI 兼容、免费模型插件（OFM） | 稳定；OFM 受上游政策限制 |
-| 4 | 上下文与记忆 | token 预算、水位、折叠、压缩、前缀缓存、三层记忆（平台/项目/会话）、记忆体检 | 稳定；自动压缩真机边界见 `09` |
+| 2 | 工具系统 | 文件读写/编辑、glob/grep、bash/PowerShell、终端、LSP、web 搜索/抓取、MCP、子代理、任务、文档检索、present 交付卡、技能、PPT、浏览器、GitHub、Figma、图片/TTS、run_code | 稳定（部分工具默认关闭/延迟加载） |
+| 3 | 模型与供应商 | MiMo、OpenAI、Anthropic、DeepSeek、Moonshot、Gemini、Ollama、AI Code With、自定义 OpenAI 兼容、Weilai API 六组独立 Key | 可用；Weilai 按各组 Key 获取模型目录，依赖上游可用性 |
+| 4 | 上下文与记忆 | token 预算、水位、折叠、压缩、前缀缓存、平台/项目/会话记忆、团队记忆、记忆体检、Session Brief | 稳定；自动压缩真机边界见 `09` |
 | 5 | 技能 / 插件 / MCP | 技能市场与安装、Cordis 插件、YAML 装配、UI 槽位、MCP 市场/运行时、CodeGraph、zvec-grep | 稳定（生态质量参差） |
 | 6 | 知识笔记本 | 笔记本、来源、分块/向量索引、RAG、笔记/双链、知识图谱、闪卡（SM-2）、学习路径、导出 | 可用 |
-| 7 | 任务与自动化 | 任务中心、委派、子智能体、自动化触发器、Issues、看板、收件箱、目标、团队模板 | 可用 |
+| 7 | 任务与自动化 | 任务中心、委派、子智能体、自动化触发器、Issues、看板、收件箱、长程目标（阶段计划、验收、恢复）、团队模板 | 可用 |
 | 8 | 多智能体 | 子代理（后台、可继续）、跨会话委派/交接、Agent Teams、Squad 模板 | 可用；真实模型并发稳定性未证明 |
 | 9 | 项目工作台 | 协调者、thread、worktree、`project_report`、gate 重验、Overview、审批、项目记忆/指令、PR/CI 只读 | 可用（MVP）；真实模型 3 并发未证明 |
 | 10 | Git / 工作树 / CI-CD | Git 面板、分支、worktree 创建/合并/冲突选边、回合级文件变更、Actions 只读/重跑 | 可用；合并冲突无逐文件 UI |
 | 11 | 安全与权限 | 三档安全模式（ask/auto/full）、审批、受保护路径、沙箱模式（工作区/允许目录）、DSH 风格 `dsh1:` 凭据封存、导出脱敏 | 可用；命令执行与写文件是两套边界 |
-| 12 | 连接与远程 | **桌面远程网关**（PC 远程唯一入口：6 位配对码、共享 UI、只读/可写由能力表决定）、**Android 本机模式**（手机自己的 Host/数据/项目、本机模型 Keystore 加密）、Agents Anywhere（AA 账号）、微信 ClawBot（iLink）、Computer Use、浏览器自动化；旧 LAN 扫码配对与桌面 Host sidecar 已删除 | 可用但环境依赖强 |
-| 13 | UI/UX 与个性化 | 三皮肤（default/hub/dream）、23 个设置分区、命令面板、@提及、/命令、Diff、图片画廊、边缘渐隐、提示音、桌面宠物 | 稳定 |
+| 12 | 连接与远程 | **桌面远程网关**（PC 远程唯一入口）、**Android 本机模式**（手机自己的 Host/数据/项目）、Agents Anywhere、微信 ClawBot、随包 DSH Computer Use（Next）、浏览器自动化；旧 LAN 扫码配对与桌面 Host sidecar 已删除 | 可用但环境依赖强；CUA 仍受权限/模式/审批闸门约束 |
+| 13 | UI/UX 与个性化 | 三皮肤（default/hub/dream）、24 个设置分区（含设备同步）、命令面板、@提及、/命令、Diff、图片画廊、边缘渐隐、提示音、桌面宠物 | 稳定 |
 | 14 | 内容生产 | PPT 生成/编辑/放映、PDF/DOCX/XLSX/图片/视频查看、Mermaid/KaTeX/Shiki 渲染 | 可用 |
 | 15 | 可观测与运维 | 用量/成本、遥测、轨迹、性能面板、恢复、心跳、重试、日志、崩溃取证、更新器 | 可用 |
 | 16 | 内置游戏 / 重制实验 | 大富翁 Phaser 插件（5 地图）、Godot 2.5D 财富岛原型 | 实验（插件刻意无入口；Godot 未接主应用） |
 
-> 功能叶子级清单见 `docs/CODEM-FEATURES.md`（2779 条，2026-09-09/10-22 生成）；本文是“当前状态重编”，不逐条复制。
+> 当前功能入口、文档检索及设备同步的边界见 `04-FEATURE-MODULES.md`。`docs/CODEM-FEATURES.md` 属历史快照（2779 条，2026-09-09/10-22 生成），不能作为当前可用项清单。
 
 ---
 
@@ -93,24 +94,27 @@
 │ WebView2 / React 18                                                 │
 │  main.tsx → App.tsx（外壳：TitleBar / Sidebar / ChatPanel / 面板）    │
 │    ├─ Zustand：useAppStore（消息/流式/工具）、useProjectStore（项目/会话）│
-│    ├─ components/：160 顶层 + task-center / ui / ppt / rich-content…  │
-│    └─ core/：61 个子域（LLM 引擎、存储、记忆、技能、插件、MCP、UI…）    │
+│    ├─ components/：chat / workspace / task-center / ui / ppt / rich-content…  │
+│    └─ core/：按当前源码目录划分（LLM、存储、记忆、技能、插件、MCP…） │
 │         └─ storage/rust-port.ts ──invoke──┐                          │
 ├───────────────────────────────────────────┼──────────────────────────┤
-│ Tauri v2 / Rust                           │ 116 个命令注解（14 组）    │
+│ Tauri v2 / Rust                           │ generate_handler! 注册    │
 │  lib.rs：窗口/托盘/宠物/文件/命令/PTY/MCP/HTTP/沙箱                     │
 │  storage.rs → codem-db（WAL SQLite、单写者、authorizer、类型化仓储）    │
-│  phone/（桌面网关 + 回环桥 + AA）、ilink/（微信）、ofm/（免费模型）      │
+│  phone/（桌面网关 + 回环桥 + AA）、ilink/（微信）、legacy_cleanup.rs       │
 │  secret.rs（DPAPI）、js_sandbox（boa）、runtime_log/crash_evidence      │
 └─────────────────────────────────────────────────────────────────────┘
-        │ 权威追加日志                         │ 可重建索引
+        │ 权威追加日志                         │ 元数据、内容投影与派生索引
         ▼                                      ▼
-  <数据根>/sessions/<sid>.jsonl          <数据根>/codem-db-rust.bin
-  <数据根>/attachments/、spill/          FTS5（中文 bigram）+ 40 张表
+   <数据根>/sessions/<sid>.jsonl          <数据根>/codem-db-rust.bin（主库）
+   <数据根>/attachments/、spill/          <数据根>/content/index.db（内容库）
+                                         <数据根>/search/index.db（可重建 FTS5 搜索库）
 
-> Android 本机模式是**另一条**进程/数据链：`packages/host/`（Host 协议/工具/存储）+ `android-shell/`
-> （APK、PRoot 运行时、Keystore 本机模型设置），数据在手机自己身上，与桌面库无关。
+                                         <数据根>/documents/index.db（项目文档）
 ```
+
+> Android 本机模式是**另一条**进程/数据链：Flutter `mobile/` → `codem/local_host` → `LocalHostRuntime` → `packages/host/`；`android-shell/` 保留独立 WebView 壳。
+> 手机工作区和模型设置（Android Keystore）与桌面库分离；本机 Host 依赖移动端运行资源，源码接线不代表 arm64 真机通过。
 
 ---
 
@@ -118,15 +122,11 @@
 
 | 指标 | 值（2026-12-31 更新） |
 |---|---|
-| 版本 | 1.18.36（2026-12-31，已发布；上一版 1.18.35） |
-| 前端 | `src/` 约 41.6 万行（1822 文件）；`core/` 628 文件 / 15.1 万行；`components/` 206 文件 / 5.6 万行；`test/` 880 文件 / 17.7 万行 |
-| Rust | `src-tauri/src` 29 文件 / 约 2.15 万行；`codem-db` 13 文件 / 约 1.06 万行 |
-| 核心单文件 | `App.tsx` 6432 行；`agentic-loop.ts` 7028 行；`lib.rs` 7883 行；`styles.css` 21507 行 |
-| 模块 | `core/` 64 个子域；`components/` 160 顶层组件 + 6 子目录；插件 3 个（monopoly-game / library-ops / shell-ops） |
-| 数据 | 46 张实表 + `session_fts` + `storage_audit`；43 索引；29 条迁移 ALTER |
-| 命令 | 139 个 `#[tauri::command]` 注解（以 `docs/project-guide/BASELINE.json` 实测为准） |
-| 插件装配 | `config/codem.base.yml` 170 条 + desktop 覆盖层 |
-| 测试 | 1076 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-31 实测） |
+| 版本 | 1.18.37（2026-12-31，Windows签名资产已准备；线上上一版1.18.36） |
+| 数据 | 主库、内容库、搜索库分层；精确计数以当前源码和 `09-CURRENT-STATE.md` 为准 |
+| 命令 | 注解数以 `docs/project-guide/BASELINE.json` 为准；不沿用旧段落中的冲突计数 |
+| 插件装配 | `config/codem.base.yml` + desktop 覆盖层；条目数以当前 YAML 为准 |
+| 测试 | 数字与结果见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node 24.19 / npm 11.17 / rustc 1.97.1 |
 
 **版本历程（只列结构性节点）**
@@ -152,9 +152,9 @@ v0.70 基础存储 → v0.80 轮次架构 → v0.87 Worktree/并行 → v0.88 �
 
 ---
 
-## 7. 对标结论（截至 2026-10，来自仓库内评测记录）
+## 7. 历史对标记录（非本版复测）
 
-- **12 个真实仓库修复任务**：Codem 通过 **10**，DSH 通过 **9**（同一套任务、同一模型、同一推理强度）。
+- **12 个真实仓库修复任务**：Codem 通过 **10**，DSH 通过 **9**（1.18.0 单轮，同一套任务、同一模型、同一推理强度；仅作方向性参考，非统计显著结论）。
 - **效率**：完成同样任务所需工具调用约为 DSH 的 **一半**；输出 token 明显更少。
 - **仍弱的一项：单次响应时延（约慢 1.5 倍）**。已定性：310 次调用中 **99% 时间在等模型服务端**，客户端处理仅 **1.1%**，服务端速率批内极差仅 7% ⇒ 差异来自**账号/路由**，产品内改不动。
 - **已接受的采样方差**：`repo-06` / `repo-09` 同一构建在不同轮次可能通过或不通过；曾尝试“零改动收尾闸”被两条既有判据证否并撤销。
@@ -168,8 +168,8 @@ v0.70 基础存储 → v0.80 轮次架构 → v0.87 Worktree/并行 → v0.88 �
 1. **结构优于提示词**：能靠代码/契约/门禁解决的，不加“再提醒模型一句”。
 2. **诚实失败**：不把失败伪装成“已完成 / 已保存 / 已是最新”；用户无法介入的自检只进日志。
 3. **证据可追踪**：完成必须有判据/真机证据；项目工作台用 `project_report` + gate 重验，不接受口头完成。
-4. **本地优先**：默认不把代码/密钥送云；只有用户显式开启的搜索/插件/远程能力才出网。
-5. **一次交付**：禁止目标模式/自动续跑（用户明确要求）；多步用清单，岔路直接问。
+4. **本地优先**：本地保存不等于离线运行；选择远端模型时，请求上下文、相关文件内容与鉴权信息会发送给所选服务；搜索、插件及同步也可能出网。
+5. **一次交付**：开发本仓库不用目标模式/自动续跑；产品内允许长程里程碑、证据验收和受控重规划，不自动审批。
 6. **改动可回退**：版本、迁移、快照、worktree、撤销入口都尽量保留。
 
 ---
@@ -189,15 +189,16 @@ v0.70 基础存储 → v0.80 轮次架构 → v0.87 Worktree/并行 → v0.88 �
 | **Plugin / 插件** | Cordis 服务提供者；由 YAML 装配，可启停；UI 插件通过 Slot 提供组件 |
 | **Slot / 槽位** | UI 扩展点；single/list/keyed/chain 四种 |
 | **MCP** | Model Context Protocol 服务器；工具/资源由外部进程提供 |
-| **Compaction / 压缩** | 把旧消息换成摘要标记，保留最近轮次；分三档 |
+| **Compaction / 压缩** | 检查点裁剪模型视图，不删聊天原文；保留集受预算约束 |
 | **Fold / 折叠** | 只读地把旧工具输出/参数换成短存根，不改历史原文 |
-| **Water level / 水位** | 当前上下文占用比例；70% 自动压缩，90% 提示 |
+| **Water level / 水位** | 按会话模型预算计算；默认前台阈值 70%，后台软水位提前 5 个百分点 |
 | **Memory / 记忆** | 平台/项目/会话三层持久事实；自动提取 + 审批 |
 | **Gate** | 项目验收命令；`project_report` 里的 passed gate 会被重跑 |
-| **OFM** | Our Free Model，内置免费模型插件（独立 Node 进程） |
-| **桌面远程网关** | PC 远程**唯一入口**：手机经 6 位一次性配对码访问桌面自己的项目/会话/历史；数据仍由桌面拥有（`src/core/remote/gateway-*.ts`、`src-tauri/src/phone/gateway/`） |
+| **Weilai API** | 六组独立服务商 Key（OpenAI / Anthropic / DeepSeek / Kimi / GLM / MiniMax），由用户提供并分别刷新模型目录 |
+| **DSH Computer Use (Next)** | 随包提供的 DSH CUA MCP runtime，暴露 `cua_get_api_reference`、`cua_run_code`、`cua_reset`；不依赖本机 DSH NEXT 安装 |
+| **桌面远程网关** | PC 远程**唯一入口**：手机经配对（符合条件的 Tailscale Serve 可免码）访问桌面自己的项目/会话/历史；数据仍由桌面拥有（`src/core/remote/gateway-*.ts`、`src-tauri/src/phone/gateway/`） |
 | **Android 本机模式** | 手机上的独立 Host + 数据 + 项目，不依赖电脑；本机模型用 Android Keystore 加密（`packages/host/`、`android-shell/`） |
-| **Host** | 1.17 起只指 Android 本机模式的宿主；不再作为 PC 远程入口（桌面 Host sidecar 已退役） |
+| **Host** | `packages/host` 是 Android 本机宿主；设备同步界面的 Host 是提供网关的电脑，不是已退役的桌面 Host sidecar |
 | **DSH** | DeepSeek Harness，主要对标对象 |
 
 ---

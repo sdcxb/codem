@@ -1,8 +1,8 @@
 {
   "wave": "custom-provider-unified-save",
   "description": "addCustomProvider 走 handleSave(新列表) 并在确认后才收起表单；变异：不传新列表 / 未确认也收起 ⇒ CUSTPROV-3 必须红",
-  "runAt": "2026-10-18T01:44:22.954Z",
-  "specFingerprint": "e00c7c1a70c4b5ff072734da9b86bff7555f8710",
+  "runAt": "2026-12-31T07:46:34.555Z",
+  "specFingerprint": "d5bc78a9b4e045a4d998764baa49da856be4b775",
   "files": [
     "src/components/SettingsPanel.tsx"
   ],
@@ -17,8 +17,8 @@
       "patches": [
         {
           "file": "src/components/SettingsPanel.tsx",
-          "from": "    const confirmed = await handleSave(newSettings);",
-          "to": "    const confirmed = await handleSave();"
+          "from": "    setSettings(newSettings);\n    const confirmed = await handleSave(newSettings);\n    if (!confirmed) return;\n    setShowAddCustom(false);",
+          "to": "    setSettings(newSettings);\n    const confirmed = await handleSave();\n    if (!confirmed) return;\n    setShowAddCustom(false);"
         }
       ],
       "tests": [
@@ -29,7 +29,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2823
+      "ms": 2723
     },
     {
       "id": "MUT-2 未确认也收起表单",
@@ -37,8 +37,8 @@
       "patches": [
         {
           "file": "src/components/SettingsPanel.tsx",
-          "from": "    if (!confirmed) return;\n    setShowAddCustom(false);",
-          "to": "    if (false) return;\n    setShowAddCustom(false);"
+          "from": "    const confirmed = await handleSave(newSettings);\n    if (!confirmed) return;\n    setShowAddCustom(false);",
+          "to": "    const confirmed = await handleSave(newSettings);\n    if (false) return;\n    setShowAddCustom(false);"
         }
       ],
       "tests": [
@@ -49,7 +49,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2618
+      "ms": 2665
     }
   ]
 }

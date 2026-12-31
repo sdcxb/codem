@@ -67,7 +67,7 @@ export interface ContextWindowPage {
 }
 
 /** 分页读的参数（与 `MessageStorage.listMessagesPage` 的选项兼容） */
-export interface ContextWindowPageOptions {
+interface ContextWindowPageOptions {
   limit: number;
   includeToolCalls?: boolean;
   beforeTimestamp?: number;
@@ -128,7 +128,7 @@ function normalizePageSize(value: number | undefined): number {
 }
 
 /** 一条消息的正文实际字符数（与压缩预算同一把尺子） */
-export function contextWindowMessageChars(message: any): number {
+function contextWindowMessageChars(message: any): number {
   return messageCharSize(message);
 }
 

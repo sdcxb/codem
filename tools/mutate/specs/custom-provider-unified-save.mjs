@@ -14,8 +14,8 @@ export default {
       patches: [
         {
           file: "src/components/SettingsPanel.tsx",
-          from: "    const confirmed = await handleSave(newSettings);",
-          to: "    const confirmed = await handleSave();",
+          from: "    setSettings(newSettings);\n    const confirmed = await handleSave(newSettings);\n    if (!confirmed) return;\n    setShowAddCustom(false);",
+          to: "    setSettings(newSettings);\n    const confirmed = await handleSave();\n    if (!confirmed) return;\n    setShowAddCustom(false);",
         },
       ],
       tests: ["src/test/custom-provider-save-flow.test.ts"],
@@ -27,8 +27,8 @@ export default {
       patches: [
         {
           file: "src/components/SettingsPanel.tsx",
-          from: "    if (!confirmed) return;\n    setShowAddCustom(false);",
-          to: "    if (false) return;\n    setShowAddCustom(false);",
+          from: "    const confirmed = await handleSave(newSettings);\n    if (!confirmed) return;\n    setShowAddCustom(false);",
+          to: "    const confirmed = await handleSave(newSettings);\n    if (false) return;\n    setShowAddCustom(false);",
         },
       ],
       tests: ["src/test/custom-provider-save-flow.test.ts"],

@@ -1,0 +1,57 @@
+{
+  "wave": "backend-rust-file-gateway",
+  "description": "Rust 整文件 base64 字节上限与网关 UTF-8 EOF 边界",
+  "runAt": "2026-12-31T07:46:53.176Z",
+  "specFingerprint": "a5a97dfae441f3937fe82feb3646d2506af0311e",
+  "files": [
+    "src-tauri/src/lib.rs",
+    "src-tauri/src/phone/gateway/workspace.rs"
+  ],
+  "tests": [
+    "whole_file_tests::base64_commands_share_text_size_limit",
+    "phone::gateway::workspace::tests::read_utf8_boundary_distinguishes_invalid_eof_from_partial_window"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 base64 路径取消全文件字节限制",
+      "why": "whole_file_tests::base64_commands_share_text_size_limit：两条 base64 IPC 必须共享 50MiB 上限，超限统一返回 E_FILE_TOO_LARGE",
+      "patches": [
+        {
+          "file": "src-tauri/src/lib.rs",
+          "from": "if size > READ_FILE_FULL_MAX_BYTES {",
+          "to": "if size > READ_FILE_FULL_MAX_BYTES + 1 {"
+        }
+      ],
+      "tests": [
+        "whole_file_tests::base64_commands_share_text_size_limit"
+      ],
+      "runner": "cargo",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 16705
+    },
+    {
+      "id": "MUT-2 文件尾部非法 UTF-8 不再报告 binary",
+      "why": "phone::gateway::workspace::tests::read_utf8_boundary_distinguishes_invalid_eof_from_partial_window：已有完整 EOF 的非法序列不可像窗口截断那样被删除并接纳",
+      "patches": [
+        {
+          "file": "src-tauri/src/phone/gateway/workspace.rs",
+          "from": "Err(e) if byte_limited && e.error_len().is_none() => {",
+          "to": "Err(e) if e.error_len().is_none() => {"
+        }
+      ],
+      "tests": [
+        "phone::gateway::workspace::tests::read_utf8_boundary_distinguishes_invalid_eof_from_partial_window"
+      ],
+      "runner": "cargo",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 14133
+    }
+  ]
+}

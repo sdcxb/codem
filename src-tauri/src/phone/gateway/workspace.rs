@@ -307,51 +307,26 @@ fn read_impl(
         .map_err(|e| err_io(&e))?;
     let byte_limited = size > window_bytes;
 
-    if bytes.contains(&0) {
-        return Ok(GatewayRead {
-            path: rel.clone(),
-            rel,
-            size,
-            truncated: false,
-            text: String::new(),
-            encoding: "binary".to_string(),
-        });
-    }
-    let mut text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(e) => {
-            // 截断可能切在 UTF-8 编码中间：最多退 3 个字节再试一次；
-            // 仍失败就是真的非 UTF-8（按 binary 处理，不塞替换字符）。
-            let mut bytes = e.into_bytes();
-            let mut decoded = None;
-            for _ in 0..3 {
-                if bytes.pop().is_none() {
-                    break;
-                }
-                if let Ok(text) = String::from_utf8(bytes.clone()) {
-                    decoded = Some(text);
-                    break;
-                }
-            }
-            match decoded {
-                Some(text) => text,
-                None => {
-                    return Ok(GatewayRead {
-                        path: rel.clone(),
-                        rel,
-                        size,
-                        truncated: false,
-                        text: String::new(),
-                        encoding: "binary".to_string(),
-                    })
-                }
-            }
-        }
+    let binary = || GatewayRead {
+        path: rel.clone(),
+        rel: rel.clone(),
+        size,
+        truncated: false,
+        text: String::new(),
+        encoding: "binary".to_string(),
     };
-    // offset=0 剥 BOM（与桌面 read_file 一致）；文件中间不会出现 BOM。
-    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-        text = stripped.to_string();
+    if bytes.contains(&0) {
+        return Ok(binary());
     }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // 只有窗口切在多字节字符中间时才舍弃不完整的后缀；文件本身损坏不能悄悄删字节。
+        Err(e) if byte_limited && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("已校验的 UTF-8 前缀")
+        }
+        Err(_) => return Ok(binary()),
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let total_chars = text.chars().count();
     let offset_usize = offset as usize;
     let limit_usize = limit.max(1) as usize;
@@ -563,6 +538,24 @@ mod tests {
         let all = read_impl(&arg(&root.0), "a.txt", "a.txt", 0, 200_000).expect("整读");
         assert_eq!(all.text, "你好abc");
         assert!(!all.truncated);
+    }
+
+    #[test]
+    fn read_utf8_boundary_distinguishes_invalid_eof_from_partial_window() {
+        let root = temp_root("utf8-boundary");
+        let path = root.0.join("page.txt");
+        for data in [vec![65, 0xff], vec![65, 0xe4, 0xbd]] {
+            std::fs::write(&path, data).unwrap();
+            let got = read_impl(&arg(&root.0), "page.txt", "page.txt", 0, 1).unwrap();
+            assert_eq!(got.encoding, "binary");
+            assert!(got.text.is_empty());
+        }
+        // 第 8 个字节只读到了汉字开头；仍有文件内容时，不能把这种窗口判为二进制。
+        std::fs::write(&path, "1234567你").unwrap();
+        let got = read_impl(&arg(&root.0), "page.txt", "page.txt", 0, 1).unwrap();
+        assert_eq!(got.encoding, "utf8");
+        assert_eq!(got.text, "1");
+        assert!(got.truncated);
     }
 
     #[test]

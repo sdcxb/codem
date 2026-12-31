@@ -1,6 +1,6 @@
 # Codem 项目文档集（2026-12-31 更新）
 
-> **基线**：`master` @ 代码提交见 `git log -1`（v1.18.36 已发布，GitHub Latest）｜ 文档集提交见 `git log -1` ｜ 版本 **1.18.36**（2026-12-31，稳定版）
+> 基线：1.18.37 ｜ 2026-12-31，当前核验结果见 `09-CURRENT-STATE.md`。
 > **用途**：把「长期演进后散落在 170+ 份文档里的现状」重新收拢成一套**可交接、可核查、可分维度阅读**的文档。
 > **适用对象**：人类开发者、任何大模型 / Agent 平台、以及未来的维护会话。
 
@@ -10,13 +10,11 @@
 
 这个仓库已经历了多个 Agent 平台与大模型接力开发，代码规模到：
 
-- 前端 `src/` 约 **41.6 万行**（其中 `src/test/` 约 17.7 万行），`App.tsx` 单文件 6432 行；
-- Rust 侧 `src-tauri/src` 约 **2.15 万行**，`lib.rs` 单文件 7883 行；
-- SQLite **46 张实表** + FTS + 审计表；Tauri **139 个命令注解**；
-- `src/core/` **64 个子域**，`src/components/` 160 个顶层组件 + 6 个子目录；
-- **1076 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-31 实测）**（见 `09-CURRENT-STATE.md`）。
+- 应用、Agent 循环、设置与样式有多个大型文件，职责与入口见 `02-CODE-MAP.md`；
+- 静态规模由 `BASELINE.json` 记录，可用 `npm run docs:sync` 重算；
+- 测试和运行验证集中记录于 `09-CURRENT-STATE.md`，每次记录保留命令、日期和证据边界。
 
-旧文档的问题不是“少”，而是**多且互相矛盾**：`docs/PROJECT-GUIDE.md` 有 823 KB，仍以 1.16.305 的口径写“当前状态”；`AGENTS.md` 已更新到 1.18.35 的版本/测试数与文档指针，但详细状态仍以本套为准；`docs/GAP-LIST.md` 的版本记录停在 1.16.305；`docs/NEW-SESSION-START.md` 已于 2026-12-15 重写为短入口；`docs/HANDOVER-2026-10-17.md` 停在 1.16.329。新会话读旧文档仍可能拿到过期结论。
+历史总览 `docs/PROJECT-GUIDE.md` 的正文停在 1.16.305。`docs/GAP-LIST.md` 保留早期逐项账本，当前状态与未验项集中在 `09-CURRENT-STATE.md`。本轮同步接手入口、工程命令与功能架构文档，并将头部版本声明纳入门禁。
 
 这套文档的原则是：**一份文档只回答一类问题；所有“当前”结论都标日期与基线；代码/测试优先于文档**。
 
@@ -67,12 +65,15 @@
 | `README.md`（本文） | 这套文档怎么用、基线是什么、先读什么 | 短 | 每次重编 |
 | `00-AGENT-HANDBOOK.md` | 任何 AI 如何安全接手：规则、命令、基线、坑、路由 | 中 | 每次基线变化 |
 | `01-PRODUCT-OVERVIEW.md` | 产品是什么、给谁、能力边界、对标结论、规模 | 中 | 每季度 / 大版本 |
-| `02-CODE-MAP.md` | 目录树、分层、60 个 core 子域、关键文件、Rust 布局 | 长 | 结构变化时 |
+| `02-CODE-MAP.md` | 目录树、分层、core 子域、关键文件、Rust 布局 | 长 | 结构变化时 |
+| `FILE-INVENTORY.md` | 纳入范围内的逐文件职责、依据与目录树，生成器检查漂移 | 长 | 文件与职责变化时 |
+| `TECHNICAL-DEBT-AUDIT.md` | 本轮缺陷、修复、回归、验证结果和未验范围 | 长 | 审计与修复时 |
+| `CONFIG-AND-REACHABILITY-AUDIT.md` | 设置来源、动态装配、不可达文件、重复代码与未使用导出分诊 | 长 | 配置/装配变化时 |
 | `03-RUNTIME-FLOWS.md` | 启动、发送、Agent 循环、工具管线、流式、审批、压缩、记忆、子代理、项目、IPC | 长 | 主链路变化时 |
 | `04-FEATURE-MODULES.md` | 16 个功能域 + 关键子功能 + 入口 + 成熟度 | 长 | 功能变化时 |
 | `05-UI-UX.md` | 三皮肤外壳、导航、面板、对话区、设计令牌、交互与可访问性 | 长 | UI 变化时 |
-| `06-DATA-STORAGE.md` | 数据分层、40 张表、JSONL、数据根、设置/凭据、迁移/维护 | 长 | schema/存储变化时 |
-| `07-BACKEND-IPC.md` | Rust 文件地图、命令面、执行器/PTY、存储引擎、安全、OFM、remote/iLink | 长 | Rust 变化时 |
+| `06-DATA-STORAGE.md` | 数据分层、JSONL、内容库/搜索库、数据根、设置/凭据、迁移/维护 | 长 | schema/存储变化时 |
+| `07-BACKEND-IPC.md` | Rust 文件地图、命令面、执行器/PTY、存储引擎、远程网关/iLink、随包 CUA | 长 | Rust 变化时 |
 | `08-ENGINEERING-GATES.md` | 测试/审计/变异/评测、构建发布、环境、改造配方、纪律 | 长 | 门禁变化时 |
 | `09-CURRENT-STATE.md` | 版本/发布/工作区/测试基线、未完成项、文档债、下一步 | 中 | 每个版本 |
 | `10-GAME-AND-PROTOTYPE.md` | 内置大富翁插件、Godot 2.5D 重制、未跟踪资产边界 | 中 | 游戏线变化时 |
@@ -103,18 +104,18 @@
 
 | 项 | 值 | 怎么核 |
 |---|---|---|
-| 版本 | **1.18.36**（2026-12-31 已发布） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
-| 发布 | 已发布（v1.18.36 为 GitHub `Latest`） | `gh release list --limit 1` |
-| HEAD | 以 `git log -1` 为准（1.18.36 发布提交） | `git rev-parse --short HEAD` |
-| 分支 | `master`；发布提交与 `origin/master` 同步 | `git status -sb` |
+| 版本 | **1.18.37**（2026-12-31） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
+| 发布 | [Windows 稳定版及 Android 预览包](https://github.com/sdcxb/codem/releases/tag/v1.18.37) | `gh release list --limit 1` |
+| HEAD | 以 `git log -1` 为准，起点59de3f3c | `git rev-parse --short HEAD` |
+| 分支 | `master` | `git status -sb` |
 | TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-23 实测 exit 0） |
-| 全量测试 | **1076 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-31 实测）** | `npx vitest run`（2026-12-31 实测） |
+| 全量测试 | **1080 文件 / 10991 用例（10973通过、18跳过、0失败）** | 本轮完整Coverage，30秒单测计时预算，见09 |
 | 已知失败 | **0** | 见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node **24.19.0** / npm **11.17.0** / rustc **1.97.1** | `node -v` 等 |
-| 工作区 | 1.18.36 发布提交已包含；`.codem/` 运行时与本地评审材料未跟踪，不参与发布 | `git status --porcelain` |
+| 工作区 | 技术债修复与发布文件；用户的运行时/评审材料单独保留 | `git status --porcelain` |
 | 数据根 | `%APPDATA%\com.codem.app\`；库 `codem-db-rust.bin` | `src-tauri/src/storage.rs` |
 
-> **1.18.8 的主线**：项目级文档索引 + 大规模向量检索（IVF/int8/外存）+ 跨文档证据；接入 AI Code With（一把 key 选 GPT/DeepSeek/GLM/Kimi）；修 OCR 冷启动误报与「暂停免费模型插件后仍能选免费模型」。
+> **1.18.36 的变更**包括 Weilai API 六组 Key、随包 Computer Use（Next）、DSH 外部插件升级修复和退役 Our Free Model。完整功能见 `04-FEATURE-MODULES.md`。v1.18.37发布内容见 [CHANGELOG](../../CHANGELOG.md)。
 
 > ⚠️ 测试基线会随未跟踪内容变化。跑出来不是这个数：先看 `git status` 与 `09` §3，不要为了让全绿去改产品代码。
 
@@ -162,7 +163,7 @@
 - `docs/PROJECT-GUIDE.md`：**保留为历史总览**（823 KB，含早期版本史与旧目录树）。它的“从这里开始”仍可读，但当前状态以本套文档为准。
 - `docs/CODEM-FEATURES.md` / `项目功能树-全量.md`：**功能叶子库**（2779 条，2026-09-09 生成）。`04-FEATURE-MODULES.md` 是在其上的“当前状态重编”，不是逐条复制。
 - `docs/HANDOVER-2026-10-17.md`：**上一轮交接**（1.16.329），三条主动脉与陷阱清单仍高度有效，`00` 已吸收并更新。
-- `docs/NEW-SESSION-START.md`：**已重写为 2026-11-04 的短入口**，只负责把新会话导向 `20` / `00` / `09`；真正的事实以本套为准。
+- `docs/NEW-SESSION-START.md` 是短入口，指向 `20` / `00` / `09`，头部基线随当前版本检查。
 - `docs/GAP-LIST.md`：**已过期**（最后版本记录 1.16.305）。当前缺口见 `09-CURRENT-STATE.md`；在它被重写前，不要把它当“唯一清单”。
 
-**没有删除任何旧文档**。这次只新增一套并列的、更新到 1.18.8 的文档；等团队确认后再决定是否在旧文档顶部加指针或归档。
+历史记录保留原始版本与日期，入口给出当前文档指针。新增源码、配置或文档时同步文件职责清单，运行 `npm run audit:docs` 核对当前入口。

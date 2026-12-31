@@ -19,6 +19,7 @@ import {
   flushSettingsWrites,
   type SettingsWriteReport,
 } from "../core/storage/settings";
+import { readEventRetentionConfig, setEventRetentionConfig } from "../core/storage/event-archive";
 import { addCustomModel, removeCustomModel, customNamesFor } from "../core/llm/custom-models";
 // 第 47 轮补：失败上报通道（代码图谱开关写失败时**必须可见**，不再静默）
 import { reportActionFailure } from "../core/storage/persist-failure";
@@ -142,6 +143,7 @@ import {
   Mic,
   Trash2,
   Plus,
+  Archive,
   /* 第 186 轮：运行模式的「更多」入口图标 */
   Ellipsis,
   type LucideIcon,
@@ -523,7 +525,12 @@ export function SettingsPanel({
     const dirty = dirtyLocalFields.current;
     // 面板没在本地改过的字段 ⇒ 以库为准（库是更晚的事实）
     if (typeof fresh.mode === "string" && !dirty.has("mode")) merged.mode = fresh.mode;
-    if (typeof fresh.model === "string" && !dirty.has("model")) merged.model = fresh.model;
+    if (typeof fresh.model === "string" && !dirty.has("model")) {
+      // 同名模型可能属于不同供应商，必须按一对值合并，不能用旧面板的来源。
+      merged.model = fresh.model;
+      if (typeof fresh.provider === "string") merged.provider = fresh.provider;
+      else if (fresh.model !== panel.model) delete merged.provider;
+    }
     if (typeof (fresh as { language?: unknown }).language === "string" && !dirty.has("language")) {
       merged.language = (fresh as { language: Language }).language;
     }
@@ -533,7 +540,7 @@ export function SettingsPanel({
     if (Array.isArray((fresh as { providers?: unknown }).providers) && !dirty.has("providers")) {
       merged.providers = (fresh as { providers: ProviderKey[] }).providers;
     }
-    if (typeof (fresh as { maxTokens?: unknown }).maxTokens === "number" && !dirty.has("maxTokens")) {
+    if (!dirty.has("maxTokens")) {
       const freshMaxTokens = normalizeMaxOutputTokens((fresh as { maxTokens?: unknown }).maxTokens);
       if (freshMaxTokens === undefined) delete merged.maxTokens;
       else merged.maxTokens = freshMaxTokens;
@@ -707,7 +714,11 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
    * 展开状态**不持久化**：下次打开设置回到"只有 API 模式"的默认形态（这正是用户要的"平常不显示"）。
    */
   const [showMoreRunModes, setShowMoreRunModes] = useState(false);
-  const [advancedSubTab, setAdvancedSubTab] = useState<"agents" | "heartbeat" | "retry" | "prompt" | "settings" | "recovery" | "correction" | "profiles" | "transcript">("agents");
+  const [advancedSubTab, setAdvancedSubTab] = useState<"agents" | "heartbeat" | "retry" | "prompt" | "settings" | "recovery" | "correction" | "profiles" | "transcript" | "archive">("agents");
+  const [eventRetention, setEventRetention] = useState(() => readEventRetentionConfig());
+  const [eventRetentionSaved, setEventRetentionSaved] = useState(false);
+  const [eventRetentionError, setEventRetentionError] = useState<string | null>(null);
+  const [eventRetentionSaving, setEventRetentionSaving] = useState(false);
   // P2 #36: Settings search — D2 修复：占位搜索框现在真正过滤/跳转设置分组
   const [settingsSearch, setSettingsSearch] = useState("");
   const [showPetMarket, setShowPetMarket] = useState(false);
@@ -1056,12 +1067,15 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
     window.dispatchEvent(new Event("codem-settings-changed"));
   };
 
-  const removeCustomProvider = (id: string) => {
-    const newSettings = { ...settings, providers: settings.providers.filter((p) => p.id !== id) };
+  const removeCustomProvider = async (id: string) => {
+    // 先按保存时的最新值合并，避免尚未编辑的供应商被旧面板快照覆盖。
+    const base = buildSavePayload(settings);
+    const newSettings = { ...base, providers: base.providers.filter((p) => p.id !== id) };
     dirtyLocalFields.current.add("providers");
-    setSettings(newSettings);
-    setSettingJSON("codem-settings", newSettings);
-    window.dispatchEvent(new Event("codem-settings-changed"));
+    const confirmed = await handleSave(newSettings);
+    if (!confirmed) return;
+    // 未确认时保留卡片和模型缓存，用户可以重试；确认后不覆盖等待期间新填的字段。
+    setSettings(prev => ({ ...prev, providers: prev.providers.filter(p => p.id !== id) }));
     // Also clear cached dynamic models for this provider
     try {
       const existing = getSettingJSON<Record<string, any>>("codem-dynamic-models", {});
@@ -2713,6 +2727,7 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
     { id: "correction", label: lang === "zh" ? "纠偏模型" : "Correction", icon: <SearchIcon size={16} className="icon-inline" /> },
     { id: "profiles", label: "Agent Profile", icon: <User size={16} className="icon-inline" /> },
     { id: "transcript", label: lang === "zh" ? "缓存统计" : "Cache", icon: <MessageSquare size={16} className="icon-inline" /> },
+    { id: "archive", label: lang === "zh" ? "事件归档" : "Event archive", icon: <Archive size={16} className="icon-inline" /> },
     { id: "recovery", label: lang === "zh" ? "恢复" : "Recovery", icon: <RotateCcw size={16} className="icon-inline" /> },
   ].map(tab => (
     <button
@@ -2729,6 +2744,62 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
 {advancedSubTab === "retry" && <RetryConfigPanel />}
 {advancedSubTab === "prompt" && <PromptDebugger />}
 {advancedSubTab === "settings" && <LayeredSettingsPanel />}
+{advancedSubTab === "archive" && (
+  <section className="sp-card sp-card--col" aria-label={lang === "zh" ? "会话事件归档设置" : "Session event archive settings"}>
+    <h3 className="sp-title">{lang === "zh" ? "会话事件归档" : "Session event archive"}</h3>
+    <p className="sp-hint">{lang === "zh" ? "按保留天数归档旧事件；压缩与工具配对等语义事件始终保留。" : "Archive old events by age; semantic events such as compaction and tool pairs are always retained."}</p>
+    <label className="sp-row sp-row--gap-tight">
+      <input
+        type="checkbox"
+        aria-label={lang === "zh" ? "启用旧事件归档" : "Archive old session events"}
+        checked={eventRetention.enabled}
+        disabled={eventRetentionSaving}
+        onChange={(e) => { setEventRetention({ ...eventRetention, enabled: e.target.checked }); setEventRetentionSaved(false); setEventRetentionError(null); }}
+      />
+      {lang === "zh" ? "启用旧事件归档" : "Archive old session events"}
+    </label>
+    <label className="sp-row sp-row--gap-tight">
+      <span>{lang === "zh" ? "保留天数" : "Keep events for days"}</span>
+      <input
+        className="sp-input sp-input--compact"
+        type="number"
+        min={1}
+        step={1}
+        aria-label={lang === "zh" ? "保留天数" : "Keep events for days"}
+        value={eventRetention.days}
+        disabled={eventRetentionSaving}
+        onChange={(e) => { const value = Number(e.target.value); setEventRetention({ ...eventRetention, days: Number.isFinite(value) && value > 0 ? value : 1 }); setEventRetentionSaved(false); setEventRetentionError(null); }}
+      />
+    </label>
+    <div className="sp-row sp-row--gap-tight">
+      {eventRetentionSaved && <span role="status">{lang === "zh" ? "已保存" : "Saved"}</span>}
+      {eventRetentionError && <span role="alert">{eventRetentionError}</span>}
+      <button
+        className="sp-btn sp-btn--sm sp-btn--primary"
+        disabled={eventRetentionSaving}
+        onClick={async () => {
+          if (eventRetentionSaving) return;
+          setEventRetentionSaving(true);
+          setEventRetentionSaved(false);
+          setEventRetentionError(null);
+          const valuesToSave = { enabled: eventRetention.enabled, days: eventRetention.days };
+          const probe = beginSettingsWriteProbe();
+          try {
+            setEventRetentionConfig(valuesToSave);
+            const report = await flushSettingsWrites(probe);
+            if (!report.settled) throw new Error(lang === "zh" ? "存储未确认写入" : "Storage did not confirm the write");
+            setEventRetentionSaved(true);
+          } catch (error) {
+            setEventRetentionError(error instanceof Error ? error.message : String(error));
+            setEventRetentionSaved(false);
+          } finally {
+            setEventRetentionSaving(false);
+          }
+        }}
+      >{lang === "zh" ? "保存事件归档设置" : "Save event retention"}</button>
+    </div>
+  </section>
+)}
 {advancedSubTab === "correction" && (
   <div className="sp-card sp-card--col">
     <h3 className="sp-title">{lang === "zh" ? "纠偏模型配置" : "Correction Model Config"}</h3>

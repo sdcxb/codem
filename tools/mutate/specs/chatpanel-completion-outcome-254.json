@@ -1,0 +1,38 @@
+{
+  "description": "ChatPanel 完成态必须由 assistant metadata.turnOutcome 驱动；失败/中止/未验证/旧记录不报完成，隐藏 nudge 补答不得丢失真实终态；完成音不能由切会话触发。",
+  "mutations": [
+    {
+      "id": "MUT-1 ChatPanel 恢复仅按 assistant 存在显示完成",
+      "why": "CPW-9：去掉 turnOutcome 门后 failed/aborted/unverified 会重新显示任务完成。",
+      "patches": [{
+        "file": "src/components/ChatPanel.tsx",
+        "from": "      const turnBadge = outcome === \"completed\" ? \"completed\"\n        : assistant?.metadata?.turnStatus?.code === \"DOCUMENT_SYNC_UNVERIFIED\" || (pendingNudge && !outcome)\n          ? \"unverified\" : null;",
+        "to": "      const turnBadge = assistant ? \"completed\" : null;"
+      }],
+      "tests": ["src/test/chat-panel-bounded-window.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 隐藏补答不携带真实终态",
+      "why": "CPW-10：nudge 后隐藏的 assistant reply 已 completed 时，删掉补答事实接线会保留错误待验证。",
+      "patches": [{
+        "file": "src/components/ChatPanel.tsx",
+        "from": "      if (skipAssistantAfterNudge && message.role === \"assistant\") {\n        // 收尾门的补答是机器隐藏行，但它携带真实 turnOutcome；不能因过滤而丢掉。\n        // 否则上一条可见 assistant 会被永久标成「待验证」，即使补答已 completed。\n        turn.assistant = message;\n        turn.pendingNudge = false;\n        skipAssistantAfterNudge = false;",
+        "to": "      if (skipAssistantAfterNudge && message.role === \"assistant\") {\n        skipAssistantAfterNudge = false;"
+      }],
+      "tests": ["src/test/chat-panel-bounded-window.test.tsx"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 切离会话仍播放完成音",
+      "why": "CPW-11：切离运行中会话的迟到结束不得调用 done 音效。",
+      "patches": [{
+        "file": "src/components/ChatPanel.tsx",
+        "from": "      if (previous !== activeSessionId || windowAt !== \"latest\") return;",
+        "to": "      if (windowAt !== \"latest\") return;"
+      }],
+      "tests": ["src/test/chat-panel-bounded-window.test.tsx"],
+      "expectRed": true
+    }
+  ]
+}

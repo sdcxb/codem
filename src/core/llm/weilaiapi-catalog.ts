@@ -133,8 +133,8 @@ function modelConfigsFromMetadata(metadata: WeilaiApiModelMetadata[]): ModelConf
 }
 
 /** Fallback lists used before the first successful per-group /v1/models refresh. */
-export const WEILAIAPI_ANTHROPIC_MODELS: ModelConfig[] = modelConfigsFromMetadata(ANTHROPIC_CLAUDE_MODELS);
-export const WEILAIAPI_DEEPSEEK_MODELS: ModelConfig[] = modelConfigsFromMetadata(DOMESTIC_OPENAI_COMPATIBLE_MODELS);
+const WEILAIAPI_ANTHROPIC_MODELS: ModelConfig[] = modelConfigsFromMetadata(ANTHROPIC_CLAUDE_MODELS);
+const WEILAIAPI_DEEPSEEK_MODELS: ModelConfig[] = modelConfigsFromMetadata(DOMESTIC_OPENAI_COMPATIBLE_MODELS);
 
 export const WEILAIAPI_DEFAULT_MODEL = "gpt-6.3-astra";
 
@@ -158,8 +158,6 @@ export const WEILAIAPI_CHANNELS: WeilaiApiProviderChannel[] = [
   { id: "weilaiapi-glm", label: "Weilai API · 智谱 GLM", models: [] },
   { id: "weilaiapi-minimax", label: "Weilai API · MiniMax", models: [] },
 ];
-
-export const WEILAIAPI_PROVIDER_IDS: readonly string[] = WEILAIAPI_CHANNELS.map((channel) => channel.id);
 
 export function isWeilaiApiProviderId(providerId: string): boolean {
   return providerId === "weilaiapi" || providerId.startsWith("weilaiapi-");

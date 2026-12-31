@@ -24,8 +24,8 @@ export interface VirtualWindow {
 }
 
 /** 消息块高度的下限/上限（估算与测量共用；太小的行会让虚拟窗口一次挂太多） */
-export const MESSAGE_BLOCK_MIN_HEIGHT = 96;
-export const MESSAGE_BLOCK_MAX_HEIGHT = 900;
+const MESSAGE_BLOCK_MIN_HEIGHT = 96;
+const MESSAGE_BLOCK_MAX_HEIGHT = 900;
 
 /** 估算高度时只需要这几个字段（不依赖 `Message` 具体类型，纯函数好测） */
 export interface MessageHeightInput {

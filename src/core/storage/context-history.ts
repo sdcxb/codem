@@ -41,7 +41,7 @@ import {
 import type { Message } from "../../store";
 
 /** 兼容入口的窗口上限（不是历史总数；只是"一次最多投影多少条"） */
-export const CONTEXT_HISTORY_COMPAT_WINDOW = 200;
+const CONTEXT_HISTORY_COMPAT_WINDOW = 200;
 
 /** 分页入口的默认页大小 */
 export const CONTEXT_HISTORY_PAGE_SIZE = 100;

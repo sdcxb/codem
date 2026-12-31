@@ -543,6 +543,12 @@ export function listSessionsGroupedByProject(): Map<string, Session[]> | null {
   return grouped;
 }
 
+/** Full project cascade view, including internal child sessions; null means unreadable. */
+export function listAllSessionsForProject(projectId: string): Session[] | null {
+  const rows = readSessionRows({ project_id: projectId });
+  return rows?.map(withPendingMessageWrites) ?? null;
+}
+
 /**
  * 会话排序的唯一实现（`listSessions` 与 `listSessionsGroupedByProject` 共用）。
  *

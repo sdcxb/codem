@@ -27,8 +27,8 @@ npm run docs:sync
 npm run audit:docs
 ```
 
-- `docs:sync` 只刷新 `docs/project-guide/BASELINE.json` 并打印手改清单；**不改叙述性正文**，也不跑测试。
-- `audit:docs` 是硬门禁：版本不一致 / 必读文档缺失 / 文档带 BOM / README 索引缺失 / 09 章节缺失 → exit 1。
+- `docs:sync` 刷新 `docs/project-guide/BASELINE.json` 与逐文件职责目录，打印叙述性文档手改清单。
+- `audit:docs` 检查当前入口首屏基线、必读文档、BOM、索引、必要章节与文件职责目录漂移。
 - `npm run verify`、`npm run audit` 都已包含 `audit:docs`；不要绕过。
 - 本仓 `.github/` 目前被 `.gitignore` 忽略；若以后启用 CI，把 `npm run audit:docs` 接到 CI 即可。
 - **用户看的 Release Notes 不写“更新文档”**——这是维护者流程，写在本指南与门禁里即可。
@@ -57,7 +57,7 @@ node node_modules\@tauri-apps\cli\tauri.js build
 **别手写**，用现成的生成器 + 校验器（两者都在仓库里）：
 
 ```powershell
-node .preview-shot/_audit/make-latest-json.mjs <x.y.z> "<本次更新说明>"
+node tools/release/make-latest-json.mjs <x.y.z> "<本次更新说明>"
 node tools\release\verify-update-manifest.mjs            # 本地四步：键/清单/签名/产物
 node tools\release\verify-update-manifest.mjs --remote   # 外加比对 GitHub 上的 sha256
 ```
@@ -111,13 +111,16 @@ git push origin master
 ### 5. 创建 GitHub Release + 上传资产
 
 ```powershell
-gh release create v$Version --repo sdcxb/codem --title "..." --notes "..."
+gh release create v$Version --repo sdcxb/codem --draft --target (git rev-parse HEAD) --title "Codem v$Version" --notes-file ".preview-shot/release-v$Version.md"
 gh release upload v$Version --repo sdcxb/codem `
   "src-tauri\target\release\bundle\nsis\Codem_${Version}_x64-setup.exe" `
   "src-tauri\target\release\bundle\nsis\Codem_${Version}_x64-setup.exe.sig" `
   "src-tauri\target\release\bundle\msi\Codem_${Version}_x64_en-US.msi" `
   "src-tauri\target\release\bundle\msi\Codem_${Version}_x64_en-US.msi.sig" `
-  "src-tauri\target\release\latest.json"
+  "latest.json"
+# 另上传已验签的 stacks-index.json 和 stacks-index.json.sig，以及本次两种 ABI 的预览 APK。
+# 用 gh release view 的 assets 逐项核对名称、大小、SHA-256，齐全后再公开。
+gh release edit v$Version --repo sdcxb/codem --draft=false --latest
 ```
 
 Release notes 从 `CHANGELOG.md` 对应版本段落取。
@@ -125,7 +128,7 @@ Release notes 从 `CHANGELOG.md` 对应版本段落取。
 ### 6. 验证
 
 ```powershell
-gh release view v$Version --repo sdcxb/codem   # 应有 5 个 asset
+gh release view v$Version --repo sdcxb/codem --json assets,isDraft,isPrerelease   # 本次共 9 项
 ```
 
 > ⚠️ **发布后不要立刻用「检查更新」下结论**（第 61 轮实测）：`releases/latest/download/latest.json`
@@ -310,4 +313,3 @@ node tools/release/verify-update-manifest.mjs --remote
 > ⚠️ **重建旧 release 会让它变成 Latest** ✗（即使它的版本号很老）——
 > 因为 GitHub 的 Latest 是按"最近发布"算的 ✓，而 `published_at` **不可写** ✗
 > （重建后的日期只能是当天 ✓）。所以**每次重建后都要把 Latest 显式还给最新稳定版** ✓。
-

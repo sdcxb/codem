@@ -23,9 +23,9 @@
 import * as MessageStorage from "./message";
 
 /** 默认消息预算：足够覆盖正常会话；超大会话只取最近一段（并由 `windowed` 如实披露） */
-export const EXTRACTION_SOURCE_MAX_MESSAGES = 5_000;
+const EXTRACTION_SOURCE_MAX_MESSAGES = 5_000;
 /** 默认字符预算（正文近似；防止 5000 条超大工具结果把渲染进程撑爆） */
-export const EXTRACTION_SOURCE_MAX_CHARS = 4_000_000;
+const EXTRACTION_SOURCE_MAX_CHARS = 4_000_000;
 
 export interface ExtractionSourceOptions {
   /** 最多读多少条（默认 `EXTRACTION_SOURCE_MAX_MESSAGES`） */

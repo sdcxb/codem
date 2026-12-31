@@ -68,9 +68,6 @@ const TIME_CONTEXT_FALLBACK_PAGE = 200;
  */
 const MODEL_VISIBLE_EVENT_TYPES = ["user_message", "assistant_text", "tool_result"] as const;
 
-/** 最近一次回退原因（按会话；诊断/判据可读，不静默） */
-const lastFallbackReasons = new Map<string, string>();
-
 // ========== State ==========
 
 /** 会话级上次注入时间记录 */
@@ -177,7 +174,6 @@ async function findLastVisibleMessageTime(
   onFallbackReason?: (reason: string) => void,
 ): Promise<number | null> {
   const report = (reason: string): void => {
-    lastFallbackReasons.set(sessionId, reason);
     try {
       onFallbackReason?.(reason);
     } catch {
@@ -191,7 +187,6 @@ async function findLastVisibleMessageTime(
      */
     const latest = await getEventLog().latestTimestamp(sessionId, MODEL_VISIBLE_EVENT_TYPES);
     if (latest !== null) {
-      lastFallbackReasons.delete(sessionId);
       return latest;
     }
   } catch {
@@ -206,7 +201,6 @@ async function findLastVisibleMessageTime(
     if (preloadedMessages) {
       const last = maxTimestampOf(preloadedMessages);
       if (last !== null) {
-        lastFallbackReasons.delete(sessionId);
         return last;
       }
       report("preloaded-window-empty");
@@ -217,7 +211,6 @@ async function findLastVisibleMessageTime(
     });
     const last = maxTimestampOf(page.items);
     if (last !== null) {
-      lastFallbackReasons.delete(sessionId);
       return last;
     }
     report(page.total === 0 ? "message-table-empty" : "latest-page-has-no-timestamp");
@@ -236,11 +229,6 @@ function maxTimestampOf(list: ReadonlyArray<{ timestamp?: unknown }>): number | 
     if (Number.isFinite(ts) && ts > 0 && (last === null || ts > last)) last = ts;
   }
   return last;
-}
-
-/** 最近一次回退到消息页的**显式原因**（没有回退/成功读到 → undefined） */
-export function lastTimeContextFallbackReason(sessionId: string): string | undefined {
-  return lastFallbackReasons.get(sessionId);
 }
 
 // ========== Public API ==========
@@ -309,5 +297,4 @@ export async function buildTimeContext(
  */
 export function clearTimeContext(sessionId: string): void {
   injectionHistory.delete(sessionId);
-  lastFallbackReasons.delete(sessionId);
 }

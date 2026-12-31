@@ -26,6 +26,11 @@ let warnedSaveMessagesFatal = false;
 export const INITIAL_MESSAGE_WINDOW = 50;
 /** 内存窗口硬上限：超过就丢**最旧**的行（保留滚动锚点，见 `historyWindowTruncated`） */
 export const MESSAGE_WINDOW_LIMIT = 200;
+// Monotonic ownership tokens invalidate replies after A→B→A and overlapping reads.
+let messageReadGeneration = 0;
+let loadMoreGeneration = 0;
+let windowGeneration = 0;
+let outlineGeneration = 0;
 /** 翻页的观感延迟（既有行为：让"加载中"可见；不承担任何数据语义） */
 const LOAD_MORE_DELAY_MS = 300;
 /** 一次翻页最多补多少（同时受窗口上限约束） */
@@ -694,7 +699,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   hasActiveSessions: () => get().activeSessions.size > 0,
   setCurrentModel: (m) => set({ currentModel: m }),
   setCwd: (d) => set({ cwd: d }),
-  clearMessages: () => set({
+  clearMessages: () => {
+    messageReadGeneration += 1;
+    loadMoreGeneration += 1;
+    windowGeneration += 1;
+    outlineGeneration += 1;
+    set({
     messages: [],
     loadedSessionId: null,
     messagesReadUnavailable: false,
@@ -717,9 +727,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     turnOutline: [],
     turnOutlineStatus: "idle",
     turnOutlineReason: null,
-  }),
+    });
+  },
 
   loadMessages: async (sessionId) => {
+    const generation = ++messageReadGeneration;
+    loadMoreGeneration += 1;
+    windowGeneration += 1;
+    outlineGeneration += 1;
     /**
      * ## WS3：首屏只取**尾部一页**（50 条），不再整会话读
      *
@@ -764,7 +779,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     /** 应用一页（首屏/重试共用）：只保留在途行、按上限裁剪、落锚点 */
     const applyPage = (page: MessageStorage.MessagePage): void => {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       const merged = mergePageKeepingNewRows(page.items, get().messages, knownAtStart);
       const { messages, evicted } = capMessageWindow(merged);
       set({
@@ -796,7 +811,7 @@ export const useAppStore = create<AppState>((set, get) => ({
      * - `historyWindowTruncated` 如实标记窗口不完整，`historyTotal` 给真实总数。
      */
     const applyLogTailFallback = (tail: Message[]): void => {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       const merged = mergePageKeepingNewRows(tail, get().messages, knownAtStart);
       const { messages, evicted } = capMessageWindow(merged);
       const live = MessageStorage.logLiveMessageCount(sessionId);
@@ -840,7 +855,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     /** 页读**失败**的定论（不伪装成"空会话"，也不退回全量读） */
     const settleFailure = (e: unknown): void => {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       const logTail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
       if (logTail && logTail.length > 0) {
         console.warn(
@@ -857,7 +872,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         // 还没读过日志：先让它有定论，再看日志里是否真有内容（仍然只取尾部 50 条）
         set({ messagesLoading: true, messagesReadUnavailable: false });
         MessageStorage.ensureSessionLogHydrated(sessionId, () => {
-          if (get().loadedSessionId !== sessionId) return;
+          if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
           const tail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
           if (tail && tail.length > 0) {
             console.warn(
@@ -876,7 +891,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     /** 设置"读不到"状态；`messages` 清空（归属保留，`saveMessages` 守卫不受影响） */
     const finalizeFailure = (e: unknown): void => {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       console.error("[Store] loadMessages failed:", e);
       set({
         messages: [],
@@ -896,7 +911,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     /** 索引页为空：先看日志尾部，其次等日志 hydrate（"还没到"≠"读不到"），最后才判空 */
     const settleEmpty = (page: MessageStorage.MessagePage): void => {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       const logTail = MessageStorage.listLogMirrorTail(sessionId, INITIAL_MESSAGE_WINDOW);
       if (logTail && logTail.length > 0) {
         applyLogTailFallback(logTail);
@@ -982,7 +997,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const page = await MessageStorage.listMessagesPage(sessionId, {
         limit: INITIAL_MESSAGE_WINDOW,
       });
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== messageReadGeneration) return;
       if (page.items.length > 0) {
         applyPage(page);
       } else {
@@ -1023,6 +1038,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadMoreMessages: async (sessionId, count = 10) => {
     if (get().loadedSessionId !== sessionId) return;
     if (get().isLoadingMore) return;
+    const generation = ++loadMoreGeneration;
+    const windowOwner = ++windowGeneration;
 
     const limit = Math.min(
       Math.max(1, Math.floor(Number.isFinite(Number(count)) ? Number(count) : 10)),
@@ -1038,8 +1055,8 @@ export const useAppStore = create<AppState>((set, get) => ({
      * 300ms + 一次 IPC 之后用户完全可能已切到别的会话。
      * 不一致就丢弃，但**必须**把 `isLoadingMore` 归位，否则翻页永久卡住。
      */
-    if (get().loadedSessionId !== sessionId) {
-      set({ isLoadingMore: false });
+    if (get().loadedSessionId !== sessionId || generation !== loadMoreGeneration || windowOwner !== windowGeneration) {
+      if (generation === loadMoreGeneration) set({ isLoadingMore: false });
       return;
     }
     if (get().messages.length === 0) {
@@ -1078,8 +1095,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         beforeTimestamp: cursor.timestamp,
         beforeId: cursor.id,
       });
-      if (get().loadedSessionId !== sessionId) {
-        set({ isLoadingMore: false });
+      if (get().loadedSessionId !== sessionId || generation !== loadMoreGeneration || windowOwner !== windowGeneration) {
+        if (generation === loadMoreGeneration) set({ isLoadingMore: false });
         return;
       }
       /**
@@ -1203,8 +1220,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           (messages.length >= MESSAGE_WINDOW_LIMIT && page.hasMore),
       });
     } catch (e) {
-      if (get().loadedSessionId !== sessionId) {
-        set({ isLoadingMore: false });
+      if (get().loadedSessionId !== sessionId || generation !== loadMoreGeneration || windowOwner !== windowGeneration) {
+        if (generation === loadMoreGeneration) set({ isLoadingMore: false });
         return;
       }
       /**
@@ -1223,6 +1240,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   jumpToTurn: async (sessionId, target) => {
     if (get().loadedSessionId !== sessionId) return false;
+    const generation = ++windowGeneration;
     /** 目标已在窗口里：不重载（避免闪屏/丢滚动位置），只让调用方去滚 */
     if (get().messages.some((m) => m.id === target.id)) {
       set({ jumpUnavailableReason: null });
@@ -1234,7 +1252,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         limit: JUMP_WINDOW,
         inclusive: true,
       });
-      if (get().loadedSessionId !== sessionId) return false;
+      if (get().loadedSessionId !== sessionId || generation !== windowGeneration) return false;
       if (!page.items.some((m) => m.id === target.id)) {
         /**
          * 目标行不在结果里：被压缩隐藏/删除了，或大纲比库旧。
@@ -1267,7 +1285,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       return true;
     } catch (e) {
-      if (get().loadedSessionId !== sessionId) return false;
+      if (get().loadedSessionId !== sessionId || generation !== windowGeneration) return false;
       const reason = "这一轮的历史这次没有读出来（这不代表它不存在）；可重试或在「完整历史」里查看";
       set({ jumpUnavailableReason: reason });
       reportActionFailure("store.jumpToTurn", e, reason);
@@ -1277,9 +1295,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   returnToLatest: async (sessionId) => {
     if (get().loadedSessionId !== sessionId) return;
+    const generation = ++windowGeneration;
     try {
       const page = await MessageStorage.listMessagesPage(sessionId, { limit: INITIAL_MESSAGE_WINDOW });
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== windowGeneration) return;
       const live = get().messages.filter((m) => m.status === "streaming" || m.status === "pending");
       const merged = live.length > 0 ? mergeIntoWindow(page.items, live) : page.items;
       const { messages } = capMessageWindow(merged);
@@ -1299,7 +1318,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         historyWindowTruncated: get().historyWindowTruncated || page.hasMore,
       });
     } catch (e) {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== windowGeneration) return;
       const reason = "最新消息这次没有读出来；可再点一次「回到最新」";
       set({ jumpUnavailableReason: reason });
       reportActionFailure("store.returnToLatest", e, reason);
@@ -1308,13 +1327,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadTurnOutline: async (sessionId) => {
     if (get().loadedSessionId !== sessionId) return;
+    const generation = ++outlineGeneration;
     set({ turnOutlineStatus: "loading", turnOutlineReason: null });
     try {
       const entries = await listTurnOutline(sessionId);
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== outlineGeneration) return;
       set({ turnOutline: entries, turnOutlineStatus: "ready", turnOutlineReason: null });
     } catch (e) {
-      if (get().loadedSessionId !== sessionId) return;
+      if (get().loadedSessionId !== sessionId || generation !== outlineGeneration) return;
       /**
        * 大纲失败**只标状态**：轨道退回「只画已加载窗口」。不上报成失败横幅 ——
        * 用户在这里没有可采取的动作（对齐 1.18.24 的"不可操作错误只进日志"）。

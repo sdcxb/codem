@@ -1,6 +1,6 @@
-# 当前缺口清单（唯一一份）
+# 历史缺口账本（原「唯一一份」清单）
 
-> **本文是 mimo-gui / codem 当前状态的唯一清单。** 第 72 轮（2026-09）起维护。
+> **历史文档（不再维护）**。当前状态、已知问题与未验边界见 [当前状态](project-guide/09-CURRENT-STATE.md)，本轮审计见 [技术债审计](project-guide/TECHNICAL-DEBT-AUDIT.md)。下文保留第72轮起的原始账本与关闭证据。
 >
 > `docs/` 下还有上百份历史文档，其中 40 份文件名看起来就像"当前待办/当前缺口"
 > （`TODO.md`、`AUDIT-ZERO-GAP.md`、`IMPLEMENTATION-PLAN-FULL.md`、`WECODE-REF-GAP-ANALYSIS.md` …）。
@@ -9,7 +9,7 @@
 > 有相当一部分早就做完了（它列的 `InlineMessageEdit` / `ScrollbarMarkers` /
 > `ScrollToBottomIndicator` 都已在代码里存在），于是"缺口清单"自己变成了谣言来源。
 >
-> **要判断"还有没有缺口"，只看本文。** 本文里每一条都要写清：**判据是什么、怎么量、量到多少**。
+> 历史条目保留判据、测量方法与当时结果。需要继续处理的条目先用当前实现核实，再记入当前状态文档。
 
 ---
 

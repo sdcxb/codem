@@ -1,0 +1,81 @@
+{
+  "wave": "ui-session-upstream-253",
+  "description": "UI 会话上下游缺陷：完整历史异步切换隔离、Sidebar 会话导航竞态、SettingsPanel Provider 删除确认链。",
+  "runAt": "2026-12-31T07:44:07.559Z",
+  "specFingerprint": "7e5e06c7eed0f796879c1e90b2d4446eec604498",
+  "files": [
+    "src/components/FullHistoryPanel.tsx",
+    "src/components/Sidebar.tsx",
+    "src/components/SettingsPanel.tsx"
+  ],
+  "tests": [
+    "src/test/full-history-epochs.test.tsx",
+    "src/test/sidebar-session-sort.test.tsx",
+    "src/test/settings-panel-save-refresh.test.tsx",
+    "src/test/custom-provider-save-flow.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 FullHistory 去掉 session key 隔离",
+      "why": "FH-7b/FH-7c：切换会话后旧计数、旧分页错误不得写回新会话；去掉 key 会让旧状态与迟到结果重新共享。",
+      "patches": [
+        {
+          "file": "src/components/FullHistoryPanel.tsx",
+          "from": "  return props.open ? <SessionHistory key={props.sessionId} {...props} /> : null;",
+          "to": "  return props.open ? <SessionHistory {...props} /> : null;"
+        }
+      ],
+      "tests": [
+        "src/test/full-history-epochs.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2772
+    },
+    {
+      "id": "MUT-2 Sidebar 恢复跨项目延迟选择",
+      "why": "NAV-1：项目切换后的迟到选择会覆盖用户随后点击的另一条会话。",
+      "patches": [
+        {
+          "file": "src/components/Sidebar.tsx",
+          "from": "    // openProject 同步写入 Zustand 的项目和会话列表；延迟选择会覆盖用户的下一次点击。\n    openProject(projectId);\n    if (useProjectStore.getState().currentProject?.id === projectId) switchSession(sessionId);",
+          "to": "    openProject(projectId);\n    setTimeout(() => {\n      const state = useProjectStore.getState();\n      if (state.currentProject?.id === projectId) switchSession(sessionId);\n    }, 30);"
+        }
+      ],
+      "tests": [
+        "src/test/sidebar-session-sort.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 6335
+    },
+    {
+      "id": "MUT-3 Provider 删除绕过写后确认",
+      "why": "SAVE-DELETE-FAIL：删除保存失败时必须保留 Provider 和缓存，不能裸写后继续清理。",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "    const confirmed = await handleSave(newSettings);\n    if (!confirmed) return;\n    // 未确认时保留卡片和模型缓存，用户可以重试；确认后不覆盖等待期间新填的字段。",
+          "to": "    setSettingJSON(\"codem-settings\", newSettings);\n    // 未确认时保留卡片和模型缓存，用户可以重试；确认后不覆盖等待期间新填的字段。"
+        }
+      ],
+      "tests": [
+        "src/test/settings-panel-save-refresh.test.tsx",
+        "src/test/custom-provider-save-flow.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 6447
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "wave": "storage-authority-concurrency-255",
+  "description": "JSONL archive durability and session window ownership guards",
+  "runAt": "2026-12-31T08:20:09.193Z",
+  "specFingerprint": "28011e50652a17c979c9b5204bbba8d9ee93bcec",
+  "files": [
+    "src/core/store.ts",
+    "src/store.ts",
+    "src/core/storage/event-archive.ts"
+  ],
+  "tests": [
+    "src/test/project-deletion.test.ts",
+    "src/test/pagination-read-state.test.ts",
+    "src/test/event-archive.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 project delete skips canonical session abort/tombstone path",
+      "why": "CASCADE-1: project cascade must abort every known session loop before project deletion and route sessions through deleteSession for durable tombstones and cleanup",
+      "patches": [
+        {
+          "file": "src/core/store.ts",
+          "from": "    for (const session of sessions) get().deleteSession(session.id);",
+          "to": "    // mutation: bypass canonical session cleanup"
+        }
+      ],
+      "tests": [
+        "src/test/project-deletion.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4361
+    },
+    {
+      "id": "MUT-2 stale load-more reply clears a newer window lock",
+      "why": "LM-6: load-more reply must own both the load generation and the current window generation before it may mutate the shared loading state",
+      "patches": [
+        {
+          "file": "src/store.ts",
+          "from": "const windowOwner = ++windowGeneration;",
+          "to": "const windowOwner = -1;"
+        }
+      ],
+      "tests": [
+        "src/test/pagination-read-state.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4528
+    },
+    {
+      "id": "MUT-3 archive deletes before durable append",
+      "why": "EA-4: write failure must leave the batch uncommitted and available for retry; append must finish before archive_commit is invoked",
+      "patches": [
+        {
+          "file": "src/core/storage/event-archive.ts",
+          "from": "      await appendFile(file, lines);\n      const commit = await port.data.command<{ removed?: number }>(\"events.archive_commit\", {",
+          "to": "      const commit = await port.data.command<{ removed?: number }>(\"events.archive_commit\", {"
+        }
+      ],
+      "tests": [
+        "src/test/event-archive.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 4218
+    }
+  ]
+}

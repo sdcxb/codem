@@ -155,7 +155,7 @@ export interface SessionCost {
   }>;
 }
 
-export type BudgetScope = "perSession" | "perDay" | "total" | "perModelDaily" | "perProviderDaily";
+type BudgetScope = "perSession" | "perDay" | "total" | "perModelDaily" | "perProviderDaily";
 
 /** 当前已触发/越过的预算项；AgenticLoop 用它停止本轮，避免继续烧钱。 */
 export interface BudgetViolation {

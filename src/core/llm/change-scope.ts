@@ -96,7 +96,7 @@ const CODE_BASENAMES = new Set([
  * 与旧版的三点区别：
  *  · 动词表补了 修改/完善/产出/输出/制作，覆盖「修改一下第 4 章」；
  *  · 第二条覆盖「写/做/生成 … docx」这种不带「文档」二字的说法；
- *  · 「按…体例」「第 X 章」等文档工作特征仍由 `looksLikeDocumentContinuation` 兜。
+ *  · 「按…体例」「第 X 章」等文档工作特征仍由文档续写规则判断。
  */
 const DOCUMENT_TASK_RE =
   /(?:写|编写|撰写|编辑|生成|整理|重写|改写|润色|排版|校对|核对|合并|拆分|提取|更新|续写|补充|修改|完善|产出|输出|制作)[^。\n]{0,40}(?:文档|文稿|报告|方案|申报书|标书|论文|手册|说明书|合同|术语表|章节|目录|分册|材料|表格|PPT|幻灯片|Word|word)|(?:文档|文稿|报告|方案|申报书|标书|论文|手册|说明书|合同|术语表|章节|目录|分册|材料|表格|PPT|幻灯片|Word|word)[^。\n]{0,30}(?:改一下|改下|修改|调整|润色|重写|完善|更新|续写|补充|排版|校对|整理|合并|拆分|提取)|(?:写|做一个|做个|做|出|生成|输出|产出|制作)[^。\n]{0,20}(?:docx?|pptx?|xlsx?|pdf|markdown)\b|\.(?:docx?|md|markdown|mdx|pptx?|xlsx?|pdf)\b|文档任务|写文档|写材料|文字工作|按[^。\n]{0,12}体例/i;
@@ -179,7 +179,7 @@ export function classifyChangeText(text: string): ChangeTextScope {
 }
 
 /** 是否临时/缓存目录（这些路径下的代码是脚手架） */
-export function isScratchPath(path: string): boolean {
+function isScratchPath(path: string): boolean {
   const p = normalizePath(path);
   if (!p) return false;
   return SCRATCH_DIR_RE.test(p);
@@ -194,7 +194,7 @@ export function looksLikeDocumentBuildScript(path: string): boolean {
 }
 
 /** 一段命令文本里是否出现了文档生成脚本（用于不透明 bash 命令的兜底） */
-export function looksLikeDocumentBuildScriptText(text: string): boolean {
+function looksLikeDocumentBuildScriptText(text: string): boolean {
   const value = String(text ?? "");
   if (!value) return false;
   const tokens = value.match(/[^\s"'`),;|&]+\.(?:py|pyi|js|mjs|cjs|ts|sh|bash|ps1|bat|cmd)\b/gi) ?? [];
@@ -231,7 +231,7 @@ function executedScriptBasenames(text: string): Set<string> {
  * - 文档生成脚本：**仅当**最终交付物是文档时才算 helper；纯代码任务里
  *   `修复 build_doc.py 的 bug` 仍然按产品代码处理（不能拿名字当免检牌）。
  */
-export function isHelperCodePath(path: string, context: { docDeliverable?: boolean } = {}): boolean {
+function isHelperCodePath(path: string, context: { docDeliverable?: boolean } = {}): boolean {
   const p = normalizePath(path);
   if (!p) return false;
   if (isScratchPath(p)) return true;
@@ -292,13 +292,6 @@ export function looksLikeCodeTask(userMessage: string): boolean {
   if (!text) return false;
   if (looksLikeDocumentTask(text)) return false;
   return CODE_TASK_VETO_RE.test(text) || CODE_TEXT_RE.test(text);
-}
-
-/** 「继续第 4 章」「改一下这段」这类续写/改写指代（不判断会话粘性） */
-export function looksLikeDocumentContinuation(text: string): boolean {
-  const value = String(text ?? "").trim();
-  if (!value) return false;
-  return SPECIFIC_DOCUMENT_CONTINUATION_RE.test(value) || GENERIC_CONTINUE_RE.test(value);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -458,12 +451,6 @@ export function verificationKindForScope(scope: TurnScope): VerificationKind {
       return changed ? "code" : "none";
     }
   }
-}
-
-/** 文档交付物也要做「文档检查」（存在/非空/可打开/标题结构/无占位符） */
-export function requiresDocumentCheck(scope: TurnScope): boolean {
-  const kind = verificationKindForScope(scope);
-  return kind === "document" || kind === "mixed";
 }
 
 // ────────────────────────────────────────────────────────────────────────────

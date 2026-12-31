@@ -10,7 +10,7 @@
 import { getSettingJSON } from "../storage/settings";
 
 /** 设置键与 `LLMEngineConfig.maxTokens` 对应：留空 / 0 / 非法值 = 不限制 */
-export const CODEM_SETTINGS_KEY = "codem-settings";
+const CODEM_SETTINGS_KEY = "codem-settings";
 
 /**
  * 只接受正整数；空、0、负数、NaN、字符串小数等一律视为“未配置”。

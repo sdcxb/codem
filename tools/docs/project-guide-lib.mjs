@@ -7,7 +7,7 @@
  * - 计数类信息（测试文件数 / core 子域数 / 表数 / 命令注解数）只做**警告**，
  *   因为开发期每天都会变；发版时用 --write 刷新即可。
  * - 版本一致性是**硬错误**：package.json / tauri.conf.json / Cargo.toml /
- *   BASELINE.json / 四份当前文档必须一致。
+ *   BASELINE.json / 当前接手入口的头部基线必须一致。
  */
 
 import fs from "node:fs";
@@ -36,8 +36,11 @@ export const REQUIRED_DOCS = [
   "12-DOC-MAINTENANCE.md",
 ];
 
-/** 版本号必须出现的「当前」文档；历史文档不参与。 */
-const VERSION_DOCS = ["README.md", "00-AGENT-HANDBOOK.md", "01-PRODUCT-OVERVIEW.md", "09-CURRENT-STATE.md"];
+/** 当前入口必须在头部声明版本，避免正文里的一条历史版本记录让门禁误通过。 */
+const VERSION_DOCS = [
+  ...REQUIRED_DOCS.filter((name) => !name.startsWith("10-")),
+  "20-HEAVY-TASK-HANDOFF.md",
+].map((name) => `docs/project-guide/${name}`).concat(["AGENTS.md", "docs/NEW-SESSION-START.md"]);
 
 function readText(file) {
   return fs.readFileSync(file, "utf8");
@@ -52,38 +55,38 @@ function hasBom(file) {
   return b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf;
 }
 
-export function packageVersion() {
-  return readJson(path.join(ROOT, "package.json")).version;
+export function packageVersion(root = ROOT) {
+  return readJson(path.join(root, "package.json")).version;
 }
 
-export function tauriVersion() {
-  return readJson(path.join(ROOT, "src-tauri", "tauri.conf.json")).version;
+export function tauriVersion(root = ROOT) {
+  return readJson(path.join(root, "src-tauri", "tauri.conf.json")).version;
 }
 
-export function cargoVersion() {
-  const text = readText(path.join(ROOT, "src-tauri", "Cargo.toml"));
+export function cargoVersion(root = ROOT) {
+  const text = readText(path.join(root, "src-tauri", "Cargo.toml"));
   const m = text.match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
   if (!m) throw new Error("Cargo.toml 里找不到 [package] version");
   return m[1];
 }
 
-function countTestFiles() {
-  const dir = path.join(ROOT, "src", "test");
+function countTestFiles(root) {
+  const dir = path.join(root, "src", "test");
   return fs.readdirSync(dir).filter((n) => /\.test\.(ts|tsx)$/.test(n)).length;
 }
 
-function countCoreDirs() {
-  return fs.readdirSync(path.join(ROOT, "src", "core"), { withFileTypes: true })
+function countCoreDirs(root) {
+  return fs.readdirSync(path.join(root, "src", "core"), { withFileTypes: true })
     .filter((d) => d.isDirectory()).length;
 }
 
-function countSqliteTables() {
-  const text = readText(path.join(ROOT, "src-tauri", "codem-db", "sql", "schema.sql"));
+function countSqliteTables(root) {
+  const text = readText(path.join(root, "src-tauri", "codem-db", "sql", "schema.sql"));
   return (text.match(/^CREATE TABLE/gim) || []).length;
 }
 
-function countTauriCommandAnnotations() {
-  const base = path.join(ROOT, "src-tauri", "src");
+function countTauriCommandAnnotations(root) {
+  const base = path.join(root, "src-tauri", "src");
   let n = 0;
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -99,32 +102,34 @@ function countTauriCommandAnnotations() {
 }
 
 /** 当前可静态统计的事实；testCases 不在内（要跑全量才知道）。 */
-export function collectFacts() {
+export function collectFacts(root = ROOT) {
   return {
-    version: packageVersion(),
+    version: packageVersion(root),
     updatedAt: new Date().toISOString().slice(0, 10),
-    testFiles: countTestFiles(),
-    coreDirs: countCoreDirs(),
-    sqliteTables: countSqliteTables(),
-    tauriCommandAnnotations: countTauriCommandAnnotations(),
+    testFiles: countTestFiles(root),
+    coreDirs: countCoreDirs(root),
+    sqliteTables: countSqliteTables(root),
+    tauriCommandAnnotations: countTauriCommandAnnotations(root),
   };
 }
 
-export function readBaseline() {
-  if (!fs.existsSync(BASELINE_PATH)) return null;
-  return readJson(BASELINE_PATH);
+export function readBaseline(root = ROOT) {
+  const baselinePath = path.join(root, "docs", "project-guide", "BASELINE.json");
+  if (!fs.existsSync(baselinePath)) return null;
+  return readJson(baselinePath);
 }
 
 /**
  * 检查文档集是否跟得上当前版本。
  * @returns {{ ok: boolean, problems: string[], warnings: string[], facts: object, baseline: object|null }}
  */
-export function checkProjectGuide() {
+export function checkProjectGuide(root = ROOT) {
+  const guideDir = path.join(root, "docs", "project-guide");
   const problems = [];
   const warnings = [];
   let facts;
   try {
-    facts = collectFacts();
+    facts = collectFacts(root);
   } catch (e) {
     return { ok: false, problems: [`无法计算基线：${e.message}`], warnings, facts: null, baseline: null };
   }
@@ -132,12 +137,12 @@ export function checkProjectGuide() {
   // 1) 四处版本一致
   let tv, cv;
   try {
-    tv = tauriVersion();
+    tv = tauriVersion(root);
   } catch (e) {
     problems.push(`读取 tauri.conf.json 版本失败：${e.message}`);
   }
   try {
-    cv = cargoVersion();
+    cv = cargoVersion(root);
   } catch (e) {
     problems.push(`读取 Cargo.toml 版本失败：${e.message}`);
   }
@@ -146,7 +151,7 @@ export function checkProjectGuide() {
 
   // 2) 必读文档存在、无 BOM
   for (const name of REQUIRED_DOCS) {
-    const p = path.join(GUIDE_DIR, name);
+    const p = path.join(guideDir, name);
     if (!fs.existsSync(p)) {
       problems.push(`缺少必读文档 docs/project-guide/${name}`);
       continue;
@@ -154,17 +159,23 @@ export function checkProjectGuide() {
     if (hasBom(p)) problems.push(`docs/project-guide/${name} 带 BOM（no-bom.test.ts 会红）`);
   }
 
-  // 3) 版本必须出现在当前文档里
+  // 3) 只核对第一屏的基线声明，正文中的历史版本不能作为当前证据。
   for (const name of VERSION_DOCS) {
-    const p = path.join(GUIDE_DIR, name);
-    if (!fs.existsSync(p)) continue;
-    if (!readText(p).includes(facts.version)) {
-      problems.push(`docs/project-guide/${name} 没有当前版本 ${facts.version}（发版后忘了更新？）`);
+    const p = path.join(root, name);
+    if (!fs.existsSync(p)) {
+      problems.push(`缺少当前接手入口 ${name}`);
+      continue;
+    }
+    const header = readText(p).split(/\r?\n/).slice(0, 12).join("\n");
+    const declaration = /^>\s*(?:\*\*)?基线(?:\*\*)?[：:]([^\n]*)/m.exec(header);
+    const versions = declaration?.[1].match(/\b\d+\.\d+\.\d+\b/g) ?? [];
+    if (versions[0] !== facts.version) {
+      problems.push(`${name} 头部基线 ${versions[0] ?? "缺失"} ≠ 当前版本 ${facts.version}`);
     }
   }
 
   // 4) BASELINE 必须存在且版本一致
-  const baseline = readBaseline();
+  const baseline = readBaseline(root);
   if (!baseline) {
     problems.push("缺少 docs/project-guide/BASELINE.json（先跑 npm run docs:sync）");
   } else if (baseline.version !== facts.version) {
@@ -172,7 +183,7 @@ export function checkProjectGuide() {
   }
 
   // 5) 索引完整性：README 必须列出所有必读文档
-  const readmePath = path.join(GUIDE_DIR, "README.md");
+  const readmePath = path.join(guideDir, "README.md");
   if (fs.existsSync(readmePath)) {
     const readme = readText(readmePath);
     for (const name of REQUIRED_DOCS) {
@@ -184,7 +195,7 @@ export function checkProjectGuide() {
   }
 
   // 6) 当前状态文档必须有核心章节（防止被误删/改名后“看起来还有”）
-  const currentPath = path.join(GUIDE_DIR, "09-CURRENT-STATE.md");
+  const currentPath = path.join(guideDir, "09-CURRENT-STATE.md");
   if (fs.existsSync(currentPath)) {
     const t = readText(currentPath);
     for (const heading of ["## 1. 版本与发布", "## 5. 未完成 / 未验证"]) {

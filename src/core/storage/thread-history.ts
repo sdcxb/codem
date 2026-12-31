@@ -48,7 +48,7 @@ type TimelineMessage = ThreadHistoryMessageLike;
 const readEpoch = (m: TimelineMessage) => readContextEpochOf(m as unknown as ContextEpochMessageLike);
 
 /** 时间线分页读的页大小（引擎硬上限 500；显式写死，避免"漏传 = 全量"） */
-export const TIMELINE_PAGE_LIMIT = 500;
+const TIMELINE_PAGE_LIMIT = 500;
 
 /**
  * 倒序逐页扫过完整时间线（**唯一**的整会话读入口）。

@@ -1858,13 +1858,13 @@ export interface MirrorMessageRow {
  * 字段与镜像行完全一致（`normalizeForQuery` 的产物），另外在
  * `includeToolCalls: true` 时带 `tool_calls`。
  */
-export interface MessagesPageItem extends MirrorMessageRow {
+interface MessagesPageItem extends MirrorMessageRow {
   /** 只在 `includeToolCalls: true` 时出现；形状与 `tool_calls.list` 相同（args/metadata 是 JSON 文本） */
   tool_calls?: MessagesPageToolCall[];
 }
 
 /** 工具调用行的线协议形状（与 `tool_calls.list` 逐字段相同，content 类字段是 JSON 文本） */
-export interface MessagesPageToolCall {
+interface MessagesPageToolCall {
   id: string;
   tool: string;
   args: string | null;
@@ -3727,4 +3727,3 @@ export function __eventMirrorForTests(budgetRows?: number): {
     },
   };
 }
-

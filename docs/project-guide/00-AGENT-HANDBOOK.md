@@ -1,7 +1,7 @@
 # 00 · AI 接手手册（任何模型 / Agent 平台先读这份）
 
 > **目标**：只读这份手册 + `02-CODE-MAP.md` + `08-ENGINEERING-GATES.md`，就能在 **30–40 分钟**内安全地改第一行代码，并且知道“什么不能做、做完怎么证明”。
-> **基线**：2026-12-31 ｜ `master` @ 代码提交见 `git log -1`（v1.18.36 已发布）｜ **1.18.36**（上一版 1.18.35）｜ Node 24.19 / rustc 1.97.1。
+> 基线：1.18.37 ｜ 2026-12-31，Windows 稳定版。发布验证见 `09-CURRENT-STATE.md`。
 > **适用范围**：`C:\mimo-gui` 这个仓库（Codem 桌面 AI 编程助手）。大富翁 / Godot 实验线见 `10-GAME-AND-PROTOTYPE.md`。
 
 ---
@@ -17,7 +17,7 @@
 7. **凭据是封存的**：库里 `providers[].apiKey` 是空串、`apiKeySealed` 是 `dsh1:…` 密文；不要据此判断“用户没填 Key”。
 8. **插件“注册 ≠ 生效”**：`builtin-registry.ts` 只填注册表；真正装配在 `config/codem.base.yml` → `loadFromEntries()`。只注册不写 YAML = 功能永不生效但单测可能全绿。
 9. **发布必须先问用户**；评测/构建有互斥纪律；不要整树 `git` 操作。
-10. **当前工作区应是干净的**：1.18.36 已提交并同步远端。若 `git status` 有改动，先判断是不是自己的，不要整树 `git add -A`。`art/`、`prototype/`、`docs/ref-analysis/` 等未跟踪目录不属于发布内容。
+10. **先核对工作区归属**：当前从v1.18.36提交准备发布v1.18.37。`git status` 的改动和未跟踪材料可能属于用户或其他协作者，只提交明确归属本任务的路径。
 
 ---
 
@@ -55,14 +55,14 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 分发   = NSIS .exe + WiX .msi；Windows 优先；GitHub Releases + minisign 自动更新
 数据   = %APPDATA%\com.codem.app\codem-db-rust.bin（索引）
         + sessions/<sid>.jsonl（权威追加日志）
-        + attachments/ + spill/ + extensions/our-free-model/
+        + content/index.db + search/index.db + attachments/ + spill/
 ```
 
 三个“主动脉”：
 
 - **Agent 主链路**：`App.tsx::runAgenticLoop` → `LLMEngine.process` → `AgenticLoop.run` → `provider.stream` → `StreamingToolExecutor` + `ToolPipeline` → 消息/事件落库。
-- **插件装配链**：`config/codem.base.yml`（171 条）+ `codem.desktop.yml` → `mergeYamlEntries` → `loadFromEntries` → Cordis `ctx.plugin()` → 服务/工具/UI 槽位。
-- **存储链**：`src/core/storage/*` → `rust-port.ts` → `storage_invoke`（116 个命令注解中的 7 个）→ `codem-db` 引擎（WAL、单写者、authorizer 禁裸 SQL）。
+- **插件装配链**：`config/codem.base.yml` + `codem.desktop.yml` → `mergeYamlEntries` → `loadFromEntries` → Cordis `ctx.plugin()`；UI 插件另由 `loadUIPlugins` 装配。
+- **存储链**：`src/core/storage/*` → `rust-port.ts` → `storage_invoke` → `codem-db` 引擎（WAL、单写者、类型化仓储）。静态规模由 `BASELINE.json` 提供。
 
 **PC 远程 / Android 本机（1.17.0 起）**：
 
@@ -114,20 +114,20 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 
 ---
 
-## 4. 当前基线（2026-12-31 实测）
+## 4. 当前发布验证基线
 
 | 项 | 值 |
 |---|---|
-| 版本 | **1.18.36**（`package.json` / `tauri.conf.json` / `Cargo.toml` 一致；已发布） |
-| 发布 | 已发布（v1.18.36 为 GitHub `Latest`） |
-| HEAD | 以 `git log -1` 为准（1.18.36 版本提交） |
+| 版本 | **1.18.37**（`package.json` / `tauri.conf.json` / `Cargo.toml` 一致） |
+| 发布 | [v1.18.37](https://github.com/sdcxb/codem/releases/tag/v1.18.37)，Windows 包和清单本地校验通过；用 `verify-update-manifest.mjs --remote` 复核线上资产 |
+| HEAD | 以 `git log -1` 为准，起点59de3f3c |
 | `tsc --noEmit` | **0 错误**（2026-12-31 实测） |
-| 全量测试 | **1076 文件 / 10934 用例（10916 通过、18 跳过、0 失败；2026-12-31 实测）** |
-| 变异波次 | 75 个登记波次（`node tools/mutate/check-artifacts.mjs`） |
-| 上报点分诊 | 324 = 324（`node tools/audit/scan-report-sites.mjs --check`） |
-| 工作区 | 1.18.36 改动已提交；`.codem/` 运行时与本地评审材料未跟踪（不参与发布） |
+| 全量测试 | **1080文件 / 10991用例（10973通过、18跳过、0失败）**；完整Coverage使用30秒单测计时预算 |
+| 变异波次 | 87个登记波次（`node tools/mutate/check-artifacts.mjs`） |
+| 上报点分诊 | 325 = 325（`node tools/audit/scan-report-sites.mjs --check`） |
+| 工作区 | 本轮修复与发布准备；运行时及本地评审材料未跟踪 |
 
-> 如果你跑出来不是这个数：先确认是不是多了未跟踪文件（`git status`），再看 `09-CURRENT-STATE.md`。不要为了让“全绿”去改产品代码。
+> 上表保留发布时记录。本轮新增修复和测试会改变数量，当前结果集中写入 `09-CURRENT-STATE.md`；与文档不一致时先核对实际失败和文件归属。
 
 ### 4.1 v1.18.0 之后新增的结构性变化
 
@@ -159,7 +159,7 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 再读 09-CURRENT-STATE.md。按任务补 03（运行时）/05（UI）/06（存储）/07（Rust）。
 硬规则：先写判据 + 变异自证；禁止 goal mode / 自动续跑；不要整树 git 操作；
 只按 PID 杀自己 spawn 的进程；发布先问用户；中文引号用「」；新文件无 BOM。
-当前基线：1.18.36（已发布），tsc 0，1076 测试文件 / 10934 用例（10916 通过 / 18 跳过 / 0 失败）。
+当前源码版本：1.18.37；完整验证基线见 `09-CURRENT-STATE.md`，远端发布状态需以GitHub Release核验。
 先跑 git status -sb、npx tsc --noEmit，再决定改哪里。
 ```
 
@@ -210,8 +210,8 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 npx tsc --noEmit                          # 0
 npm run audit:docs                        # 版本/必读文档/BOM/索引/章节
 npx vitest run <相关判据>                  # 先单跑
-npx vitest run                            # 全量（知道基线，别被 2 条未跟踪失败骗）
-node tools/audit/scan-report-sites.mjs --check   # 281 = 281
+npx vitest run                            # 全量，记录文件/通过/跳过/失败与退出码
+node tools/audit/scan-report-sites.mjs --check   # 扫描、登记、缓存三数相等
 node tools/mutate/check-artifacts.mjs     # 变异产物未过期
 node tools/ui-audit/css-contract.mjs      # 改 CSS 后先 --write
 node tools/audit/knip-gate.mjs            # 未使用导出不许增长

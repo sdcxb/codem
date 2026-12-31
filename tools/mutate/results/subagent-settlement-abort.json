@@ -1,0 +1,35 @@
+{
+  "wave": "subagent-settlement-abort",
+  "description": "父 AgenticLoop 等待后台子代理结算时，取消必须及时以 aborted 终态收尾且不伪造 child 已结算",
+  "runAt": "2026-12-31T07:38:38.564Z",
+  "specFingerprint": "b02d10dc3840ab95e4a86c96486f1fdf6c87be13",
+  "files": [
+    "src/core/llm/agentic-loop.ts"
+  ],
+  "tests": [
+    "src/test/subagent-settlement-abort.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 父 loop settlement 等待忽略真实 abort signal",
+      "why": "SUBSET-ABORT-1：若等待使用一个未触发的 signal，run() 会继续挂起直到后台 child settlement；行为判据必须观察真实 run 终态与时限",
+      "patches": [
+        {
+          "file": "src/core/llm/agentic-loop.ts",
+          "from": "              this.abortController!.signal,",
+          "to": "              new AbortController().signal,"
+        }
+      ],
+      "tests": [
+        "src/test/subagent-settlement-abort.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 6403
+    }
+  ]
+}
