@@ -1,8 +1,8 @@
 {
   "wave": "weilaiapi-integration-249",
   "description": "Weilai API（weilaiapi.xyz）接入：官方 OpenAI 兼容协议、模型目录与归属、设置页供应商、store:false，以及没有 CORS 头时经 Rust 流式代理的传输层。判据见 weilaiapi-provider.test.ts / weilai-transport.test.ts",
-  "runAt": "2026-12-31T04:58:03.929Z",
-  "specFingerprint": "809f983bc9bbfa9fb60cc7e0b92b97a9c1c3f70c",
+  "runAt": "2026-12-31T05:54:33.315Z",
+  "specFingerprint": "f04f0df77ad6d12137c19f72df7ffc78fd788307",
   "files": [
     "src/core/plugin-loader/builtin-registry.ts",
     "src/components/SettingsPanel.tsx",
@@ -37,7 +37,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2626
+      "ms": 2818
     },
     {
       "id": "MUT-2 设置页没有 Weilai API 供应商卡片",
@@ -57,7 +57,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2560
+      "ms": 2825
     },
     {
       "id": "MUT-3 gpt-6.3-astra 被 openai 前缀抢走",
@@ -65,7 +65,7 @@
       "patches": [
         {
           "file": "src/core/model-config.ts",
-          "from": "if (!(p.custom || p.id === \"aicodewith\" || p.id === \"weilaiapi\")) continue;",
+          "from": "if (!(p.custom || p.id === \"aicodewith\" || isWeilaiApiProviderId(p.id))) continue;",
           "to": "if (!(p.custom || p.id === \"aicodewith\")) continue;"
         }
       ],
@@ -77,7 +77,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2555
+      "ms": 2798
     },
     {
       "id": "MUT-4 官方上下文上限被改小",
@@ -97,7 +97,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2581
+      "ms": 2746
     },
     {
       "id": "MUT-5 流式请求不再带 store:false",
@@ -105,8 +105,8 @@
       "patches": [
         {
           "file": "src/core/llm/provider.ts",
-          "from": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n      ...(this.id === \"weilaiapi\" ? { store: false } : {}),\n",
-          "to": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n"
+          "from": "      stream: true,\n      ...(isWeilaiApiProviderId(this.id) ? { store: false } : {}),\n",
+          "to": "      stream: true,\n"
         }
       ],
       "tests": [
@@ -117,7 +117,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2589
+      "ms": 2787
     },
     {
       "id": "MUT-6 插件启用时没有安装 Weilai fetch shim",
@@ -137,7 +137,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2573
+      "ms": 2783
     },
     {
       "id": "MUT-7 传输层丢掉 Authorization 请求头",
@@ -157,7 +157,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2418
+      "ms": 2578
     },
     {
       "id": "MUT-8 AbortSignal 不通知 Rust 取消在飞流",
@@ -177,7 +177,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2382
+      "ms": 2565
     },
     {
       "id": "MUT-9 fetch shim 误代理其他 HTTPS 主机",
@@ -197,7 +197,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2421
+      "ms": 2638
     },
     {
       "id": "MUT-10 Rust 流代理命令未注册到 Tauri",
@@ -217,7 +217,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2597
+      "ms": 2769
     },
     {
       "id": "MUT-11 线上目录模型不补官方名称/上下文/输出上限",
@@ -237,7 +237,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2616
+      "ms": 2728
     },
     {
       "id": "MUT-12 刷新模型列表后仍展示全部静态模型",
@@ -257,7 +257,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2595
+      "ms": 2780
     },
     {
       "id": "MUT-13 Weilai API 没配动态模型时无法成为默认模型",
@@ -277,7 +277,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2569
+      "ms": 2760
     }
   ]
 }

@@ -49,6 +49,7 @@ import { redactSecrets } from "../utils/redact";
 import { debugLog } from "../debug";
 import { resolveRequestMaxTokens } from "./model-output-limit";
 import { recordCatalogRejection, recordCatalogSuccess } from "./catalog-health";
+import { isWeilaiApiProviderId } from "./weilaiapi-catalog";
 // ========== Request-level timeout budget (对标 DSH request_timeout_seconds) ==========
 // DSH 的 SDK 层为每个 RPC 请求设置 deadline（request_timeout_seconds），超时抛
 // TimeoutError 并附带运行时诊断。我们对齐这一设计：每次 LLM HTTP 请求都有
@@ -286,11 +287,12 @@ export class OpenAICompatibleProvider implements LLMProvider {
           model: request.model,
           messages: messages.map((m) => this.toAPIMessage(m)),
           tools: request.tools?.length ? request.tools.map((t) => this.toAPITool(t)) : undefined,
-          temperature: request.temperature ?? 0.7,
+          // Weilai 的 Claude 分组在 OpenAI 兼容入口上不接受非默认 temperature。
+          ...(this.id === "weilaiapi-anthropic" ? {} : { temperature: request.temperature ?? 0.7 }),
           ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}), // 未配置时不传，交给模型自身能力
           stream: false,
           // Weilai API 官方 OpenCode 配置要求 store:false（不把请求留在服务端）。
-          ...(this.id === "weilaiapi" ? { store: false } : {}),
+          ...(isWeilaiApiProviderId(this.id) ? { store: false } : {}),
           // E2: Reasoning effort (OpenAI o-series / DeepSeek R1 etc.)
           /**
            * 第 184 波（G10）：**按族钳制**后才发。
@@ -406,9 +408,9 @@ export class OpenAICompatibleProvider implements LLMProvider {
       model: request.model,
       messages: messages.map((m) => this.toAPIMessage(m)),
       tools,
-      temperature: request.temperature ?? 0.7,
+      ...(this.id === "weilaiapi-anthropic" ? {} : { temperature: request.temperature ?? 0.7 }),
       stream: true,
-      ...(this.id === "weilaiapi" ? { store: false } : {}),
+      ...(isWeilaiApiProviderId(this.id) ? { store: false } : {}),
       // E2: Reasoning effort (OpenAI o-series / DeepSeek R1 etc.)
       // 第 184 波（G10）：同样要**按族钳制**（流式与非流式两条路径不许有两套行为）
       ...(() => {

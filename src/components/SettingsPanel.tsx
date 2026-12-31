@@ -177,6 +177,11 @@ const defaultProviders: ProviderKey[] = [
   { id: "deepseek", name: "DeepSeek", apiKey: "", baseUrl: "https://api.deepseek.com/v1" },
   { id: "aicodewith", name: "AI Code With", apiKey: "", baseUrl: "https://api.aicodewith.ai/v1" },
   { id: "weilaiapi", name: "Weilai API", apiKey: "", baseUrl: "https://weilaiapi.xyz/v1" },
+  { id: "weilaiapi-anthropic", name: "Weilai API · Anthropic", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
+  { id: "weilaiapi-deepseek", name: "Weilai API · DeepSeek", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
+  { id: "weilaiapi-kimi", name: "Weilai API · Kimi", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
+  { id: "weilaiapi-glm", name: "Weilai API · 智谱 GLM", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
+  { id: "weilaiapi-minimax", name: "Weilai API · MiniMax", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
   { id: "moonshot", name: "Moonshot (Kimi)", apiKey: "", baseUrl: "https://api.moonshot.cn/v1" },
   { id: "gemini", name: "Google Gemini", apiKey: "", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" },
 ];

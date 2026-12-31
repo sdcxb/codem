@@ -1,6 +1,7 @@
 {
   "_how_to_triage": "本文件登记「必须留下变异证据」的波次（O-53 / MUTATE-ARTIFACT-1）。每登记一个波次，就必须有 tools/mutate/specs/<wave>.{json,mjs} 与 tools/mutate/results/<wave>.json，且结果里 restored===true、每条变异 ok===true、锚点未过期。新增判据而没登记波次 = 没留下变异证据。",
   "_waves": {
+    "weilaiapi-multikey-251": "Weilai API 多把服务商专用 Key：Codem 为 OpenAI / Anthropic / DeepSeek / Kimi / 智谱 GLM / MiniMax 注册独立 provider 与设置卡片；多组动态目录可共存、按模型族归位（不误走原生供应商），设置页/引擎共用目录合并按分组补元数据并过滤 search/fetch，新分组请求同样带 store:false",
     "weilaiapi-multi-provider-250": "Weilai API 多服务商 Key：模型目录以当前 Key 的 /v1/models 为准；国产 DeepSeek key 返回 deepseek-*，Anthropic key 返回 claude-*，同一插件统一走网关 OpenAI 兼容 /v1，接受非 GPT 家族、过滤 search/fetch 工具伪模型，并补 DeepSeek/Claude 元数据；不再按 OpenAI 前缀白名单过滤",
     "weilaiapi-integration-249": "Weilai API（weilaiapi.xyz）双端接入：Codem OpenAI 兼容 Provider、官方模型目录/上下文/能力与路由、设置页 Key 输入、store:false；weilaiapi.xyz 无 CORS 头时由插件 scoped fetch shim 经 Rust http_stream 流式代理，带取消与卸载恢复；DSH 侧插件使用官方 OpenAI Chat Completions 协议和用户自填 Key",
     "dsh-external-pnpm-248": "DSH 外部插件升级兼容性：DSH profile 由 pnpm 管理（含 link: 依赖），Codem 改用 DSH 运行时自带 pnpm 检查/升级，按 .modules.yaml 选版本，跳过本地/非 registry 依赖，且升级不改变停用状态",
@@ -77,6 +78,7 @@
     "context-invariants-236": "第 236 波·不变量与 notes/memory：D3 自动 switch 不得调用 handoff_to_new_session；手动压缩 marker 拼 notes；混合检索语义权重。3 条变异（switch 调移交工具 / notes 置空 / 权重归零）"
   },
   "waves": [
+    "weilaiapi-multikey-251",
     "weilaiapi-multi-provider-250",
     "weilaiapi-integration-249",
     "dsh-external-pnpm-248",

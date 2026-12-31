@@ -32,6 +32,7 @@
 import { getSettingJSON } from "../storage/settings";
 import { mergeCustomModels, type LightModel } from "./custom-models";
 import { classifyAICodeWithModel } from "./aicodewith-protocols";
+import { isWeilaiApiChatModel, isWeilaiApiProviderId, weilaiapiModelMetadata } from "./weilaiapi-catalog";
 
 /** 目录条目：与运行时 ModelConfig 兼容（多出来的字段供界面解释来源） */
 export interface CatalogModel {
@@ -110,9 +111,29 @@ export function mergeModelsWithCatalog<T extends LightModel>(
   providerId: string,
   serverModels: T[] | undefined | null,
 ): Array<T & CatalogModel> {
-  const out: Array<T & CatalogModel> = (Array.isArray(serverModels) ? [...serverModels] : []).filter(
+  let out: Array<T & CatalogModel> = (Array.isArray(serverModels) ? [...serverModels] : []).filter(
     (m) => !isRetiredModelId(providerId, String(m.id || m.name)),
   ) as Array<T & CatalogModel>;
+  if (isWeilaiApiProviderId(providerId)) {
+    // Weilai 的 /models 可能包含 search/fetch 伪模型，且不返回上下文/输出等元数据。
+    // 所有刷新入口（设置页、loadDynamicModels、引擎 refreshModels）都走本函数，
+    // 因此在统一的并集入口过滤并补元数据，刷新后界面与运行时的窗口一致。
+    out = out
+      .filter((m) => isWeilaiApiChatModel(String(m.id || m.name)))
+      .map((m) => {
+        const meta = weilaiapiModelMetadata(String(m.id || m.name));
+        if (!meta) return m;
+        return {
+          ...m,
+          name: meta.name,
+          contextWindow: meta.contextWindow,
+          maxOutputTokens: meta.maxOutputTokens,
+          supportsTools: m.supportsTools ?? true,
+          supportsStreaming: m.supportsStreaming ?? true,
+          inputModalities: ["text"] as Array<"text" | "image">,
+        };
+      }) as Array<T & CatalogModel>;
+  }
   const seen = new Set(out.map((m) => String(m.id || m.name).toLowerCase()));
   for (const entry of catalogFor(providerId)) {
     if (seen.has(entry.id.toLowerCase())) continue;

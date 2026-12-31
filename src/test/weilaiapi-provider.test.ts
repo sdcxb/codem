@@ -23,7 +23,7 @@ vi.mock("../core/llm/model-catalog", () => ({
   getMergedDynamicModels: () => state.dynamic,
 }));
 
-import { WEILAIAPI_MODELS, WEILAIAPI_MODEL_METADATA } from "../core/llm/weilaiapi-catalog";
+import { WEILAIAPI_MODELS, WEILAIAPI_MODEL_METADATA, WEILAIAPI_CHANNELS } from "../core/llm/weilaiapi-catalog";
 import { llmWeilaiapiProvider, WeilaiApiProvider } from "../core/provider/llm-weilaiapi-provider";
 import { getConfiguredApiModels, getFirstConfiguredModel, resolveProviderForModel } from "../core/model-config";
 
@@ -60,7 +60,7 @@ describe("WEILAIAI 模型目录与设置", () => {
 
   it("设置页有 Weilai API 供应商卡片，且目录源码不含真实 Key", () => {
     const settingsSrc = readFileSync("src/components/SettingsPanel.tsx", "utf8");
-    expect(settingsSrc).toContain('id: "weilaiapi"');
+    for (const channel of WEILAIAPI_CHANNELS) expect(settingsSrc).toContain(`id: "${channel.id}"`);
     expect(settingsSrc).toContain("https://weilaiapi.xyz/v1");
     const catalogSrc = readFileSync("src/core/llm/weilaiapi-catalog.ts", "utf8");
     const providerSrc = readFileSync("src/core/provider/llm-weilaiapi-provider.ts", "utf8");
@@ -84,12 +84,11 @@ describe("WEILAIAI 模型目录与设置", () => {
       provide() {},
     };
     const cleanup = llmWeilaiapiProvider(ctx);
-    expect(registered).toHaveLength(1);
-    expect(registered[0][0]).toBe("weilaiapi");
-    expect(registered[0][1]).toBeInstanceOf(WeilaiApiProvider);
+    expect(registered.map(([id]) => id)).toEqual(WEILAIAPI_CHANNELS.map((channel) => channel.id));
+    expect(registered.every(([, provider]) => provider instanceof WeilaiApiProvider)).toBe(true);
     expect(typeof cleanup).toBe("function");
     cleanup?.();
-    expect(dispose).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledTimes(WEILAIAPI_CHANNELS.length);
   });
 
   it("插件启用时安装 weilaiapi.xyz 的 fetch shim，卸载后恢复；Rust 流代理命令已登记", () => {
@@ -123,6 +122,7 @@ describe("WEILAIAI 模型归属与选择", () => {
       { id: "weilaiapi", apiKey: "sk-weilai-test", baseUrl: "https://weilaiapi.xyz/v1" },
     ]);
     expect(resolveProviderForModel("gpt-6.3-astra")).toBe("weilaiapi");
+    expect(resolveProviderForModel("gpt-4o")).toBe("openai");
     expect(getConfiguredApiModels().some((m) => m.id === "gpt-6.3-astra" && m.providerId === "weilaiapi")).toBe(true);
   });
 
@@ -147,6 +147,46 @@ describe("WEILAIAI 模型归属与选择", () => {
     );
     expect(resolveProviderForModel("future-model")).toBe("weilaiapi");
     expect(getConfiguredApiModels().find((m) => m.id === "future-model")?.providerId).toBe("weilaiapi");
+  });
+
+  it("每个 Weilai 服务商分组有独立 provider id，已配多个 Key 时各自模型归对应分组", () => {
+    defaults(
+      [
+        { id: "openai", apiKey: "sk-native-openai", baseUrl: "https://api.openai.com/v1" },
+        { id: "anthropic", apiKey: "sk-native-anthropic", baseUrl: "https://api.anthropic.com/v1" },
+        { id: "weilaiapi", apiKey: "sk-weilai-openai", baseUrl: "https://weilaiapi.xyz/v1" },
+        { id: "weilaiapi-anthropic", apiKey: "sk-weilai-anthropic", baseUrl: "https://api.weilaiapi.xyz/v1" },
+        { id: "weilaiapi-deepseek", apiKey: "sk-weilai-deepseek", baseUrl: "https://api.weilaiapi.xyz/v1" },
+        { id: "weilaiapi-kimi", apiKey: "sk-weilai-kimi", baseUrl: "https://api.weilaiapi.xyz/v1" },
+      ],
+      {
+        weilaiapi: [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }],
+        "weilaiapi-anthropic": [{ id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6" }],
+        "weilaiapi-deepseek": [{ id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" }],
+        "weilaiapi-kimi": [{ id: "kimi-k3", name: "Kimi K3" }],
+      },
+    );
+    expect(resolveProviderForModel("gpt-6.3-astra")).toBe("weilaiapi");
+    expect(resolveProviderForModel("claude-sonnet-5-6")).toBe("weilaiapi-anthropic");
+    expect(resolveProviderForModel("deepseek-v4.1-flash")).toBe("weilaiapi-deepseek");
+    expect(resolveProviderForModel("kimi-k3")).toBe("weilaiapi-kimi");
+    const models = getConfiguredApiModels();
+    expect(models.find((m) => m.id === "claude-sonnet-5-6")?.providerId).toBe("weilaiapi-anthropic");
+    expect(models.find((m) => m.id === "deepseek-v4.1-flash")?.providerId).toBe("weilaiapi-deepseek");
+    expect(models.find((m) => m.id === "kimi-k3")?.providerId).toBe("weilaiapi-kimi");
+  });
+
+  it("只配 Weilai 分组 Key 时，刷新前也能按模型族归到对应分组而不误走原生供应商", () => {
+    defaults([
+      { id: "anthropic", apiKey: "sk-native-anthropic", baseUrl: "https://api.anthropic.com/v1" },
+      { id: "weilaiapi-anthropic", apiKey: "sk-weilai-anthropic", baseUrl: "https://api.weilaiapi.xyz/v1" },
+      { id: "weilaiapi-deepseek", apiKey: "sk-weilai-deepseek", baseUrl: "https://api.weilaiapi.xyz/v1" },
+    ]);
+    expect(resolveProviderForModel("claude-sonnet-5-6")).toBe("weilaiapi-anthropic");
+    expect(resolveProviderForModel("claude-opus-5")).toBe("weilaiapi-anthropic");
+    expect(resolveProviderForModel("deepseek-v4.1-flash")).toBe("weilaiapi-deepseek");
+    expect(getConfiguredApiModels().some((m) => m.id === "claude-sonnet-5-6" && m.providerId === "weilaiapi-anthropic")).toBe(true);
+    expect(getConfiguredApiModels().some((m) => m.id === "deepseek-v4.1-flash" && m.providerId === "weilaiapi-deepseek")).toBe(true);
   });
 });
 
@@ -253,5 +293,52 @@ describe("WEILAIAI 线上目录与请求", () => {
     expect(bodies[0]).toMatchObject({ model: "gpt-6.3-astra", stream: true, store: false, max_tokens: 128000, reasoning_effort: "high" });
     expect(bodies[0].tools[0].function.name).toBe("read");
     expect(typeof bodies[0].messages).toBe("object");
+  });
+
+  it("新的 Weilai 分组 provider 也使用 store:false 的同一 OpenAI 兼容请求", async () => {
+    const bodies: any[] = [];
+    const mock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return sse([
+        'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}',
+        "data: [DONE]",
+      ]);
+    });
+    vi.stubGlobal("fetch", mock);
+    const provider = new WeilaiApiProvider({
+      id: "weilaiapi-anthropic", name: "Weilai API · Anthropic", baseUrl: "https://weilaiapi.xyz/v1",
+      apiKey: "sk-weilai-anthropic-test", models: [],
+    });
+    for await (const _event of provider.stream({
+      model: "claude-sonnet-5-6",
+      messages: [{ id: "u1", role: "user", content: "hello" }],
+      reasoningEffort: "high",
+    } as any)) { /* consume */ }
+    expect(bodies[0]).toMatchObject({ model: "claude-sonnet-5-6", stream: true, store: false, reasoning_effort: "high" });
+    // Weilai 的 Claude 分组会在 /chat/completions 拒绝非默认 temperature（实报 400）。
+    expect(bodies[0].temperature).toBeUndefined();
+  });
+
+  it("Weilai Anthropic 分组的非流式 complete 同样省略 temperature", async () => {
+    let body: any;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({
+        id: "chatcmpl-weilai-test",
+        choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    const provider = new WeilaiApiProvider({
+      id: "weilaiapi-anthropic", name: "Weilai API · Anthropic", baseUrl: "https://api.weilaiapi.xyz/v1",
+      apiKey: "sk-weilai-anthropic-test", models: [],
+    });
+    const result = await provider.complete({
+      model: "claude-sonnet-5-6",
+      messages: [{ id: "u1", role: "user", content: "hello" }],
+    } as any);
+    expect(result.content).toBe("OK");
+    expect(body).toMatchObject({ model: "claude-sonnet-5-6", stream: false, store: false });
+    expect(body.temperature).toBeUndefined();
   });
 });

@@ -2,9 +2,10 @@
 /**
  * @codem/llm-weilaiapi — Weilai API（weilaiapi.xyz）LLM Provider 插件。
  *
- * 一个用户自己的 API Key 调用 Weilai API 上可用的 GPT / Codex 模型；
- * 请求使用 OpenAI 兼容 Chat Completions。API Key 从 Codem 设置页的
- * 「模型与 API Key」卡片输入（走现有凭据封存路径），不在插件里内置。
+ * Weilai 的 Key 按服务商分组且互不通用；本插件为 OpenAI / Anthropic /
+ * DeepSeek / Kimi / 智谱 GLM / MiniMax 各注册一个 provider，每组从
+ * Codem 设置页对应卡片读取自己的 Key（走现有凭据封存路径），不在插件里内置。
+ * 每个分组都走网关的 OpenAI 兼容 Chat Completions（实测 Anthropic 组也接受）。
  *
  * 静态目录只放实测可调用的模型；用户可在设置里「刷新模型列表」，
  * `/v1/models` 是当前账号可用模型的权威来源。官方 OpenCode 说明中的
@@ -13,10 +14,8 @@
  */
 import type { Plugin } from '../cordis/src/index.ts'
 import { OpenAICompatibleProvider } from '../llm/provider'
-import { WEILAIAPI_MODELS, isWeilaiApiChatModel, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
+import { WEILAIAPI_CHANNELS, isWeilaiApiChatModel, weilaiapiModelMetadata } from '../llm/weilaiapi-catalog'
 import { installWeilaiFetchShim } from '../llm/weilai-transport'
-
-const WEILAIAPI_PROVIDER_ID = 'weilaiapi'
 
 /**
  * OpenAI-compatible provider with one extra pass: live /models replies lack
@@ -51,25 +50,32 @@ export class WeilaiApiProvider extends OpenAICompatibleProvider {
 }
 
 export const llmWeilaiapiProvider: Plugin = (ctx: any) => {
-  const provider = new WeilaiApiProvider({
-    id: WEILAIAPI_PROVIDER_ID,
-    name: 'Weilai API',
-    baseUrl: 'https://weilaiapi.xyz/v1',
-    apiKey: '', // 由设置页输入，configureEngine 调用 setProviderConfig 注入
-    models: WEILAIAPI_MODELS,
-  })
+  const providers = WEILAIAPI_CHANNELS.map((channel) => ({
+    id: channel.id,
+    provider: new WeilaiApiProvider({
+      id: channel.id,
+      name: channel.label,
+      baseUrl: 'https://weilaiapi.xyz/v1',
+      apiKey: '', // 由设置页对应分组的卡片输入，configureEngine 调用 setProviderConfig 注入
+      models: channel.models,
+    }),
+  }))
 
   const llm = ctx.get('llm')
   const uninstallFetchShim = installWeilaiFetchShim()
-  let disposeProvider: (() => void) | null = null
+  const disposers: Array<(() => void) | undefined> = []
   if (llm && llm.registerProvider) {
-    disposeProvider = llm.registerProvider(WEILAIAPI_PROVIDER_ID, provider)
+    for (const entry of providers) {
+      disposers.push(llm.registerProvider(entry.id, entry.provider))
+    }
   } else {
-    ctx.provide('llmWeilaiapi', provider)
+    ctx.provide('llmWeilaiapi', providers[0]?.provider)
   }
 
   return () => {
     uninstallFetchShim()
-    if (disposeProvider) disposeProvider()
+    for (const dispose of disposers) {
+      if (typeof dispose === 'function') dispose()
+    }
   }
 }

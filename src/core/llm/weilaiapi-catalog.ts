@@ -120,7 +120,62 @@ export const WEILAIAPI_MODELS: ModelConfig[] = [
   }];
 });
 
+function modelConfigsFromMetadata(metadata: WeilaiApiModelMetadata[]): ModelConfig[] {
+  return metadata.map((meta) => ({
+    id: meta.id,
+    name: meta.name,
+    contextWindow: meta.contextWindow,
+    maxOutputTokens: meta.maxOutputTokens,
+    supportsTools: true,
+    supportsStreaming: true,
+    inputModalities: ["text"] as Array<"text" | "image">,
+  }));
+}
+
+/** Fallback lists used before the first successful per-group /v1/models refresh. */
+export const WEILAIAPI_ANTHROPIC_MODELS: ModelConfig[] = modelConfigsFromMetadata(ANTHROPIC_CLAUDE_MODELS);
+export const WEILAIAPI_DEEPSEEK_MODELS: ModelConfig[] = modelConfigsFromMetadata(DOMESTIC_OPENAI_COMPATIBLE_MODELS);
+
 export const WEILAIAPI_DEFAULT_MODEL = "gpt-6.3-astra";
+
+export interface WeilaiApiProviderChannel {
+  id: string;
+  label: string;
+  models: ModelConfig[];
+  defaultModel?: string;
+}
+
+/**
+ * Weilai API keys are scoped to one provider group. Codem registers one
+ * provider per group so each group keeps its own sealed API key and model
+ * cache. The first id keeps the original OpenAI provider id for compatibility.
+ */
+export const WEILAIAPI_CHANNELS: WeilaiApiProviderChannel[] = [
+  { id: "weilaiapi", label: "Weilai API", models: WEILAIAPI_MODELS, defaultModel: WEILAIAPI_DEFAULT_MODEL },
+  { id: "weilaiapi-anthropic", label: "Weilai API · Anthropic", models: WEILAIAPI_ANTHROPIC_MODELS, defaultModel: "claude-sonnet-5-6" },
+  { id: "weilaiapi-deepseek", label: "Weilai API · DeepSeek", models: WEILAIAPI_DEEPSEEK_MODELS, defaultModel: "deepseek-v4.1-flash" },
+  { id: "weilaiapi-kimi", label: "Weilai API · Kimi", models: [] },
+  { id: "weilaiapi-glm", label: "Weilai API · 智谱 GLM", models: [] },
+  { id: "weilaiapi-minimax", label: "Weilai API · MiniMax", models: [] },
+];
+
+export const WEILAIAPI_PROVIDER_IDS: readonly string[] = WEILAIAPI_CHANNELS.map((channel) => channel.id);
+
+export function isWeilaiApiProviderId(providerId: string): boolean {
+  return providerId === "weilaiapi" || providerId.startsWith("weilaiapi-");
+}
+
+/** Map a model family to the Weilai provider group that owns its key. */
+export function weilaiApiProviderForModel(model: string): string | undefined {
+  const lower = model.toLowerCase();
+  if (lower.startsWith("claude")) return "weilaiapi-anthropic";
+  if (lower.startsWith("deepseek")) return "weilaiapi-deepseek";
+  if (lower.startsWith("kimi") || lower.startsWith("moonshot")) return "weilaiapi-kimi";
+  if (lower.startsWith("glm") || lower.startsWith("zhipu")) return "weilaiapi-glm";
+  if (lower.startsWith("minimax")) return "weilaiapi-minimax";
+  if (lower.startsWith("gpt") || lower.startsWith("codex") || /^o[134]-/.test(lower)) return "weilaiapi";
+  return undefined;
+}
 
 export function weilaiapiModelMetadata(id: string): WeilaiApiModelMetadata | undefined {
   return WEILAIAPI_MODEL_METADATA.get(id);

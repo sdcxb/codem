@@ -33,7 +33,7 @@
       "patches": [
         {
           "file": "src/core/model-config.ts",
-          "from": "if (!(p.custom || p.id === \"aicodewith\" || p.id === \"weilaiapi\")) continue;",
+          "from": "if (!(p.custom || p.id === \"aicodewith\" || isWeilaiApiProviderId(p.id))) continue;",
           "to": "if (!(p.custom || p.id === \"aicodewith\")) continue;"
         }
       ],
@@ -59,8 +59,8 @@
       "patches": [
         {
           "file": "src/core/llm/provider.ts",
-          "from": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n      ...(this.id === \"weilaiapi\" ? { store: false } : {}),\n",
-          "to": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n"
+          "from": "      stream: true,\n      ...(isWeilaiApiProviderId(this.id) ? { store: false } : {}),\n",
+          "to": "      stream: true,\n"
         }
       ],
       "tests": ["src/test/weilaiapi-provider.test.ts"],

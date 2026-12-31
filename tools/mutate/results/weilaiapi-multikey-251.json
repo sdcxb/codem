@@ -1,0 +1,161 @@
+{
+  "wave": "weilaiapi-multikey-251",
+  "description": "Weilai API 多把服务商专用 Key：不能用一个 Key 跨组调用。Codem 为 OpenAI / Anthropic / DeepSeek / Kimi / GLM / MiniMax 注册独立 provider 与设置卡片；多组目录可共存并各归各的 provider；设置页/引擎共用的目录合并入口按分组补元数据并过滤 search/fetch。判据见 weilaiapi-provider.test.ts、weilaiapi-catalog.test.ts",
+  "runAt": "2026-12-31T05:49:44.469Z",
+  "specFingerprint": "b5309aabd0756b2e7b187d91ffc7c0b0d8bdc383",
+  "files": [
+    "src/core/provider/llm-weilaiapi-provider.ts",
+    "src/components/SettingsPanel.tsx",
+    "src/core/llm/weilaiapi-catalog.ts",
+    "src/core/llm/model-catalog.ts",
+    "src/core/llm/provider.ts"
+  ],
+  "tests": [
+    "src/test/weilaiapi-provider.test.ts",
+    "src/test/weilaiapi-catalog.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 只注册 Weilai 的第一组，不给其余分组注册 provider",
+      "why": "provider 测试：llmWeilaiapiProvider 必须把六个 provider id 都注册到 llm 服务，并在清理时全部 dispose",
+      "patches": [
+        {
+          "file": "src/core/provider/llm-weilaiapi-provider.ts",
+          "from": "    for (const entry of providers) {\n      disposers.push(llm.registerProvider(entry.id, entry.provider))\n    }",
+          "to": "    if (providers[0]) {\n      disposers.push(llm.registerProvider(providers[0].id, providers[0].provider))\n    }"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2615
+    },
+    {
+      "id": "MUT-2 设置页缺少 Weilai Anthropic 的独立 Key 卡片",
+      "why": "provider 测试：设置页必须为每个 Weilai 服务商分组提供独立供应商卡片；只留旧 weilaiapi 卡片会丢 Anthropic 输入框",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "  { id: \"weilaiapi-anthropic\", name: \"Weilai API · Anthropic\", apiKey: \"\", baseUrl: \"https://api.weilaiapi.xyz/v1\" },\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2646
+    },
+    {
+      "id": "MUT-3 新的 Weilai 分组 provider 丢失 store:false / 元数据合并",
+      "why": "provider 与目录判据：isWeilaiApiProviderId 只认旧 weilaiapi 会导致新分组请求不传 store:false，且刷新后不过滤/不补 Claude/DeepSeek 元数据",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  return providerId === \"weilaiapi\" || providerId.startsWith(\"weilaiapi-\");",
+          "to": "  return providerId === \"weilaiapi\";"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts",
+        "src/test/weilaiapi-catalog.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2526
+    },
+    {
+      "id": "MUT-4 刷新前的新分组 Claude 模型误归原生 Anthropic",
+      "why": "provider 测试：只配 weilaiapi-anthropic 时，claude-opus-5 等尚未刷入动态目录的模型仍应归 Weilai 分组，不能因模型前缀走原生 anthropic",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "  if (lower.startsWith(\"claude\")) return \"weilaiapi-anthropic\";",
+          "to": "  if (lower.startsWith(\"claude\")) return undefined;"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2553
+    },
+    {
+      "id": "MUT-5 设置页与引擎共用的目录合并跳过 Weilai 分组过滤与元数据",
+      "why": "目录判据：mergeModelsWithCatalog 是刷新保存、loadDynamicModels、getMergedDynamicModels 的共用入口，跳过 Weilai 后 search/fetch 会重新出现且 Claude/DeepSeek 丢失窗口/上限元数据",
+      "patches": [
+        {
+          "file": "src/core/llm/model-catalog.ts",
+          "from": "  if (isWeilaiApiProviderId(providerId)) {",
+          "to": "  if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-catalog.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2403
+    },
+    {
+      "id": "MUT-6 Weilai Claude 流式请求又带上了非默认 temperature",
+      "why": "provider 测试：真机实报 400 `claude-sonnet-5-6 does not support non-default temperature`，Weilai Anthropic 分组的流式请求必须省略 temperature，同时仍带 store:false 与 reasoning_effort",
+      "patches": [
+        {
+          "file": "src/core/llm/provider.ts",
+          "from": "      ...(this.id === \"weilaiapi-anthropic\" ? {} : { temperature: request.temperature ?? 0.7 }),\n      stream: true,",
+          "to": "      temperature: request.temperature ?? 0.7,\n      stream: true,"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2576
+    },
+    {
+      "id": "MUT-7 Weilai Claude 非流式请求又带上了非默认 temperature",
+      "why": "provider 测试：complete(path) 也必须与流式共用同一省略规则，否则压缩摘要等非流式调用 400",
+      "patches": [
+        {
+          "file": "src/core/llm/provider.ts",
+          "from": "          ...(this.id === \"weilaiapi-anthropic\" ? {} : { temperature: request.temperature ?? 0.7 }),\n          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}), // 未配置时不传，交给模型自身能力\n          stream: false,",
+          "to": "          temperature: request.temperature ?? 0.7,\n          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}), // 未配置时不传，交给模型自身能力\n          stream: false,"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2587
+    }
+  ]
+}
