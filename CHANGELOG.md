@@ -2,6 +2,19 @@
 
 All notable changes to Codem will be documented in this file.
 
+## [1.18.38] - 2027-01-01
+
+### 新增与改进
+
+- Weilai API 六个服务商分组集中到一个设置面板，共用 Base URL，并支持统一刷新与保存。
+- 更新 Weilai API 的 GPT、Codex 和 Claude 模型图片输入能力标注，不再把所有模型都标成仅文本。
+
+### 修复
+
+- 清空任一 API Key 并保存后，旧的密文和已解封凭据会同步清除，对应动态模型不再出现在模型选择器中。
+- 修复当前运行会话继续使用已删除 Key 的问题；更新 Key 或 Base URL 时使旧动态模型缓存失效。
+- 修复 API Key 清除期间迟到的异步封存结果覆盖新设置的问题。
+
 ## [1.18.37] - 2026-12-31
 
 ### 新增与改进

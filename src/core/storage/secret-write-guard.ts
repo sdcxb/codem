@@ -41,7 +41,7 @@
  * —— 默认行为与改动前完全一致，不会凭空改变别人的写入。
  */
 
-import { cachedSealedBlob, cachedSealedKey } from "./secret-cache";
+import { cachedSealedBlob, cachedSealedKey, clearSealedProviderKey } from "./secret-cache";
 
 const SETTINGS_KEY = "codem-settings";
 const PLAINTEXT_FIELD = "apiKey";
@@ -90,6 +90,8 @@ interface PreparedSettingsWrite<T> {
   value: T;
   /** 被换回密文的 provider 数（>0 = 这次写回本来会泄露明文） */
   resealed: number;
+  /** 用户明确清空 Key、需要同步废弃旧密文和水合缓存的 provider id */
+  cleared: string[];
   /** 仍是明文、需要异步补封存的 provider id */
   pendingSeal: string[];
 }
@@ -100,19 +102,31 @@ interface PreparedSettingsWrite<T> {
  * 非对象 / 没有 providers 时原样返回（**不许**因为形状意外就把值改坏）。
  */
 function prepareSettingsWrite<T>(value: T): PreparedSettingsWrite<T> {
-  if (!hooks || !hooks.allowed()) return { value, resealed: 0, pendingSeal: [] };
-  if (!value || typeof value !== "object") return { value, resealed: 0, pendingSeal: [] };
+  if (!value || typeof value !== "object") return { value, resealed: 0, cleared: [], pendingSeal: [] };
   const providers = (value as { providers?: unknown }).providers;
-  if (!Array.isArray(providers)) return { value, resealed: 0, pendingSeal: [] };
+  if (!Array.isArray(providers)) return { value, resealed: 0, cleared: [], pendingSeal: [] };
 
+  const canReseal = Boolean(hooks && hooks.allowed());
   let resealed = 0;
+  const cleared: string[] = [];
   const pendingSeal: string[] = [];
   const next = providers.map((p) => {
     if (!p || typeof p !== "object") return p;
     const rec = p as Record<string, unknown>;
     const id = String(rec.id ?? "");
     const plain = typeof rec[PLAINTEXT_FIELD] === "string" ? (rec[PLAINTEXT_FIELD] as string) : "";
-    if (!id || !plain) return p;
+    if (!id) return p;
+    if (!plain) {
+      // The API Key input's deliberate empty string means "remove this credential".
+      // It must not retain the old sealed blob or the startup hydration cache.
+      if (rec[PLAINTEXT_FIELD] === "" && (cachedSealedBlob(id) || cachedSealedKey(id) || rec[SEALED_FIELD])) {
+        const { [SEALED_FIELD]: _drop, ...rest } = rec;
+        cleared.push(id);
+        return rest;
+      }
+      return p;
+    }
+    if (!canReseal) return p;
     // ① 就是原来那把密钥 ⇒ 换回它自己的密文（同步、零 IPC）
     const blob = cachedSealedBlob(id);
     if (blob && cachedSealedKey(id) === plain) {
@@ -126,10 +140,11 @@ function prepareSettingsWrite<T>(value: T): PreparedSettingsWrite<T> {
     return p;
   });
 
-  if (resealed === 0 && pendingSeal.length === 0) return { value, resealed: 0, pendingSeal: [] };
+  if (resealed === 0 && cleared.length === 0 && pendingSeal.length === 0) return { value, resealed: 0, cleared: [], pendingSeal: [] };
   return {
     value: { ...(value as Record<string, unknown>), providers: next } as T,
     resealed,
+    cleared,
     pendingSeal,
   };
 }
@@ -168,12 +183,15 @@ function scheduleCredentialReseal(providerIds: string[]): void {
 export function gateSettingsWrite(key: string, value: unknown): string {
   if (key !== SETTINGS_KEY) return JSON.stringify(value);
   const prepared = prepareSettingsWrite(value);
-  if (prepared.resealed > 0 || prepared.pendingSeal.length > 0) {
+  if (prepared.resealed > 0 || prepared.cleared.length > 0 || prepared.pendingSeal.length > 0) {
     console.log(
       `[secrets] 写回 codem-settings 时：${prepared.resealed} 个 provider 的明文被换回密文、` +
+        `${prepared.cleared.length} 个 provider 的旧密钥被清除、` +
         `${prepared.pendingSeal.length} 个新明文待补封存（不打印任何值）`,
     );
   }
+  // Invalidate stale decrypted keys before persisting the corresponding empty-key rows.
+  for (const id of prepared.cleared) clearSealedProviderKey(id);
   if (prepared.pendingSeal.length > 0) scheduleCredentialReseal(prepared.pendingSeal);
   return JSON.stringify(prepared.value);
 }

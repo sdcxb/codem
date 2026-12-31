@@ -12,6 +12,7 @@ import { createFakeStoragePort } from "./fake-storage-port";
 import { setSettingJSON } from "../core/storage/settings";
 import { __resetSecretStoreForTests } from "../core/storage/secret-store";
 import { SettingsPanel } from "../components/SettingsPanel";
+import { WeilaiApiSettingsGroup } from "../components/WeilaiApiSettingsGroup";
 import { WEILAIAPI_CHANNELS } from "../core/llm/weilaiapi-catalog";
 
 const providers = WEILAIAPI_CHANNELS.map((channel, index) => ({
@@ -110,5 +111,24 @@ describe("Weilai API 单窗格设置", () => {
     ]));
     expect(calls.every((call) => call.url.endsWith("/models"))).toBe(true);
     vi.unstubAllGlobals();
+  });
+
+  it("WEILAI-UI-5 空 Key 分组不显示残留缓存模型计数", () => {
+    const onClick = vi.fn();
+    const ui = render(createElement(WeilaiApiSettingsGroup, {
+      providers: WEILAIAPI_CHANNELS.map((channel) => ({ id: channel.id, apiKey: channel.id === "weilaiapi" ? "sk-configured" : "", baseUrl: "https://weilaiapi.xyz/v1" })),
+      lang: "zh",
+      showKeys: {},
+      dynamicModels: { "weilaiapi-anthropic": [{ id: "claude-cached" }] },
+      refreshingModels: {},
+      refreshStatus: {},
+      onUpdateApiKey: vi.fn(),
+      onToggleShowKey: vi.fn(),
+      onUpdateSharedBaseUrl: vi.fn(),
+      onRefreshAll: onClick,
+      onSaveAndRefreshAll: vi.fn(),
+    }));
+    expect(ui.queryByText("Anthropic：✓ 1 个动态模型")).toBeNull();
+    expect(ui.queryByText("✓ 1/6 已配置")).toBeTruthy();
   });
 });

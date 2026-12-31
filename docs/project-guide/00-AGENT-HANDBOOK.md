@@ -1,7 +1,7 @@
 # 00 · AI 接手手册（任何模型 / Agent 平台先读这份）
 
 > **目标**：只读这份手册 + `02-CODE-MAP.md` + `08-ENGINEERING-GATES.md`，就能在 **30–40 分钟**内安全地改第一行代码，并且知道“什么不能做、做完怎么证明”。
-> 基线：1.18.37 ｜ 2026-12-31，Windows 稳定版。发布验证见 `09-CURRENT-STATE.md`。
+> 基线：1.18.38 ｜ 2027-01-01，Weilai API面板与Key清除修复；验证见 `09-CURRENT-STATE.md`。
 > **适用范围**：`C:\mimo-gui` 这个仓库（Codem 桌面 AI 编程助手）。大富翁 / Godot 实验线见 `10-GAME-AND-PROTOTYPE.md`。
 
 ---
@@ -17,7 +17,7 @@
 7. **凭据是封存的**：库里 `providers[].apiKey` 是空串、`apiKeySealed` 是 `dsh1:…` 密文；不要据此判断“用户没填 Key”。
 8. **插件“注册 ≠ 生效”**：`builtin-registry.ts` 只填注册表；真正装配在 `config/codem.base.yml` → `loadFromEntries()`。只注册不写 YAML = 功能永不生效但单测可能全绿。
 9. **发布必须先问用户**；评测/构建有互斥纪律；不要整树 `git` 操作。
-10. **先核对工作区归属**：当前从v1.18.36提交准备发布v1.18.37。`git status` 的改动和未跟踪材料可能属于用户或其他协作者，只提交明确归属本任务的路径。
+10. **先核对工作区归属**：`git status` 的改动和未跟踪材料可能属于用户或其他协作者，只提交明确归属本任务的路径。
 
 ---
 
@@ -118,16 +118,16 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 
 | 项 | 值 |
 |---|---|
-| 版本 | **1.18.37**（`package.json` / `tauri.conf.json` / `Cargo.toml` 一致） |
-| 发布 | [v1.18.37](https://github.com/sdcxb/codem/releases/tag/v1.18.37)，Windows 包和清单本地校验通过；用 `verify-update-manifest.mjs --remote` 复核线上资产 |
-| HEAD | 以 `git log -1` 为准，起点59de3f3c |
-| `tsc --noEmit` | **0 错误**（2026-12-31 实测） |
-| 全量测试 | **1080文件 / 10991用例（10973通过、18跳过、0失败）**；完整Coverage使用30秒单测计时预算 |
-| 变异波次 | 87个登记波次（`node tools/mutate/check-artifacts.mjs`） |
+| 版本 | **1.18.38**（`package.json` / `tauri.conf.json` / `Cargo.toml` 一致） |
+| 发布 | v1.18.37为上一稳定版；v1.18.38状态以GitHub Release为准 |
+| HEAD | 以 `git log -1` 为准；Weilai API 单面板提交为 `f6a87bf3` |
+| `tsc --noEmit` | **0 错误**（1.18.38构建检查） |
+| 全量测试 | **1081文件 / 11004用例（10986通过、18跳过、0失败）** |
+| 变异波次 | 89个登记波次，全部证据有效（`node tools/mutate/check-artifacts.mjs`） |
 | 上报点分诊 | 325 = 325（`node tools/audit/scan-report-sites.mjs --check`） |
-| 发布提交 | `0ddd71d5`；后续工作区变更不属于 v1.18.37 |
+| 发布范围 | Weilai API面板、API Key清除和运行时缓存失效；其他未跟踪材料不属于本次发布 |
 
-> 上表保留发布时记录。本轮新增修复和测试会改变数量，当前结果集中写入 `09-CURRENT-STATE.md`；与文档不一致时先核对实际失败和文件归属。
+> 上表是1.18.38交接基线；完整命令、结果与验证边界见 `09-CURRENT-STATE.md`。
 
 ### 4.1 v1.18.0 之后新增的结构性变化
 
@@ -159,7 +159,7 @@ Codem = 对话 → 计划 → 工具调用（读写文件/跑命令/终端）→
 再读 09-CURRENT-STATE.md。按任务补 03（运行时）/05（UI）/06（存储）/07（Rust）。
 硬规则：先写判据 + 变异自证；禁止 goal mode / 自动续跑；不要整树 git 操作；
 只按 PID 杀自己 spawn 的进程；发布先问用户；中文引号用「」；新文件无 BOM。
-当前源码版本：1.18.37；完整验证基线见 `09-CURRENT-STATE.md`，远端发布状态需以GitHub Release核验。
+当前源码版本：1.18.38；完整验证基线见 `09-CURRENT-STATE.md`，远端发布状态需以GitHub Release核验。
 先跑 git status -sb、npx tsc --noEmit，再决定改哪里。
 ```
 

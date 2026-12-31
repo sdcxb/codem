@@ -137,10 +137,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
     this.config = config;
   }
 
+  clearDynamicModels(): void {
+    this.dynamicModels = null;
+  }
+
   isConfigured(): boolean {
     // MiMo provider allows empty API key for free model (mimo-auto)
     if (this.id === "mimo") return true;
-    return !!this.config.apiKey;
+    return typeof this.config.apiKey === "string" && this.config.apiKey.trim().length > 0;
   }
 
   async listModels(): Promise<ModelConfig[]> {

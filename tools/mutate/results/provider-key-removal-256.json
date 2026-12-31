@@ -1,0 +1,141 @@
+{
+  "wave": "provider-key-removal-256",
+  "description": "Clearing a provider API key removes its sealed value and decrypted cache so cached models disappear",
+  "runAt": "2026-12-31T12:02:08.696Z",
+  "specFingerprint": "50c1be6da2e1380fde07b904dcdb74452fddaceb",
+  "files": [
+    "src/core/storage/secret-write-guard.ts",
+    "src/core/storage/settings.ts",
+    "src/core/storage/secret-store.ts",
+    "src/App.tsx",
+    "src/core/llm/index.ts"
+  ],
+  "tests": [
+    "src/test/credential-write-guard.test.ts",
+    "src/test/settings-panel-save-refresh.test.tsx"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 Empty plaintext leaves old sealed credential on disk",
+      "why": "WGUARD-7/WGUARD-8: an explicitly empty provider API key must not retain its former apiKeySealed blob",
+      "patches": [
+        {
+          "file": "src/core/storage/secret-write-guard.ts",
+          "from": "      if (rec[PLAINTEXT_FIELD] === \"\" && (cachedSealedBlob(id) || cachedSealedKey(id) || rec[SEALED_FIELD])) {",
+          "to": "      if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5138
+    },
+    {
+      "id": "MUT-2 Removing empty key leaves hydrated plaintext cache active",
+      "why": "WGUARD-7: explicit removal also discards the decrypted key and sealed-blob cache entries",
+      "patches": [
+        {
+          "file": "src/core/storage/secret-write-guard.ts",
+          "from": "  for (const id of prepared.cleared) clearSealedProviderKey(id);",
+          "to": "  for (const id of []) clearSealedProviderKey(id);"
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts",
+        "src/test/settings-panel-save-refresh.test.tsx"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5963
+    },
+    {
+      "id": "MUT-3 Legacy empty rows hydrate their previous key",
+      "why": "",
+      "patches": [
+        {
+          "file": "src/core/storage/settings.ts",
+          "from": "    if (typeof p?.apiKey === \"string\" || !p?.apiKeySealed) return p;",
+          "to": "    if (!p?.apiKeySealed) return p;"
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5156
+    },
+    {
+      "id": "MUT-4 Late sealing writes a stale settings snapshot",
+      "why": "",
+      "patches": [
+        {
+          "file": "src/core/storage/secret-store.ts",
+          "from": "  const latest = rawSettings();\n  if (!Array.isArray(latest.providers) || plaintextFallbackEnabled()) return;",
+          "to": "  const latest = settings;\n  if (!Array.isArray(latest.providers) || plaintextFallbackEnabled()) return;"
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5046
+    },
+    {
+      "id": "MUT-5 Runtime settings reload skips providers with an empty API key",
+      "why": "",
+      "patches": [
+        {
+          "file": "src/App.tsx",
+          "from": "            } else if (p.id !== \"mimo\") {\n              // An explicit removal must also disable an already-live provider.",
+          "to": "            } else if (false) {\n              // An explicit removal must also disable an already-live provider."
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5274
+    },
+    {
+      "id": "MUT-6 Credential updates do not clear stale provider model cache",
+      "why": "",
+      "patches": [
+        {
+          "file": "src/core/llm/index.ts",
+          "from": "      if (credentialsChanged && existing instanceof OpenAICompatibleProvider) existing.clearDynamicModels();\n    }\n  }\n\n  /**",
+          "to": "      if (false && credentialsChanged && existing instanceof OpenAICompatibleProvider) existing.clearDynamicModels();\n    }\n  }\n\n  /**"
+        }
+      ],
+      "tests": [
+        "src/test/credential-write-guard.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 5125
+    }
+  ]
+}

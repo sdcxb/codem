@@ -1,6 +1,6 @@
 # 02 · 代码地图：目录、分层、core 子域
 
-> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；目录/测试规模以 `09-CURRENT-STATE.md` 为准）｜ 所有路径相对仓库根 `C:\mimo-gui`
+> 基线：1.18.38 ｜ 2027-01-01（目录与测试规模见 `09-CURRENT-STATE.md`）｜ 所有路径相对仓库根 `C:\mimo-gui`
 > 目的：让接手者 10 分钟内知道“东西在哪、改哪里、哪些文件别硬读”。
 
 ---
@@ -25,7 +25,7 @@ C:\mimo-gui\
 ├─ packages\ui\             桌面和 Web 端复用的界面组件/样式
 ├─ packages\host\           Android 本机 Host 协议、工具与存储
 ├─ android-shell\            独立 WebView 壳与设备验证脚本（非桌面 sidecar）
-├─ package.json             scripts + 前端依赖（name=codem, version=1.18.37）
+├─ package.json             scripts + 前端依赖（name=codem, version=1.18.38）
 ├─ AGENTS.md                仓库操作规程
 ├─ CHANGELOG.md             1.2 MB 版本说明（按版本 grep）
 ├─ README.md                产品介绍、安装与文档入口

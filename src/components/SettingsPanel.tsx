@@ -2403,7 +2403,7 @@ const [activeTab, setActiveTab] = useState<"general" | "appearance" | "security"
                     {refreshStatus[provider.id]}
                   </span>
                 )}
-                {dynamicModels[provider.id] && dynamicModels[provider.id].length > 0 && !refreshStatus[provider.id] && (
+                {provider.apiKey?.trim() && dynamicModels[provider.id] && dynamicModels[provider.id].length > 0 && !refreshStatus[provider.id] && (
                   <span className="hint-sm">
                     ✓ {dynamicModels[provider.id].length} 个动态模型
                   </span>

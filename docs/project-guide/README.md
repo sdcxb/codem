@@ -1,6 +1,6 @@
-# Codem 项目文档集（2026-12-31 更新）
+# Codem 项目文档集（2027-01-01 更新）
 
-> 基线：1.18.37 ｜ 2026-12-31，当前核验结果见 `09-CURRENT-STATE.md`。
+> 基线：1.18.38 ｜ 2027-01-01，发布状态和当前核验结果见 `09-CURRENT-STATE.md`。
 > **用途**：把「长期演进后散落在 170+ 份文档里的现状」重新收拢成一套**可交接、可核查、可分维度阅读**的文档。
 > **适用对象**：人类开发者、任何大模型 / Agent 平台、以及未来的维护会话。
 
@@ -104,18 +104,18 @@
 
 | 项 | 值 | 怎么核 |
 |---|---|---|
-| 版本 | **1.18.37**（2026-12-31） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
-| 发布 | [Windows 稳定版及 Android 预览包](https://github.com/sdcxb/codem/releases/tag/v1.18.37) | `gh release list --limit 1` |
-| HEAD | 以 `git log -1` 为准，起点59de3f3c | `git rev-parse --short HEAD` |
+| 版本 | **1.18.38**（2027-01-01，发布状态见09） | `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` |
+| 发布 | v1.18.37为上一稳定版，v1.18.38以GitHub Release核验 | `gh release list --limit 1` |
+| HEAD | 以 `git log -1` 为准 | `git rev-parse --short HEAD` |
 | 分支 | `master` | `git status -sb` |
 | TypeScript | **0 错误** | `npx tsc --noEmit`（2026-12-23 实测 exit 0） |
-| 全量测试 | **1080 文件 / 10991 用例（10973通过、18跳过、0失败）** | 本轮完整Coverage，30秒单测计时预算，见09 |
+| 全量测试 | **1081 文件 / 11004 用例（10986通过、18跳过、0失败）** | v1.18.38 全量 Vitest，见09 |
 | 已知失败 | **0** | 见 `09-CURRENT-STATE.md` §3 |
 | 工具链 | Node **24.19.0** / npm **11.17.0** / rustc **1.97.1** | `node -v` 等 |
 | 工作区 | 技术债修复与发布文件；用户的运行时/评审材料单独保留 | `git status --porcelain` |
 | 数据根 | `%APPDATA%\com.codem.app\`；库 `codem-db-rust.bin` | `src-tauri/src/storage.rs` |
 
-> **1.18.36 的变更**包括 Weilai API 六组 Key、随包 Computer Use（Next）、DSH 外部插件升级修复和退役 Our Free Model。完整功能见 `04-FEATURE-MODULES.md`。v1.18.37发布内容见 [CHANGELOG](../../CHANGELOG.md)。
+> **1.18.38**聚合Weilai API六个独立Key分组；清空Key时同步清除旧凭据和对应动态模型。完整变更见[CHANGELOG](../../CHANGELOG.md)。
 
 > ⚠️ 测试基线会随未跟踪内容变化。跑出来不是这个数：先看 `git status` 与 `09` §3，不要为了让全绿去改产品代码。
 

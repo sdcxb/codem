@@ -420,16 +420,24 @@ async function sealPendingProviders(providerIds: string[]): Promise<void> {
     return;
   }
 
+  // 封存 IPC 等待期间可能清空 Key、换 Key 或改其它设置。只在最新行仍持有
+  // 本次封存的明文时应用结果，不能拿等待前的整份快照覆盖用户的新设置。
+  const latest = rawSettings();
+  if (!Array.isArray(latest.providers) || plaintextFallbackEnabled()) return;
+  for (const [id, entry] of sealedById) {
+    if (!latest.providers.some((p) => p.id === id && p.apiKey === entry.plain)) sealedById.delete(id);
+  }
+  if (sealedById.size === 0) return;
   // 先更新缓存（这样紧接着的写回闸门能把明文换回密文），再一次原子写回
   for (const [id, entry] of sealedById) {
     cacheSealedKey(id, entry.plain);
     cacheSealedBlob(id, entry.sealed);
   }
   const next: Record<string, unknown> = {
-    ...settings,
-    providers: providers.map((p) => {
+    ...latest,
+    providers: latest.providers.map((p) => {
       const entry = sealedById.get(String(p.id ?? ""));
-      if (!entry) return p;
+      if (!entry || p.apiKey !== entry.plain) return p;
       const { apiKey: _drop, ...rest } = p;
       return { ...rest, [SEALED_FIELD]: entry.sealed };
     }),

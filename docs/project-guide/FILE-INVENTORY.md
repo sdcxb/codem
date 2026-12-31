@@ -1,6 +1,6 @@
 # 文件职责目录树
 
-共 **3712** 个文件。路径相对仓库根；按分组跳转，或搜索完整路径。目录树数字包含子目录，分组数字互不重叠。
+共 **3716** 个文件。路径相对仓库根；按分组跳转，或搜索完整路径。目录树数字包含子目录，分组数字互不重叠。
 
 [代码地图](02-CODE-MAP.md) 解释子域与链路；[历史总览](../PROJECT-GUIDE.md) 第三章保留早期目录。此表按工作树重建，不沿用旧版行号或可达性结论。
 
@@ -30,18 +30,18 @@
 - [scripts/](#files-14) · 运维与资源处理（10）
 - [src/](#files-15) · 桌面应用、状态与样式（48）
 - [src-tauri/](#files-16) · 原生宿主、数据库与打包资源（143）
-- [src/components/](#files-17) · 桌面组件（216）
+- [src/components/](#files-17) · 桌面组件（217）
 - [src/core/](#files-18) · 核心服务与内置技能（905）
 - [src/plugins/](#files-19) · 内置功能插件（239）
-- [src/test/](#files-20) · 测试判据与夹具（1105）
+- [src/test/](#files-20) · 测试判据与夹具（1106）
 - [stacks/](#files-21) · 工作流目录与清单（5）
 - [tests/](#files-22) · 项目级测试（1）
-- [tools/](#files-23) · 工程工具与验证规则（253）
+- [tools/](#files-23) · 工程工具与验证规则（255）
 
 ## 目录树
 
 ```text
-./  3712
+./  3716
 ├─ .art-inbox/  1
 ├─ .github/  1
 │  └─ workflows/  1
@@ -213,9 +213,9 @@
 │     ├─ ilink/  5
 │     └─ phone/  15
 │        └─ gateway/  6
-├─ src/  2513
+├─ src/  2515
 │  ├─ assets/  4
-│  ├─ components/  216
+│  ├─ components/  217
 │  │  ├─ chat/  1
 │  │  ├─ plugin-market/  2
 │  │  ├─ ppt/  7
@@ -460,7 +460,7 @@
 │  │  └─ shell-ops/  3
 │  ├─ stubs/  6
 │  ├─ styles/  8
-│  ├─ test/  1105
+│  ├─ test/  1106
 │  │  ├─ fixtures/  6
 │  │  │  └─ pptx/  1
 │  │  └─ helpers/  11
@@ -469,7 +469,7 @@
 ├─ stacks/  5
 │  └─ review-pack/  2
 ├─ tests/  1
-└─ tools/  253
+└─ tools/  255
    ├─ audit/  59
    ├─ bench/  5
    ├─ build/  1
@@ -489,8 +489,8 @@
    ├─ migrate/  3
    │  └─ lib/  1
    ├─ mobile/  1
-   ├─ mutate/  93
-   │  └─ specs/  89
+   ├─ mutate/  95
+   │  └─ specs/  91
    ├─ preview/  9
    ├─ release/  7
    ├─ stress/  3
@@ -1111,7 +1111,7 @@
 | [`docs/project-guide/26-IMPLEMENTATION-HANDOFF.md`](26-IMPLEMENTATION-HANDOFF.md) | 26 · Context OS 改进计划交接单（新会话专用） | 文档标题/描述 |
 | [`docs/project-guide/BASELINE.json`](BASELINE.json) | 配置或数据字段：_note、version、updatedAt | 字段名 |
 | [`docs/project-guide/CONFIG-AND-REACHABILITY-AUDIT.md`](CONFIG-AND-REACHABILITY-AUDIT.md) | 配置、可达性与重复实现审计 | 文档标题/描述 |
-| [`docs/project-guide/README.md`](README.md) | Codem 项目文档集（2026-12-31 更新） | 文档标题/描述 |
+| [`docs/project-guide/README.md`](README.md) | Codem 项目文档集（2027-01-01 更新） | 文档标题/描述 |
 | [`docs/project-guide/TECHNICAL-DEBT-AUDIT.md`](TECHNICAL-DEBT-AUDIT.md) | Codem 功能、文档与技术债审计 | 文档标题/描述 |
 
 <a id="files-8"></a>
@@ -1771,6 +1771,7 @@
 | [`src/components/VoiceSettingsPanel.tsx`](../../src/components/VoiceSettingsPanel.tsx) | P3-26: VoiceSettingsPanel — 语音设置面板 | 文件头 · VoiceSettingsPanel |
 | [`src/components/WaterLevelBanner.tsx`](../../src/components/WaterLevelBanner.tsx) | 上下文水位的 常驻提示条 （第 122 轮）。 | 文件头 · WaterLevelBanner |
 | [`src/components/WechatSettings.tsx`](../../src/components/WechatSettings.tsx) | WechatSettings — 微信 ClawBot 设置卡（对标 EAC/OpenClaw 微信通道 settings） | 文件头 · WechatSettings |
+| [`src/components/WeilaiApiSettingsGroup.tsx`](../../src/components/WeilaiApiSettingsGroup.tsx) | 界面模块导出：WeilaiApiSettingsGroup | 导出 |
 | [`src/components/Workbench.tsx`](../../src/components/Workbench.tsx) | Workbench — Code workbench + lightweight Overview | 文件头 · Workbench |
 | [`src/components/WorkspaceBackdrop.tsx`](../../src/components/WorkspaceBackdrop.tsx) | WorkspaceBackdrop — macOS 风格材质背景 | 文件头 · WorkspaceBackdrop |
 | [`src/components/approval-decision.ts`](../../src/components/approval-decision.ts) | 审批卡出口 → 引擎权限结果（ 唯一 映射点）。 | 文件头 · toPermissionResult |
@@ -4074,6 +4075,7 @@
 | [`src/test/weilai-transport.test.ts`](../../src/test/weilai-transport.test.ts) | 验证：WEILAI-TRANSPORT | 测试组 |
 | [`src/test/weilaiapi-catalog.test.ts`](../../src/test/weilaiapi-catalog.test.ts) | 验证：WEILAIAI 多分组目录合并 | 测试组 |
 | [`src/test/weilaiapi-provider.test.ts`](../../src/test/weilaiapi-provider.test.ts) | 验证：WEILAIAI 模型目录与设置 | 测试组 |
+| [`src/test/weilaiapi-settings-group.test.tsx`](../../src/test/weilaiapi-settings-group.test.tsx) | 验证：Weilai API 单窗格设置 | 测试组 |
 | [`src/test/workflow-exec-real-ctx.test.ts`](../../src/test/workflow-exec-real-ctx.test.ts) | 验证：第 185 波 T6：provider 路径的 workflow 必须带真实 ctx | 测试组 |
 | [`src/test/workflow-permission-parity.test.ts`](../../src/test/workflow-permission-parity.test.ts) | 验证：WF-1: workflow 内的危险 bash 命令必须被拒绝执行 | 测试组 |
 | [`src/test/workflow-sandbox-wiring.test.ts`](../../src/test/workflow-sandbox-wiring.test.ts) | 验证：第 116 波：workflow 必须走沙箱 runner（无 eval 运行的接线判据） | 测试组 |
@@ -4251,7 +4253,7 @@
 | [`tools/mobile/build-db-arm64.mjs`](../../tools/mobile/build-db-arm64.mjs) | 构建 aarch64 Linux 的 codem-db-cli （移动端本机 Host 用）。 | 文件头 |
 | [`tools/mutate/README.md`](../../tools/mutate/README.md) | 变异自证（ tools/mutate/ ） | 文档标题/描述 |
 | [`tools/mutate/check-artifacts.mjs`](../../tools/mutate/check-artifacts.mjs) | 变异产物闸门（ MUTATE-ARTIFACT-1 ，第 191 波新增）。 | 文件头 · checkArtifacts |
-| [`tools/mutate/registry.json`](../../tools/mutate/registry.json) | 配置或数据字段：_how_to_triage、_waves、event-retention-settings-ui | 字段名 |
+| [`tools/mutate/registry.json`](../../tools/mutate/registry.json) | 配置或数据字段：_how_to_triage、_waves、provider-key-removal-256 | 字段名 |
 | [`tools/mutate/run.mjs`](../../tools/mutate/run.mjs) | 变异自证运行器（第 191 波新增， 进 git —— 这是 O-53 的答案）。 | 文件头 · specFingerprint |
 | [`tools/mutate/specs/audit-228.json`](../../tools/mutate/specs/audit-228.json) | 变异验证：第 228 波·审计轮：四个独立审计（压缩核心 / 压缩生命周期 / 记忆提取 / 记忆注入）挖出的真缺陷的修复自证。压缩侧：保留集预算必须看得见工具结… | description |
 | [`tools/mutate/specs/audit-228b.json`](../../tools/mutate/specs/audit-228b.json) | 变异验证：第 228 波·审计轮第二批：把审计报告里「已定位待修」的五条 + 两处诚实性缺口修掉并自证 —— 跨所有桶的总量上限、payload 超预算拒绝自动写… | description |
@@ -4317,6 +4319,7 @@
 | [`tools/mutate/specs/project-guide-current-entry.json`](../../tools/mutate/specs/project-guide-current-entry.json) | 变异验证：当前接手入口头部基线与交接命令输出必须和源码版本一致 | description |
 | [`tools/mutate/specs/project-id-191.mjs`](../../tools/mutate/specs/project-id-191.mjs) | O-46（ project-id-191 ）： 项目身份在 executor / 后台路径上的唯一来源 的变异自证。 | 文件头 |
 | [`tools/mutate/specs/prompt-cache-191.json`](../../tools/mutate/specs/prompt-cache-191.json) | 变异验证：第 191 波 O-48：服务端前缀缓存读数必须可复核（缺报不许编成 0）且必须真的打出来 | description |
+| [`tools/mutate/specs/provider-key-removal-256.json`](../../tools/mutate/specs/provider-key-removal-256.json) | 变异验证：Clearing a provider API key removes its sealed value and decrypted cache so… | description |
 | [`tools/mutate/specs/raw-context-metric.mjs`](../../tools/mutate/specs/raw-context-metric.mjs) | 变异波次：水位/折叠读数改用原始 token（选择前）。 | 文件头 |
 | [`tools/mutate/specs/remove-free-model-plugin-247.json`](../../tools/mutate/specs/remove-free-model-plugin-247.json) | 变异验证：移除 Our Free Model（免费模型插件）：安装包不再打包插件/内置 Node；升级启动时停旧进程、删旧目录，并清理设置中的供应商、模型选择、动… | description |
 | [`tools/mutate/specs/sandbox-allowlist-and-retry.mjs`](../../tools/mutate/specs/sandbox-allowlist-and-retry.mjs) | 变异波次：建会话换名重试 + 交接正文的沙箱允许目录提示。 | 文件头 |
@@ -4339,6 +4342,7 @@
 | [`tools/mutate/specs/water-banner-stability.mjs`](../../tools/mutate/specs/water-banner-stability.mjs) | 变异波次：水位提示条防抖（打开时闪烁）。 | 文件头 |
 | [`tools/mutate/specs/water-level-banner-191.json`](../../tools/mutate/specs/water-level-banner-191.json) | 变异验证：第 191 波紧急修复：上下文水位提示条的「回执不许混进风险提示条」+「点按钮必须立刻收起」（真机报的『已用 1% 却报警』与『点了没反应』） | description |
 | [`tools/mutate/specs/web-search-card-234.mjs`](../../tools/mutate/specs/web-search-card-234.mjs) | 第 234 波： web_search 的报告 不再被当成 grep 结果 渲染。 | 文件头 |
+| [`tools/mutate/specs/weilai-settings-pane.json`](../../tools/mutate/specs/weilai-settings-pane.json) | 变异验证：Weilai API 在 Codem 设置页显示为一个配置窗格：六个服务商分组各有一行独立 Key 输入，但共用一份 Base URL、一个刷新模型列表… | description |
 | [`tools/mutate/specs/weilaiapi-integration-249.json`](../../tools/mutate/specs/weilaiapi-integration-249.json) | 变异验证：Weilai API（weilaiapi.xyz）接入：官方 OpenAI 兼容协议、模型目录与归属、设置页供应商、store:false，以及没有 C… | description |
 | [`tools/mutate/specs/weilaiapi-multi-provider-250.json`](../../tools/mutate/specs/weilaiapi-multi-provider-250.json) | 变异验证：Weilai API 多服务商 Key：国产（DeepSeek）key 返回 deepseek- ，Anthropic key 返回 claude- ；… | description |
 | [`tools/mutate/specs/weilaiapi-multikey-251.json`](../../tools/mutate/specs/weilaiapi-multikey-251.json) | 变异验证：Weilai API 多把服务商专用 Key：不能用一个 Key 跨组调用。Codem 为 OpenAI / Anthropic / DeepSeek… | description |

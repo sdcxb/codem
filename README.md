@@ -210,7 +210,7 @@ Agent runtime
 
 ## 最新版本
 
-**v1.18.37** — 事件耐久归档与设置入口，修复会话历史窗口、项目删除、任务完成态、取消链路与Host文件预览。完整验证见项目状态文档。
+**v1.18.38** — Weilai API 的六组 Key 现在共用一个设置面板，可统一保存和刷新。清空某个供应商的 API Key 并保存后，模型列表不再显示该来源的模型，其他来源不受影响。
 
 [下载 Windows 安装包](https://github.com/sdcxb/codem/releases/latest) · [Release notes](https://github.com/sdcxb/codem/releases) · [完整 CHANGELOG](CHANGELOG.md)
 

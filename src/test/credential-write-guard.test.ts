@@ -19,6 +19,7 @@
  * 用例把两侧都钉住：**读改写不许泄露明文**（WGUARD-1）、
  * **新填的密钥不许丢**且要自动补封存（WGUARD-2）、
  * **用户选明文/后端不可用时不许多事**（WGUARD-3/4）、
+ * **用户清空凭据后旧密文/内存水合不能复活**（WGUARD-7）、
  * **回退成明文不许被闸门改回密文**（WGUARD-5）。
  */
 
@@ -27,6 +28,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { getSetting, getSettingJSON, setSetting, setSettingJSON } from "../core/storage/settings";
+import { LLMEngine } from "../core/llm/index";
 import {
   __resetSecretStoreForTests,
   hydrateSealedProviderKeys,
@@ -36,19 +38,23 @@ import {
   SEALED_FIELD,
 } from "../core/storage/secret-store";
 import { __awaitCredentialResealForTests } from "../core/storage/secret-write-guard";
+import { cachedSealedBlob, cachedSealedKey } from "../core/storage/secret-cache";
 
 const SK = "sk-abcdefghijklmnopqrstuvwx";
 const SK2 = "sk-brandnew-0123456789abcdef";
 const SETTINGS = "codem-settings";
 const sealedOf = (plain: string) => `dsh1:${Buffer.from(plain).toString("hex")}`;
 
-function installTauri(opts: { available?: boolean } = {}) {
+function installTauri(opts: { available?: boolean; beforeSeal?: () => Promise<void> } = {}) {
   const calls: string[] = [];
   const available = opts.available !== false;
   const invoke = async (cmd: string, args?: Record<string, unknown>) => {
     calls.push(cmd);
     if (cmd === "secret_backend_available") return available;
-    if (cmd === "secret_seal") return { sealed: sealedOf(String(args?.plaintext ?? "")) };
+    if (cmd === "secret_seal") {
+      await opts.beforeSeal?.();
+      return { sealed: sealedOf(String(args?.plaintext ?? "")) };
+    }
     if (cmd === "secret_unseal") {
       const hex = String(args?.sealed ?? "").replace(/^dsh1:/, "");
       return { plaintext: Buffer.from(hex, "hex").toString("utf8") };
@@ -79,6 +85,110 @@ afterEach(() => {
 });
 
 describe("WGUARD：写回闸门", () => {
+  it("WGUARD-7: 用户清空已封存 provider 的 key → 密文与水合缓存同步删除", async () => {
+    installTauri();
+    writeRaw([{ id: "deepseek", apiKeySealed: sealedOf(SK), baseUrl: "https://api.deepseek.com" }]);
+    expect((await hydrateSealedProviderKeys()).unsealed).toBe(1);
+    expect(getSettingJSON<any>(SETTINGS, {}).providers[0].apiKey).toBe(SK);
+
+    const hydrated = getSettingJSON<any>(SETTINGS, {});
+    setSettingJSON(SETTINGS, {
+      ...hydrated,
+      providers: hydrated.providers.map((p: any) => p.id === "deepseek" ? { ...p, apiKey: "" } : p),
+    });
+
+    const raw = readRaw().providers[0];
+    expect(raw.apiKey).toBe("");
+    expect(raw[SEALED_FIELD], "清空密钥必须一并移除原来解封过的密文").toBeUndefined();
+    expect(cachedSealedKey("deepseek")).toBeUndefined();
+    expect(cachedSealedBlob("deepseek")).toBeUndefined();
+    expect(getSettingJSON<any>(SETTINGS, {}).providers[0].apiKey, "内存水合缓存不能复活已删除密钥").toBe("");
+  });
+
+  it("WGUARD-9: 曾保存的空 Key 优先于残留密文，不能从启动缓存复活", async () => {
+    installTauri();
+    writeRaw([{ id: "aicodewith", apiKey: "", apiKeySealed: sealedOf(SK) }]);
+    await hydrateSealedProviderKeys();
+    expect(getSettingJSON<any>(SETTINGS, {}).providers[0].apiKey).toBe("");
+  });
+
+  it("WGUARD-10: 补封存未返回时清空 Key，迟到结果不能覆盖删除", async () => {
+    let finishSeal!: () => void;
+    let signalStarted!: () => void;
+    const paused = new Promise<void>((resolve) => { finishSeal = resolve; });
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    installTauri({ beforeSeal: () => { signalStarted(); return paused; } });
+    setSettingJSON(SETTINGS, { providers: [{ id: "aicodewith", apiKey: SK }] });
+    try {
+      await started;
+      setSettingJSON(SETTINGS, { model: "new-selection", providers: [{ id: "aicodewith", apiKey: "" }] });
+    } finally {
+      finishSeal();
+      await __awaitCredentialResealForTests();
+    }
+    expect(readRaw()).toEqual({ model: "new-selection", providers: [{ id: "aicodewith", apiKey: "" }] });
+    expect(getSettingJSON<any>(SETTINGS, {}).providers[0].apiKey).toBe("");
+  });
+
+  it("WGUARD-11: 重配引擎读到显式空 Key 时，不得保留先前配置的 provider", () => {
+    writeRaw([{ id: "aicodewith", apiKey: "sk-aicodewith-current" }]);
+    const engine = new LLMEngine();
+    engine.setProviderConfig("aicodewith", { apiKey: "sk-aicodewith-current" });
+    expect(engine.providers.get("aicodewith")?.isConfigured()).toBe(true);
+    (engine.providers.get("aicodewith") as any).dynamicModels = [{ id: "old-key-model", name: "Old key model" }];
+    writeRaw([{ id: "aicodewith", apiKey: "", baseUrl: "https://api.aicodewith.ai/v1" }]);
+    const cleared = getSettingJSON<any>(SETTINGS, {}).providers[0];
+    engine.setProviderConfig("aicodewith", { apiKey: cleared.apiKey, baseUrl: cleared.baseUrl || null });
+    expect(engine.providers.get("aicodewith")?.isConfigured()).toBe(false);
+    expect((engine.providers.get("aicodewith") as any)?.config.baseUrl).toBe("https://api.aicodewith.ai/v1");
+    expect((engine.providers.get("aicodewith") as any)?.dynamicModels).toBeNull();
+    engine.setProviderConfig("aicodewith", { apiKey: "sk-aicodewith-restored", baseUrl: cleared.baseUrl });
+    expect(engine.providers.get("aicodewith")?.isConfigured()).toBe(true);
+  });
+
+  it("WGUARD-12: 应用设置重载和回合前重载都把空 Key 同步到活跃引擎", () => {
+    const app = readFileSync(join(__dirname, "..", "App.tsx"), "utf8");
+    const apiModeStart = app.indexOf("// API mode: use configured API keys");
+    const acwRefreshStart = app.indexOf("if (!acwAutoRefreshRef.current)", apiModeStart);
+    const runLoopStart = app.indexOf("// 从 DB 重新加载 provider API keys", acwRefreshStart);
+    const runLoopEnd = app.indexOf("console.log(`[runAgenticLoop] provider=", runLoopStart);
+    const configure = app.slice(apiModeStart, acwRefreshStart);
+    const runLoop = app.slice(runLoopStart, runLoopEnd);
+    expect(configure).toContain('else if (p.id !== "mimo")');
+    expect(configure).toContain('engine.setProviderConfig(p.id, { apiKey: "", baseUrl: p.baseUrl || null });');
+    expect(runLoop).toContain('else if (p.id !== "mimo")');
+    expect(runLoop).toContain('engine.setProviderConfig(p.id, { apiKey: "", baseUrl: p.baseUrl || null });');
+  });
+
+  it("WGUARD-8: 多 provider 中空白 Key 的指定 provider 清缓存，其余凭据及未改字段不变", async () => {
+    installTauri();
+    const aiCodeSealed = sealedOf("sk-aicodewith-provider");
+    const deepSeekSealed = sealedOf("sk-deepseek-provider");
+    writeRaw([
+      { id: "aicodewith", apiKeySealed: aiCodeSealed },
+      { id: "deepseek", apiKeySealed: deepSeekSealed },
+      { id: "openai", apiKey: "sk-openai-plaintext-kept" },
+    ]);
+    await hydrateSealedProviderKeys();
+
+    const hydrated = getSettingJSON<any>(SETTINGS, {});
+    setSettingJSON(SETTINGS, {
+      ...hydrated,
+      model: "deepseek-v4-pro",
+      providers: hydrated.providers.map((p: any) => p.id === "aicodewith" ? { ...p, apiKey: "" } : p),
+    });
+
+    const raw = readRaw();
+    expect(raw.model).toBe("deepseek-v4-pro");
+    expect(raw.providers.find((p: any) => p.id === "aicodewith")).toMatchObject({ apiKey: "" });
+    expect(raw.providers.find((p: any) => p.id === "aicodewith")[SEALED_FIELD]).toBeUndefined();
+    expect(raw.providers.find((p: any) => p.id === "deepseek")[SEALED_FIELD]).toBe(deepSeekSealed);
+    expect(raw.providers.find((p: any) => p.id === "openai").apiKey).toBe("sk-openai-plaintext-kept");
+    const hydratedAgain = getSettingJSON<any>(SETTINGS, {});
+    expect(hydratedAgain.providers.find((p: any) => p.id === "aicodewith").apiKey).toBe("");
+    expect(hydratedAgain.providers.find((p: any) => p.id === "deepseek").apiKey).toBe("sk-deepseek-provider");
+  });
+
   it("WGUARD-1: 封存后的读改写（改模型名）**不许**把明文重新写回磁盘 —— 真机那个缺陷的正身", async () => {
     installTauri();
     writeRaw([{ id: "deepseek", apiKeySealed: sealedOf(SK), baseUrl: "https://api.deepseek.com" }]);

@@ -1,10 +1,10 @@
 # 09 · 当前状态、验证与未验边界
 
-> 基线：1.18.37 ｜ 2026-12-31，基于1.18.36发布提交 `59de3f3c` 的技术债修复稳定版。
+> 基线：1.18.38 ｜ 2027-01-01，Weilai API 设置面板和供应商凭据清除修复。
 
 ## 0. 接手快照
 
-本轮已完成技术债审计与修复。详细问题、判据和验证结果见 `TECHNICAL-DEBT-AUDIT.md`，配置与可达性见 `CONFIG-AND-REACHABILITY-AUDIT.md`，逐文件职责从 `FILE-INVENTORY.md` 进入。
+本版包含 Weilai API 单面板提交 `f6a87bf3`，以及清空 Key 后旧模型仍可见的修复。上版审计记录见 `TECHNICAL-DEBT-AUDIT.md`，逐文件职责见 `FILE-INVENTORY.md`。
 
 先核对 `git status`，区分本轮源码改动与用户已有的未跟踪评审材料、运行记录和独立插件工程。
 
@@ -12,14 +12,23 @@
 
 | 项 | 当前事实 | 证据 |
 |---|---|---|
-| 源码版本 | 1.18.37 | package、Tauri配置和Cargo清单 |
-| 审计起点 | `master`，`59de3f3c` | v1.18.36 |
-| 发布提交 | `0ddd71d53b4404fa93fcf128a75591d891c48f38` | v1.18.37 已公开，发布时核实为 GitHub Latest |
-| 发布入口 | [Codem v1.18.37](https://github.com/sdcxb/codem/releases/tag/v1.18.37) | `gh release view v1.18.37 --json assets,isDraft,isPrerelease` |
-| 发布资产 | Windows x64 安装包及更新签名、更新清单、市场索引及签名、Android 1.1.0 build 11837 两个 ABI 的预览包 | `node tools/release/verify-update-manifest.mjs --remote` 校验 Windows 更新链路，其他资产逐项比较摘要 |
+| 源码版本 | 1.18.38 | package、Tauri配置和Cargo清单 |
+| 发布入口 | [Codem v1.18.38](https://github.com/sdcxb/codem/releases/tag/v1.18.38)；发布成功后以GitHub Latest和远端资产核验为准 | `gh release view v1.18.38 --json targetCommitish,assets,isDraft,isPrerelease` |
+| 发布资产 | Windows x64 NSIS/MSI与updater签名、latest.json、市场索引与签名、Android 1.1.0 build11838两ABI预览包，共9项 | updater manifest验签；公开后对比9项size/SHA |
+| 发布源码 | 当前 tracked 改动与已提交的 Weilai 单面板改动 `f6a87bf3` | 仅精确审阅过的 tracked 路径可进入发布提交 |
 | Node / npm / rustc | 24.19.0 / 11.17.0 / 1.97.1 | 本轮命令实测 |
 
-发布时已核对 9 项资产的大小和 SHA-256，Windows 更新清单远端检查 7 项通过。发布后的 `market-sign` 工作流成功，市场签名文件摘要随后发生变化；重新下载的线上签名已用仓库公钥对同一份索引验证通过。未做 Windows 整包隔离数据 GUI 回归或 Android arm64 真机验收。
+上版 v1.18.37（`0ddd71d5`）发布后的 `market-sign` 工作流会更新索引签名。应下载线上签名并用仓库公钥验签，不能只比较签名字节。未做 Windows 整包隔离数据 GUI 回归或 Android arm64 真机验收。
+
+### v1.18.38全量测试
+
+| 检查 | 本轮结果 |
+|---|---|
+| 全量 Vitest（`--testTimeout 30000`） | **1081文件 / 11004用例：10986通过、18跳过、0失败** |
+| 文档和文件目录 | `audit:docs`通过；文件职责目录3716项无漂移 |
+| 可达性与上报点 | 1049生产文件/1010可达；325/325上报点通过 |
+| 变异证据 | 89波全部有效、恢复且锚点不过期 |
+| TypeScript | 主工程 `tsc --noEmit` 通过 |
 
 ## 2. 当前功能与架构
 
@@ -33,6 +42,8 @@
 详细功能与入口见04，数据协议见06，后端见07。
 
 ## 3. 本轮验证记录
+
+### v1.18.37 技术债审计历史基线
 
 | 检查 | 本轮结果 |
 |---|---|
@@ -91,7 +102,7 @@
 
 - Android arm64的PRoot、WebView、OEM保活仍缺完整真机证据。x86_64模拟器结果与arm64分别记录。
 - 网关当前未开放 `run.guidance`、`plugins.list`、`attachment.put`。客户端按能力位控制入口。
-- Flutter 本机 Host 已接入。两份 APK 均为调试签名侧载预览包，非商店版。以 `--build-number 11837` 分 ABI 构建，打包前须分别准备同架构的本机运行资源。
+- Flutter 本机 Host 已接入。两份 APK 均为调试签名侧载预览包，非商店版。以 `--build-number 11838` 分 ABI 构建，打包前须分别准备同架构的本机运行资源。
 - 相机、音频、富媒体、电池优化引导、第二台Tailscale手机端到端等按实际设备继续验收。
 
 ### 5.3 运行与工程

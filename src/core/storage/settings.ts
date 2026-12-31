@@ -1,5 +1,5 @@
 import { getPersistFailures, reportPersistFailure } from "./persist-failure";
-import { cachedSealedKey } from "./secret-cache";
+import { cachedSealedBlob, cachedSealedKey } from "./secret-cache";
 import { gateSettingsWrite } from "./secret-write-guard";
 import { getStoragePort, hasStoragePort, setStoragePortListener } from "./port";
 import { domainDelete, domainReadMany, domainReadOne, domainWrite, reportWriteNotAccepted } from "./domain-store";
@@ -328,8 +328,11 @@ function hydrateProvidersFromSealCache<T>(value: T): T {
   const providers = (value as { providers?: Array<Record<string, unknown>> }).providers;
   if (!Array.isArray(providers)) return value;
   const next = providers.map((p) => {
-    const id = String((p as { id?: unknown })?.id ?? "");
-    const plain = id ? cachedSealedKey(id) : undefined;
+    // A plaintext field (including an explicit empty string) is newer than
+    // a cached credential. Only hydrate the exact sealed value in the row.
+    if (typeof p?.apiKey === "string" || !p?.apiKeySealed) return p;
+    const id = String(p.id ?? "");
+    const plain = id && cachedSealedBlob(id) === p.apiKeySealed ? cachedSealedKey(id) : undefined;
     return plain ? { ...p, apiKey: plain } : p;
   });
   return { ...(value as Record<string, unknown>), providers: next } as T;

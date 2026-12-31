@@ -61,6 +61,9 @@ export function WeilaiApiSettingsGroup({
   const statuses = channels
     .map((channel) => {
       if (!channel.provider) return undefined;
+      // Keep the settings status consistent with the selector: cache presence is
+      // not configuration once this provider-scoped key has been cleared.
+      if (!channel.provider.apiKey?.trim()) return undefined;
       if (refreshingModels[channel.id]) return `${channel.label}：${zh ? "获取中…" : "loading…"}`;
       const status = refreshStatus[channel.id];
       if (status) return `${channel.label}：${status}`;

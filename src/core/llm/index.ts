@@ -2491,14 +2491,17 @@ return loop.hasPendingGuidance();
 }
 
 /** Configure a provider */
-  setProviderConfig(providerId: string, config: { apiKey: string; baseUrl?: string }) {
+  setProviderConfig(providerId: string, config: { apiKey: string; baseUrl?: string | null }) {
     const existing = this.providers.get(providerId);
     if (existing && "config" in existing) {
       const current = (existing as any).config;
+      const credentialsChanged = current.apiKey !== config.apiKey || (config.baseUrl && current.baseUrl !== config.baseUrl);
       // Only override baseUrl if a non-empty value is provided — prevent undefined overwriting defaults
       const newConfig: any = { apiKey: config.apiKey };
-      if (config.baseUrl) newConfig.baseUrl = config.baseUrl;
+      if (config.baseUrl === null) delete newConfig.baseUrl;
+      else if (config.baseUrl) newConfig.baseUrl = config.baseUrl;
       (existing as any).config = { ...current, ...newConfig };
+      if (credentialsChanged && existing instanceof OpenAICompatibleProvider) existing.clearDynamicModels();
     }
   }
 
@@ -2513,9 +2516,11 @@ return loop.hasPendingGuidance();
     if (existing) {
       if ("config" in existing) {
         const current = (existing as any).config;
+        const credentialsChanged = current.apiKey !== config.apiKey || (config.baseUrl && current.baseUrl !== config.baseUrl);
         const newConfig: any = { apiKey: config.apiKey };
         if (config.baseUrl) newConfig.baseUrl = config.baseUrl;
         (existing as any).config = { ...current, ...newConfig };
+        if (credentialsChanged && existing instanceof OpenAICompatibleProvider) existing.clearDynamicModels();
       }
       return;
     }

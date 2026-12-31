@@ -1,6 +1,8 @@
 # 05 · UI/UX：外壳、导航、对话区、设计系统
 
-> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；运行/测试证据见 `09-CURRENT-STATE.md`）
+> 基线：1.18.38 ｜ 2027-01-01（运行和测试证据见 `09-CURRENT-STATE.md`）
+
+设置 → API 配置中，Weilai API 只显示一张卡片。六个分组分别填写 Key，共用 Base URL。刷新仅请求已配置的分组。清空并保存后，模型选择器和动态模型计数不再列出该来源。
 
 设置→高级→事件归档提供启用和保留天数，复用维护模块同一配置读写并等待落盘确认。当前项目路径在高级→分层设置显示，本轮纠正了表达式优先级导致的未选择误报。
 > 代码坐标：`src/App.tsx`、`src/main.tsx`、`src/styles.css`、`src/styles/*`、`src/components/*`、`src/core/theme/*`、`src/core/ui/*`、`packages/ui/src/ui.css`。

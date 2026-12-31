@@ -41,9 +41,11 @@ import { createElement } from "react";
 
 import { setStoragePort } from "../core/storage/port";
 import { createFakeStoragePort } from "./fake-storage-port";
-import { getSetting, getSettingJSON, setSettingJSON } from "../core/storage/settings";
-import { __resetSecretStoreForTests } from "../core/storage/secret-store";
+import { getSetting, getSettingJSON, setSetting, setSettingJSON } from "../core/storage/settings";
+import { __resetSecretStoreForTests, SEALED_FIELD } from "../core/storage/secret-store";
+import { cacheSealedBlob, cacheSealedKey } from "../core/storage/secret-cache";
 import { __awaitCredentialResealForTests } from "../core/storage/secret-write-guard";
+import { getConfiguredApiModels } from "../core/model-config";
 import { SettingsPanel } from "../components/SettingsPanel";
 
 const SETTINGS_KEY = "codem-settings";
@@ -233,6 +235,76 @@ describe("provider 卡片「保存并刷新模型」= 真保存 + 真刷新（�
       (dyn.deepseek ?? []).some((m) => m.id === "deepseek-chat"),
       "刷新结果必须落进 codem-dynamic-models",
     ).toBe(true);
+  });
+
+  it("MODEL-KEY-1：清空已封存 provider 的 API Key 并保存后，模型选择器不得复用旧凭据/动态列表", async () => {
+    const invokeCalls = installTauri();
+    __resetSecretStoreForTests();
+    const network = stubFetch();
+    seedSettings();
+    render(createElement(SettingsPanel, { onClose: () => {} }));
+    await act(async () => {});
+
+    await typeDeepSeekKeyAndBase(NEW_KEY, NEW_BASE_URL);
+    await act(async () => { fireEvent.click(saveRefreshButton()); });
+    await waitFor(() => expect(network.calls).toContain(NEW_BASE_URL + "/models"));
+    await act(async () => { await __awaitCredentialResealForTests(); });
+    await waitFor(() => expect(rawDeepSeek().apiKeySealed).toMatch(/^dsh1:/));
+    expect(invokeCalls).toContain("secret_seal");
+
+    setSettingJSON("codem-dynamic-models", {
+      deepseek: [{ id: "deepseek-private-cached", name: "DeepSeek Private Cached" }],
+    });
+    expect(getConfiguredApiModels().some((model) => model.id === "deepseek-private-cached")).toBe(true);
+
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("输入 DeepSeek API Key"), { target: { value: "" } });
+    });
+    const requestsBeforeClear = network.calls.length;
+    await act(async () => { fireEvent.click(saveRefreshButton()); });
+    await waitFor(() => expect(rawDeepSeek().apiKey ?? "").toBe(""));
+    expect(network.calls).toHaveLength(requestsBeforeClear);
+
+    expect(
+      getConfiguredApiModels().some((model) => model.id === "deepseek-private-cached"),
+      "API Key 清空后不得因残留的解封内存缓存仍认证该 provider，连带显示其旧模型目录",
+    ).toBe(false);
+  });
+
+  it("MODEL-KEY-2：Weilai 分组 key 清空后移除该组旧缓存模型，但保留其他已配置 Key", async () => {
+    installTauri();
+    const sealed = "dsh1:" + Buffer.from("sk-weilai-anthropic").toString("hex");
+    setSetting(SETTINGS_KEY, JSON.stringify({
+      mode: "api", model: "claude-sonnet-5-6", provider: "weilaiapi-anthropic",
+      fontSize: 13, language: "zh",
+      providers: [
+        { id: "weilaiapi", name: "OpenAI", apiKey: "", baseUrl: "https://api.weilaiapi.xyz/v1" },
+        { id: "weilaiapi-anthropic", name: "Anthropic", [SEALED_FIELD]: sealed, baseUrl: "https://api.weilaiapi.xyz/v1" },
+        { id: "deepseek", name: "DeepSeek", apiKey: "sk-deepseek-test", baseUrl: BASE_URL },
+      ],
+    }));
+    cacheSealedKey("weilaiapi-anthropic", "sk-weilai-anthropic");
+    cacheSealedBlob("weilaiapi-anthropic", sealed);
+    expect(storedProviders().find(p => p.id === "weilaiapi-anthropic")?.apiKey).toBe("sk-weilai-anthropic");
+    setSettingJSON("codem-dynamic-models", {
+      "weilaiapi-anthropic": [{ id: "claude-private-cached", name: "Claude Private Cached" }],
+      deepseek: [{ id: "deepseek-keep-cached", name: "DeepSeek Keep Cached" }],
+    });
+    render(createElement(SettingsPanel, { onClose: () => {} }));
+    const input = await screen.findByPlaceholderText("输入 Weilai API · Anthropic API Key");
+    expect((input as HTMLInputElement).value).toBe("sk-weilai-anthropic");
+    expect(getConfiguredApiModels().some(model => model.providerId === "weilaiapi-anthropic")).toBe(true);
+    await act(async () => { fireEvent.change(input, { target: { value: "" } }); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "保存设置" })); });
+    await waitFor(() => expect(storedProviders().find(p => p.id === "weilaiapi-anthropic")?.apiKey ?? "").toBe(""));
+    const raw = JSON.parse(getSetting(SETTINGS_KEY) ?? "{}");
+    expect(raw.providers.find((provider: any) => provider.id === "weilaiapi-anthropic")[SEALED_FIELD]).toBeUndefined();
+    expect(getSettingJSON<any>(SETTINGS_KEY, {}).providers.find((provider: any) => provider.id === "weilaiapi-anthropic").apiKey).toBe("");
+
+    const models = getConfiguredApiModels();
+    expect(models.some((model) => model.providerId === "weilaiapi-anthropic"), "已清空凭据的Weilai分组不得继续显示内置或缓存模型").toBe(false);
+    expect(models.some((model) => model.id === "deepseek-keep-cached" && model.providerId === "deepseek"), "其他有效provider及其缓存模型必须保留").toBe(true);
+    expect(screen.queryByText(/Anthropic：✓/), "凭据清空后设置页也不得显示旧动态模型数量").toBeNull();
   });
 
   it("SAVE-DELETE：删除自定义供应商不把并发更新的模型、来源和已清空的输出上限覆盖回去", async () => {

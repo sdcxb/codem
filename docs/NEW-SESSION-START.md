@@ -1,6 +1,6 @@
 # Codem 新会话开工入口
 
-> 基线：1.18.37 ｜ 2026-12-31，Windows 稳定版与 Android 预览包，验证范围见 09。
+> 基线：1.18.38 ｜ 2027-01-01，包含Weilai API面板和凭据清除修复；验证/发版状态见09。
 
 ## 先读与核对
 
@@ -29,7 +29,7 @@ Codem 是 Windows 优先的 Tauri v2 + Rust + React/TypeScript 桌面 AI 编程�
 - 消息 JSONL 是权威追加日志，SQLite 提供索引与投影。主库、`content/index.db`、`search/index.db` 分别承担元数据、内容和搜索职责。
 - 主聊天使用 200 条窗口，完整历史与事件走分页。跨窗口导航由完整 turn outline 提供。
 - 桌面远程网关服务 PC 远程访问，Host 服务 Android 本机模式。Flutter 客户端和 Android 调试壳的证据边界见当前状态文档。
-- 1.18.37 改进事件归档、消息历史窗口、会话删除、任务完成态、取消链路和 Android Host 文件预览；v1.18.36 新增 Weilai API 六组Key与随包Computer Use（Next）。
+- 1.18.38 将 Weilai API 六组 Key 集中到同一面板。清空 Key 后，设置、模型选择器和运行中的引擎都应排除该来源，不影响其他供应商。
 
 ## 改动与验证
 

@@ -2811,6 +2811,10 @@ flushStreamBuffer(); // flush all on unmount
                 engine.setProviderConfig(p.id, { apiKey: p.apiKey, baseUrl: p.baseUrl });
               }
               console.log(`[Engine] API mode: set ${p.id} apiKey`);
+            } else if (p.id !== "mimo") {
+              // An explicit removal must also disable an already-live provider.
+              // MiMo CLI uses a separate account token, not this API-key field.
+              engine.setProviderConfig(p.id, { apiKey: "", baseUrl: p.baseUrl || null });
             }
           }
         }
@@ -4453,6 +4457,8 @@ streamingSessionIdRef.current = session.id;
             } else {
               engine.setProviderConfig(p.id, { apiKey: p.apiKey, baseUrl: p.baseUrl });
             }
+          } else if (p.id !== "mimo") {
+            engine.setProviderConfig(p.id, { apiKey: "", baseUrl: p.baseUrl || null });
           }
         }
       }

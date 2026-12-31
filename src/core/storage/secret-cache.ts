@@ -69,6 +69,14 @@ export function cachedSealedKey(providerId: string): string | undefined {
   return cache.get(providerId);
 }
 
+/** 用户明确清空 Key 时，旧明文/密文缓存必须失效，否则 settings hydration 会把旧 Key 复活。 */
+export function clearSealedProviderKey(providerId: string): void {
+  if (!providerId) return;
+  cache.delete(providerId);
+  sealedBlobs.delete(providerId);
+  failed.delete(providerId);
+}
+
 export function markSealedKeyUnreadable(providerId: string): void {
   if (providerId) failed.add(providerId);
 }

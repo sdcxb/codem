@@ -1,15 +1,15 @@
 {
-  "version": "1.18.37",
-  "notes": "Codem v1.18.37：事件耐久归档、会话历史与任务完成态修复、取消与Host可靠性改进",
-  "pub_date": "2026-12-31T09:22:44Z",
+  "version": "1.18.38",
+  "notes": "Codem v1.18.38：Weilai API 六组 Key 合并到一个设置面板，修复清空 API Key 后模型仍显示的问题。",
+  "pub_date": "2026-12-31T19:32:50Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1VFTHpPM2JQTTFyNUtpSkMxMVFsMWVnYTdER1BhaDV2aW5PNm04ZVh4Vk5KVHdGVWlzZE44d2pvZVJ5S1pZNXlKa2VsWFM4Z0RjblV3azJuU0x1amdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA4ODkxCWZpbGU6Q29kZW1fMS4xOC4zN194NjQtc2V0dXAuZXhlCjZpYU40TlVHV3ZBL1V0QkxsSy9FZUwrSnd2SklzWStaNENCcTgyKzdoV3p2WTJXN1htMUNJRCtpKzIrKzU5SlY3SVJ0T2V0QnFFSlpGd05pK0NoZkF3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.37/Codem_1.18.37_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2JJUzJZa3ZXdzUrU2R4R0RhaVk2S2lNUklRRjNHVnJjeEE1RWRJNFhDeDk5Ky9NZmtkTms1alV4ZnVjTzlCSzU5VHVFK3lnWThUTGJmYzIvMFpCWUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzQ1NTY5CWZpbGU6Q29kZW1fMS4xOC4zOF94NjQtc2V0dXAuZXhlCmZVNDVnK0lhK3RxUTlWOWpVaGdGY3UvZ0htVHp4WW5pS2syWExvM2F6MkFwUVFucEFhcG14K1dSOGVsWFJTdVp1QkRKSUduMmZBR1c0b1d3dzRsQ0NRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.38/Codem_1.18.38_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV1VFTHpPM2JQTTFyNUtpSkMxMVFsMWVnYTdER1BhaDV2aW5PNm04ZVh4Vk5KVHdGVWlzZE44d2pvZVJ5S1pZNXlKa2VsWFM4Z0RjblV3azJuU0x1amdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA4ODkxCWZpbGU6Q29kZW1fMS4xOC4zN194NjQtc2V0dXAuZXhlCjZpYU40TlVHV3ZBL1V0QkxsSy9FZUwrSnd2SklzWStaNENCcTgyKzdoV3p2WTJXN1htMUNJRCtpKzIrKzU5SlY3SVJ0T2V0QnFFSlpGd05pK0NoZkF3PT0K",
-      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.37/Codem_1.18.37_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRU0ZNUEhBSWRqV2JJUzJZa3ZXdzUrU2R4R0RhaVk2S2lNUklRRjNHVnJjeEE1RWRJNFhDeDk5Ky9NZmtkTms1alV4ZnVjTzlCSzU5VHVFK3lnWThUTGJmYzIvMFpCWUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzQ1NTY5CWZpbGU6Q29kZW1fMS4xOC4zOF94NjQtc2V0dXAuZXhlCmZVNDVnK0lhK3RxUTlWOWpVaGdGY3UvZ0htVHp4WW5pS2syWExvM2F6MkFwUVFucEFhcG14K1dSOGVsWFJTdVp1QkRKSUduMmZBR1c0b1d3dzRsQ0NRPT0K",
+      "url": "https://github.com/sdcxb/codem/releases/download/v1.18.38/Codem_1.18.38_x64-setup.exe"
     }
   }
 }

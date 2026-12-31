@@ -1,6 +1,6 @@
 # 07 · Rust 后端与 IPC 命令面
 
-> 基线：1.18.37 ｜ 2026-12-31（按当前源码核对；运行/测试证据见 `09-CURRENT-STATE.md`）
+> 基线：1.18.38 ｜ 2027-01-01（运行和测试证据见 `09-CURRENT-STATE.md`）
 > 代码：`src-tauri/src/main.rs` 只调用 `codem_lib::run()`；`src-tauri/src/lib.rs` 配置应用并在 `generate_handler!` 注册命令。按模块读功能，不依赖会漂移的行数。
 > 口径：注解、handler 注册、存储仓储命令是不同计数；本文件不复述旧 116 / 139 数字，当前基线见 `BASELINE.json`、08 / 09。
 > 本轮存储归档、Host 文件/取消契约、base64 读上限与后端风险修复见 [`TECHNICAL-DEBT-AUDIT.md`](TECHNICAL-DEBT-AUDIT.md)；其中明确列有仍待集成验证的事项。
