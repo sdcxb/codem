@@ -87,6 +87,7 @@ import { storeProvider } from '../provider/store-provider'
 import { llmMimoProvider } from '../provider/llm-mimo-provider'
 import { mimoAuthProvider } from '../provider/mimo-auth-provider'
 import { llmOpenAIProvider } from '../provider/llm-openai-provider'
+import { llmWeilaiapiProvider } from '../provider/llm-weilaiapi-provider'
 import { llmRetryProvider } from '../provider/llm-retry-provider'
 import { tokenMeterProvider } from '../provider/token-meter-provider'
 
@@ -352,6 +353,7 @@ registerBuiltinPlugin('@codem/mimo-auth', { provides: ['mimoAuth'], inject: [], 
   // P1-7.4: LLM Provider 插件
   registerBuiltinPlugin('@codem/llm-mimo', { provides: ['llmMimo'], inject: ['llm'], priority: 0, hot: true }, () => llmMimoProvider)
   registerBuiltinPlugin('@codem/llm-openai', { provides: ['llmOpenAI'], inject: ['llm'], priority: 0, hot: true }, () => llmOpenAIProvider)
+  registerBuiltinPlugin('@codem/llm-weilaiapi', { provides: ['llmWeilaiapi'], inject: ['llm'], priority: 0, hot: true }, () => llmWeilaiapiProvider)
   registerBuiltinPlugin('@codem/llm-retry', { provides: ['llmRetry'], inject: ['llm', 'llmEngine'], priority: 0, hot: true }, () => llmRetryProvider)
   registerBuiltinPlugin('@codem/token-meter', { provides: ['tokenMeter'], inject: [], priority: 0, hot: true }, () => tokenMeterProvider)
 
@@ -534,4 +536,3 @@ registerBuiltinPlugin('@codem/mimo-auth', { provides: ['mimoAuth'], inject: [], 
 function builtinPluginCount(): number {
   return getBuiltinPluginCount()
 }
-

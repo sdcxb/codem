@@ -43,6 +43,8 @@ mod secret_env;
 /// 已移除的 Our Free Model 插件：升级后的旧进程/旧目录清理入口。
 mod legacy_cleanup;
 mod storage;
+/// 流式 HTTP 代理：给没有 CORS 头的 OpenAI 兼容供应商（weilaiapi.xyz）用。
+mod http_stream;
 /// 项目级文档索引：字节入口 / 提取 / 分块 / 后台摄取（ADR-0008）。
 mod documents;
 
@@ -4960,6 +4962,7 @@ pub fn run() {
         .manage(js_sandbox::PendingHostCalls::default())
         // 动态插件的沙箱会话（持久环境 + 宿主回调 guest 函数）
         .manage(js_sandbox_session::SandboxSessions::default())
+        .manage(http_stream::HttpStreamState::default())
         .manage(AppState {
             providers: Mutex::new(vec![
                 ProviderConfig {
@@ -5062,6 +5065,8 @@ path_exists,
             update_tray_language,
             http_get,
             http_post,
+            http_stream::http_stream,
+            http_stream::http_stream_cancel,
             http_download,
             http_download_ext,
             extract_zip,

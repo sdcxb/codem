@@ -176,6 +176,7 @@ const defaultProviders: ProviderKey[] = [
   { id: "anthropic", name: "Anthropic", apiKey: "", baseUrl: "https://api.anthropic.com/v1" },
   { id: "deepseek", name: "DeepSeek", apiKey: "", baseUrl: "https://api.deepseek.com/v1" },
   { id: "aicodewith", name: "AI Code With", apiKey: "", baseUrl: "https://api.aicodewith.ai/v1" },
+  { id: "weilaiapi", name: "Weilai API", apiKey: "", baseUrl: "https://weilaiapi.xyz/v1" },
   { id: "moonshot", name: "Moonshot (Kimi)", apiKey: "", baseUrl: "https://api.moonshot.cn/v1" },
   { id: "gemini", name: "Google Gemini", apiKey: "", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" },
 ];

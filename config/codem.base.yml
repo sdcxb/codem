@@ -239,6 +239,10 @@
   name: '@codem/llm-openai'
   inject: [llm]
 
+- id: llm-weilaiapi
+  name: '@codem/llm-weilaiapi'
+  inject: [llm]
+
 - id: llm-claude
   name: '@codem/llm-claude'
   inject: [llm]

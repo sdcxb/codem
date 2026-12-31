@@ -7,6 +7,7 @@
 
 import { getSettingJSON } from "./storage/settings";
 import { getMergedDynamicModels } from "./llm/model-catalog";
+import { WEILAIAPI_MODELS, WEILAIAPI_DEFAULT_MODEL } from "./llm/weilaiapi-catalog";
 
 export interface ModelOption {
   id: string;
@@ -44,6 +45,7 @@ const API_MODELS: Record<string, ModelOption[]> = {
     { id: "claude-opus-4-6", name: "Claude Opus 4.6 (AI Code With)" },
     { id: "gemini-3-pro-preview", name: "Gemini 3 Pro (AI Code With)" },
   ],
+  weilaiapi: WEILAIAPI_MODELS.map((m) => ({ id: m.id, name: m.name })),
   anthropic: [
     { id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4" },
     { id: "claude-opus-4-20250514", name: "Claude Opus 4" },
@@ -127,11 +129,12 @@ export function resolveProviderForModel(model: string): string {
     // 1) 聚合/自定义 provider：它们目录里的 id 归它们，不能被前缀抢走
     for (const p of providers) {
       if (!p.apiKey || p.id === "mimo") continue;
-      if (!(p.custom || p.id === "aicodewith")) continue;
+      if (!(p.custom || p.id === "aicodewith" || p.id === "weilaiapi")) continue;
       const dyn = dynamicModels[p.id];
       if (dyn && dyn.some((m) => m.id === model)) return p.id;
       // 刷新前也可能显示静态目录（Claude/Gemini/GPT 文档 id）；配了 AICodeWith key 就归它
       if (p.id === "aicodewith" && (API_MODELS.aicodewith || []).some((m) => m.id === model)) return p.id;
+      if (p.id === "weilaiapi" && (API_MODELS.weilaiapi || []).some((m) => m.id === model)) return p.id;
     }
 
     // 2) 内置 provider 的稳定前缀
@@ -170,6 +173,7 @@ export function getFirstConfiguredModel(): { model: string; provider: string } {
       deepseek: "deepseek-v4-flash",
       moonshot: "moonshot-v1-8k",
       gemini: "gemini-2.5-flash",
+      weilaiapi: WEILAIAPI_DEFAULT_MODEL,
     };
     for (const p of providers) {
       if (!p.apiKey || p.id === "mimo") continue;

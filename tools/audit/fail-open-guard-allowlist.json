@@ -38,6 +38,11 @@
       "reason": "落盘判定：契约查询器抛错时返回 false（=不落盘），把结果原样留给模型。后果是上下文多占字节，而不是让模型拿不到 id/确认这类关键短信息。安全方向。"
     },
     {
+      "site": "src/core/llm/weilai-transport.ts::isWeilaiApiUrl",
+      "direction": "conservative",
+      "reason": "只回答 URL 是否属于 weilaiapi.xyz；非法 URL 解析失败⇒false（不接管这个 fetch、不转发），只会退回浏览器原始 fetch，不会放宽任何网络或权限边界。"
+    },
+    {
       "site": "src/core/mcp/mcp.ts::hasCodeGraphIndex",
       "direction": "conservative",
       "reason": "代码图谱索引探测；失败⇒当作没有索引，走非图谱路径。"

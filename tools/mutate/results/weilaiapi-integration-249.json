@@ -1,0 +1,283 @@
+{
+  "wave": "weilaiapi-integration-249",
+  "description": "Weilai API（weilaiapi.xyz）接入：官方 OpenAI 兼容协议、模型目录与归属、设置页供应商、store:false，以及没有 CORS 头时经 Rust 流式代理的传输层。判据见 weilaiapi-provider.test.ts / weilai-transport.test.ts",
+  "runAt": "2026-12-31T04:20:38.696Z",
+  "specFingerprint": "4adf082050b51b64f1b12fb6e5d855a8b1f7b166",
+  "files": [
+    "src/core/plugin-loader/builtin-registry.ts",
+    "src/components/SettingsPanel.tsx",
+    "src/core/model-config.ts",
+    "src/core/llm/weilaiapi-catalog.ts",
+    "src/core/llm/provider.ts",
+    "src/core/provider/llm-weilaiapi-provider.ts",
+    "src/core/llm/weilai-transport.ts",
+    "src-tauri/src/lib.rs"
+  ],
+  "tests": [
+    "src/test/weilaiapi-provider.test.ts",
+    "src/test/weilai-transport.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 不注册 Codem Weilai Provider 插件",
+      "why": "provider 测试：@codem/llm-weilaiapi 必须在 builtin-registry 登记并指向 llmWeilaiapiProvider",
+      "patches": [
+        {
+          "file": "src/core/plugin-loader/builtin-registry.ts",
+          "from": "  registerBuiltinPlugin('@codem/llm-weilaiapi', { provides: ['llmWeilaiapi'], inject: ['llm'], priority: 0, hot: true }, () => llmWeilaiapiProvider)\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2629
+    },
+    {
+      "id": "MUT-2 设置页没有 Weilai API 供应商卡片",
+      "why": "provider 测试：默认供应商列表必须包含 weilaiapi 与 https://weilaiapi.xyz/v1",
+      "patches": [
+        {
+          "file": "src/components/SettingsPanel.tsx",
+          "from": "  { id: \"weilaiapi\", name: \"Weilai API\", apiKey: \"\", baseUrl: \"https://weilaiapi.xyz/v1\" },\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2665
+    },
+    {
+      "id": "MUT-3 gpt-6.3-astra 被 openai 前缀抢走",
+      "why": "provider 测试：配置了 Weilai API key 的聚合模型归属必须优先于 gpt 前缀",
+      "patches": [
+        {
+          "file": "src/core/model-config.ts",
+          "from": "if (!(p.custom || p.id === \"aicodewith\" || p.id === \"weilaiapi\")) continue;",
+          "to": "if (!(p.custom || p.id === \"aicodewith\")) continue;"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2657
+    },
+    {
+      "id": "MUT-4 官方上下文上限被改小",
+      "why": "provider 测试：gpt-6.3-astra 的官方 context 为 1050000，必须进入静态目录",
+      "patches": [
+        {
+          "file": "src/core/llm/weilaiapi-catalog.ts",
+          "from": "{ id: \"gpt-6.3-astra\", name: \"GPT-6.3 Astra\", contextWindow: 1050000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },",
+          "to": "{ id: \"gpt-6.3-astra\", name: \"GPT-6.3 Astra\", contextWindow: 128000, maxOutputTokens: 128000, efforts: BASIC_EFFORTS },"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2650
+    },
+    {
+      "id": "MUT-5 流式请求不再带 store:false",
+      "why": "provider 测试：Weilai API 请求必须带官方要求的 store:false",
+      "patches": [
+        {
+          "file": "src/core/llm/provider.ts",
+          "from": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n      ...(this.id === \"weilaiapi\" ? { store: false } : {}),\n",
+          "to": "      temperature: request.temperature ?? 0.7,\n      stream: true,\n"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2647
+    },
+    {
+      "id": "MUT-6 插件启用时没有安装 Weilai fetch shim",
+      "why": "provider 测试：没有 CORS 头的 weilaiapi.xyz 必须走 Rust 流代理，启用时安装 scoped fetch shim",
+      "patches": [
+        {
+          "file": "src/core/provider/llm-weilaiapi-provider.ts",
+          "from": "  const uninstallFetchShim = installWeilaiFetchShim()\n",
+          "to": "  const uninstallFetchShim = () => {}\n"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2628
+    },
+    {
+      "id": "MUT-7 传输层丢掉 Authorization 请求头",
+      "why": "transport 测试：Rust 代理必须收到与原始 fetch 一致的 Authorization/content-type 头",
+      "patches": [
+        {
+          "file": "src/core/llm/weilai-transport.ts",
+          "from": "  if (!headers) return out;\n",
+          "to": "  return out;\n"
+        }
+      ],
+      "tests": [
+        "src/test/weilai-transport.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2467
+    },
+    {
+      "id": "MUT-8 AbortSignal 不通知 Rust 取消在飞流",
+      "why": "transport 测试：abort 必须发 http_stream_cancel，不能让模型请求在后台继续",
+      "patches": [
+        {
+          "file": "src/core/llm/weilai-transport.ts",
+          "from": "  const onAbort = () => {\n    queue.fail(new DOMException(\"The operation was aborted.\", \"AbortError\"));\n    cancelHost();\n    cleanup();\n  };\n",
+          "to": "  const onAbort = () => {\n    queue.fail(new DOMException(\"The operation was aborted.\", \"AbortError\"));\n    cleanup();\n  };\n"
+        }
+      ],
+      "tests": [
+        "src/test/weilai-transport.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2446
+    },
+    {
+      "id": "MUT-9 fetch shim 误代理其他 HTTPS 主机",
+      "why": "transport 测试：shim 只允许 weilaiapi.xyz 及其子域，不能改其他供应商的 fetch",
+      "patches": [
+        {
+          "file": "src/core/llm/weilai-transport.ts",
+          "from": "    return url.protocol === \"https:\" && (url.hostname === \"weilaiapi.xyz\" || url.hostname.endsWith(\".weilaiapi.xyz\"));",
+          "to": "    return rawUrl.startsWith(\"https://\");"
+        }
+      ],
+      "tests": [
+        "src/test/weilai-transport.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2423
+    },
+    {
+      "id": "MUT-10 Rust 流代理命令未注册到 Tauri",
+      "why": "provider 测试：http_stream / http_stream_cancel 必须在 generate_handler 中登记",
+      "patches": [
+        {
+          "file": "src-tauri/src/lib.rs",
+          "from": "http_stream::http_stream,\nhttp_stream::http_stream_cancel,\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2646
+    },
+    {
+      "id": "MUT-11 线上目录模型不补官方名称/上下文/输出上限",
+      "why": "provider 测试：远程发现的 gpt-5.4-mini 必须用官方 GPT-5.4 Mini / 400000 / 128000 元数据",
+      "patches": [
+        {
+          "file": "src/core/provider/llm-weilaiapi-provider.ts",
+          "from": "      const meta = weilaiapiModelMetadata(model.id)\n",
+          "to": "      const meta = undefined\n"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2618
+    },
+    {
+      "id": "MUT-12 刷新模型列表后仍展示全部静态模型",
+      "why": "provider 测试：/models 成功返回后 listModels 应以本次线上清单为准",
+      "patches": [
+        {
+          "file": "src/core/provider/llm-weilaiapi-provider.ts",
+          "from": "    if (this.dynamicModels && this.dynamicModels.length > 0) return this.dynamicModels",
+          "to": "    if (false) return this.dynamicModels"
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2603
+    },
+    {
+      "id": "MUT-13 Weilai API 没配动态模型时无法成为默认模型",
+      "why": "provider 测试：唯一配置的 weilaiapi 应默认选 gpt-6.3-astra，不回退到 mimo",
+      "patches": [
+        {
+          "file": "src/core/model-config.ts",
+          "from": "      weilaiapi: WEILAIAPI_DEFAULT_MODEL,\n",
+          "to": ""
+        }
+      ],
+      "tests": [
+        "src/test/weilaiapi-provider.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2538
+    }
+  ]
+}

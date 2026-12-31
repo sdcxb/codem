@@ -111,6 +111,7 @@ const KNOWN_PLUGINS = [
     { name: '@codem/mimo-auth', version: '1.0.0', description: 'MiMo Auth Provider — MiMo 账号登录/鉴权（读取本地 auth.json，CLI 模式自动补账号）', provides: ['mimoAuth'], inject: [], keywords: ['mimo', 'auth', 'login', 'account'], category: 'provider', tags: ['provider', 'auth'], icon: '🔑', author: 'Codem Team', riskLevel: 'safe', riskDescription: '关闭后 MiMo 账号登录不可用，需改用 API Key 模式' },
     { name: '@codem/llm-mimo', version: '1.0.0', description: 'LLM MiMo Provider — MiMo 模型专用适配器，原生 API 调用', provides: ['llmMimo'], inject: ['llm'], keywords: ['llm', 'mimo', 'model'], category: 'provider', tags: ['provider', 'agent'], hot: true, icon: '🤖', author: 'Codem Team', riskLevel: 'safe', riskDescription: '关闭后 MiMo 模型不可用，切换到其他 LLM Provider' },
     { name: '@codem/llm-openai', version: '1.0.0', description: 'LLM OpenAI Provider — OpenAI 兼容模型适配器，支持 GPT/o1 等模型', provides: ['llmOpenAI'], inject: ['llm'], keywords: ['llm', 'openai', 'gpt'], category: 'provider', tags: ['provider', 'agent'], hot: true, icon: '🔮', author: 'Codem Team', riskLevel: 'safe', riskDescription: '关闭后 OpenAI 兼容模型不可用' },
+    { name: '@codem/llm-weilaiapi', version: '1.0.0', description: 'LLM Weilai API Provider — weilaiapi.xyz OpenAI 兼容模型适配器，API Key 由用户在设置页输入', provides: ['llmWeilaiapi'], inject: ['llm'], keywords: ['llm', 'weilai', 'weilaiapi', 'gpt', 'codex'], category: 'provider', tags: ['provider', 'agent'], hot: true, icon: '🌐', author: 'Codem Team', riskLevel: 'safe', riskDescription: '关闭后 Weilai API 模型不可用' },
     { name: '@codem/llm-retry', version: '1.0.0', description: 'LLM Retry Provider — LLM 调用重试策略，指数退避和错误恢复', provides: ['llmRetry'], inject: ['llm'], keywords: ['llm', 'retry', 'backoff'], category: 'provider', tags: ['provider', 'runtime'], hot: true, icon: '🔄', author: 'Codem Team', riskLevel: 'caution', riskDescription: '关闭后 LLM 调用失败不自动重试' },
     { name: '@codem/token-meter', version: '1.0.0', description: 'Token Meter Provider — Token 计量服务，使用量统计和预算控制', provides: ['tokenMeter'], inject: [], keywords: ['token', 'meter', 'usage'], category: 'provider', tags: ['provider', 'infra'], hot: true, icon: '🎯', author: 'Codem Team', riskLevel: 'safe', riskDescription: '关闭后 Token 计量不可用' },
 
@@ -333,5 +334,4 @@ export const pluginRegistryProvider: Plugin = (ctx: any) => {
   }
   return compositeDispose
 }
-
 

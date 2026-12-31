@@ -961,6 +961,7 @@
         "src/core/provider/llm-ollama-provider.ts:get",
         "src/core/provider/llm-openai-provider.ts:get",
         "src/core/provider/llm-pi-ai-provider.ts:get",
+        "src/core/provider/llm-weilaiapi-provider.ts:get",
         "src/core/provider/sdk-protocol-provider.ts:get",
         "src/core/provider/session-title-all-prompts-llm-provider.ts:get",
         "src/core/provider/session-title-llm-provider.ts:get",
@@ -978,6 +979,7 @@
         "@codem/llm-openai",
         "@codem/llm-pi-ai",
         "@codem/llm-retry",
+        "@codem/llm-weilaiapi",
         "@codem/session-title-all-prompts-llm",
         "@codem/session-title-first-prompt-llm",
         "@codem/session-title-llm",
@@ -1124,6 +1126,22 @@
       "sideEffects": [],
       "switchable": false,
       "reason": "无副作用；provide llmRetry 有 1 处消费方，保留"
+    },
+    {
+      "plugin": "@codem/llm-weilaiapi",
+      "file": "src/core/provider/llm-weilaiapi-provider.ts",
+      "provides": [
+        "llmWeilaiapi"
+      ],
+      "kind": "registration",
+      "consumers": [],
+      "injectDependents": [],
+      "marketAnchors": [],
+      "sideEffects": [
+        "llm.registerProvider"
+      ],
+      "switchable": false,
+      "reason": "有副作用：llm.registerProvider；provide-unused：llmWeilaiapi（无消费方、无 inject，可评估下线该 provide）"
     },
     {
       "plugin": "@codem/lsp",
@@ -3347,9 +3365,9 @@
   "registryDrift": [],
   "orphanMarketAnchors": [],
   "summary": {
-    "total": 199,
+    "total": 200,
     "kinds": {
-      "registration": 53,
+      "registration": 54,
       "service": 53,
       "inject-dependency": 14,
       "wrapper": 78,
@@ -4010,6 +4028,12 @@
         "plugin": "@codem/llm-pi-ai",
         "provides": [
           "llmPiAi"
+        ]
+      },
+      {
+        "plugin": "@codem/llm-weilaiapi",
+        "provides": [
+          "llmWeilaiapi"
         ]
       },
       {

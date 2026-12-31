@@ -289,6 +289,8 @@ export class OpenAICompatibleProvider implements LLMProvider {
           temperature: request.temperature ?? 0.7,
           ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}), // 未配置时不传，交给模型自身能力
           stream: false,
+          // Weilai API 官方 OpenCode 配置要求 store:false（不把请求留在服务端）。
+          ...(this.id === "weilaiapi" ? { store: false } : {}),
           // E2: Reasoning effort (OpenAI o-series / DeepSeek R1 etc.)
           /**
            * 第 184 波（G10）：**按族钳制**后才发。
@@ -406,6 +408,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       tools,
       temperature: request.temperature ?? 0.7,
       stream: true,
+      ...(this.id === "weilaiapi" ? { store: false } : {}),
       // E2: Reasoning effort (OpenAI o-series / DeepSeek R1 etc.)
       // 第 184 波（G10）：同样要**按族钳制**（流式与非流式两条路径不许有两套行为）
       ...(() => {
