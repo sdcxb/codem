@@ -2,6 +2,22 @@
 
 All notable changes to Codem will be documented in this file.
 
+## [1.18.36] - 2026-12-31
+
+### 新增与改进
+
+- 新增 **Weilai API** 模型供应商：在设置页填入自己的 Key 即可在模型选择器中使用，请求带 `store: false` 并支持工具调用、流式输出、推理等级与上下文/输出上限。
+- Weilai API 按服务商分组配置 Key：设置页提供 OpenAI、Anthropic（Claude）、DeepSeek、Kimi、智谱 GLM、MiniMax 六个独立卡片；每个 Key 只能调用所属分组的模型，可同时配置多组，按该组 `/v1/models` 刷新并合并显示。
+- 电脑操作接入 DSH **Computer Use（Next）**：新增 `cua_run_code`、`cua_get_api_reference`、`cua_reset` 三个工具，使用与 DSH 相同的 `cua` 对象和调用方式（应用/窗口选择、辅助功能树、截图、键盘鼠标操作）。
+- Computer Use 运行时随 Codem 安装包一起提供：内置 MIT 许可的 DSH CUA 代码、Windows helper 与 Node runtime，**不需要本机安装 DSH**；`cua_run_code` 仍受 Codem 电脑操作的 `/computer` 会话批准与模式门禁保护。
+- 修复 DSH 外部插件的检查更新与升级：改用 DSH profile 自带的 pnpm；本地链接、文件、workspace、git 等非 registry 依赖不再显示错误的“可升级”，升级也不会改变插件原有的停用状态。
+- 移除已下线的 **Our Free Model** 免费模型插件，并在升级启动时清理旧进程、旧扩展目录和遗留设置，不再占用界面与资源。
+
+### 修复
+
+- 修复 Weilai API 的 Anthropic Claude 分组在流式与非流式请求中被拒绝的问题：Anthropic 分组不再发送不支持的默认 `temperature`。
+- 修复 Weilai API 模型列表按旧 OpenAI 模型白名单过滤的问题：现在以当前 Key 的 `/v1/models` 为准，支持 DeepSeek/Claude 等分组，并过滤 DeepSeek 的 `search`、`fetch` 工具伪模型。
+
 ## [1.18.35] - 2026-12-25
 
 ### 新增与改进
