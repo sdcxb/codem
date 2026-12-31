@@ -1,0 +1,155 @@
+{
+  "wave": "dsh-external-pnpm-248",
+  "description": "DSH 外部插件升级：DSH profile 由 pnpm 管理（含 link: 本地依赖），Codem 必须用 DSH 运行时的 pnpm 做 view/add，不能用 npm；本地/非 registry 依赖跳过检查与升级；升级不改变停用状态。判据见 external-dsh-plugins.test.ts",
+  "runAt": "2026-12-31T03:44:29.349Z",
+  "specFingerprint": "f0792edf652055d19f2757e64fcabf3a263f9f3d",
+  "files": [
+    "src/core/plugin-market/external-dsh-plugins.ts"
+  ],
+  "tests": [
+    "src/test/external-dsh-plugins.test.ts"
+  ],
+  "restored": true,
+  "results": [
+    {
+      "id": "MUT-1 检查更新退回 npm view",
+      "why": "EXT-3：必须走 DSH 运行时里与 profile 版本匹配的 pnpm，任何操作不许退回 npm",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "  const r = await executeCommand(`${manager.prefix} view ${psQuote(name)} version --json`, profile, 30_000);",
+          "to": "  const r = await executeCommand(`npm view ${psQuote(name)} version --json`, profile, 30_000);"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2267
+    },
+    {
+      "id": "MUT-2 升级退回 npm install",
+      "why": "EXT-4：升级必须用 pnpm add，不能用不支持 link: 的 npm",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "    const r = await executeCommand(`${manager.prefix} add ${psQuote(spec)} --no-color`, profile, 180_000);",
+          "to": "    const r = await executeCommand(`npm install ${psQuote(spec)} --no-color`, profile, 180_000);"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2246
+    },
+    {
+      "id": "MUT-3 忽略 profile 指定的 pnpm 版本",
+      "why": "EXT-10：应优先选与 .modules.yaml 的 packageManager 版本匹配的 DSH 运行时 pnpm",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "    if (aMatch !== bMatch) return bMatch - aMatch;",
+          "to": "    if (false) return bMatch - aMatch;"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2234
+    },
+    {
+      "id": "MUT-4 不再跳过 link/本地依赖的更新检查",
+      "why": "EXT-7：link: 等非 registry 依赖不得送去 pnpm view，也不得产生假错误",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "    if ((p.source ?? \"registry\") !== \"registry\") {",
+          "to": "    if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2237
+    },
+    {
+      "id": "MUT-5 找不到 DSH pnpm 时退回 npm",
+      "why": "EXT-9：找不到 pnpm 必须如实报错，绝不退回 npm",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "  } catch {\n    /* fall through */\n  }\n  return null;\n}",
+          "to": "  } catch {\n    /* fall through */\n  }\n  return { prefix: \"npm\", version: \"0.0.0\", description: \"npm\" };\n}"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2230
+    },
+    {
+      "id": "MUT-6 允许对本地 link 依赖执行升级",
+      "why": "EXT-8：本地/link 依赖没有 registry 版本，升级必须直接拒绝且不跑包管理器",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "  if (source !== \"registry\") {",
+          "to": "  if (false) {"
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2257
+    },
+    {
+      "id": "MUT-7 升级时顺手启用插件",
+      "why": "EXT-11：升级不得改变停用状态；dsh-ops 本来停用时升级后仍应停用",
+      "patches": [
+        {
+          "file": "src/core/plugin-market/external-dsh-plugins.ts",
+          "from": "  const manager = await resolveDshPackageManager(profile, home);\n  if (!manager) {\n    return { ok: false, from: before, to: before, error: NO_PNPM_ERROR };\n  }\n\n  const version =",
+          "to": "  const manager = await resolveDshPackageManager(profile, home);\n  if (!manager) {\n    return { ok: false, from: before, to: before, error: NO_PNPM_ERROR };\n  }\n  setExternalPluginEnabled(name, true);\n\n  const version ="
+        }
+      ],
+      "tests": [
+        "src/test/external-dsh-plugins.test.ts"
+      ],
+      "runner": "vitest",
+      "expectedRed": true,
+      "observedRed": true,
+      "ok": true,
+      "exitCode": 1,
+      "ms": 2240
+    }
+  ]
+}

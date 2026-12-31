@@ -42,6 +42,12 @@ function renderPluginRow(
       <Badge variant={p.updateAvailable ? "warning" : "muted"}>
         {p.installedVersion ? `v${p.installedVersion}` : "未安装"}
       </Badge>
+      {p.source === "local" && (
+        <span className="dsh-ext-meta">{zh ? "本地链接（不检查更新）" : "Local link (not checked)"}</span>
+      )}
+      {p.source === "other" && (
+        <span className="dsh-ext-meta">{zh ? "非 registry 来源" : "Non-registry source"}</span>
+      )}
       {p.latestVersion && (
         <span className="dsh-ext-meta">
           {p.updateAvailable ? `→ v${p.latestVersion}` : `最新 v${p.latestVersion}`}
@@ -185,8 +191,8 @@ export function DshExternalPluginsCard({
       </div>
       <p className="dsh-ext-note">
         {zh
-          ? "这些是 DSH profile 里 npm 安装的独立插件。Codem 只管理版本与停用状态，不把它们的代码注入 Codem 运行时。"
-          : "These are npm plugins installed in the DSH profile. Codem manages version/disabled state only; their code is not injected into the Codem runtime."}
+          ? "这些是 DSH profile 里由 pnpm 安装的独立插件。Codem 只管理版本与停用状态，不把它们的代码注入 Codem 运行时。"
+          : "These are pnpm-managed plugins installed in the DSH profile. Codem manages version/disabled state only; their code is not injected into the Codem runtime."}
       </p>
       {error && (
         <div className="dsh-ext-error">
