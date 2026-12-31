@@ -1,6 +1,6 @@
 # AGENTS.md —— 快速操作规程（**当前文档集：`docs/project-guide/README.md`**）
 
-> 基线：1.18.37 ｜ 2026-12-31，Windows构建与本地签名校验已完成；远端Release状态见 `docs/project-guide/09-CURRENT-STATE.md`。
+> 基线：1.18.37 ｜ 2026-12-31，已在GitHub发布为Latest，9项asset校验通过。
 
 > ★★ **2026-10-26 起，先读 `docs/project-guide/00-AGENT-HANDBOOK.md`** ✓ —— 这是给任何 AI / Agent 平台的接手手册（开工清单 / 硬规则 / 基线 / 坑 / 任务路由）。
 > 旧总览 `docs/PROJECT-GUIDE.md` 保留为历史（823 KB，正文状态停在 1.16.305）；当前版本 **1.18.37**。

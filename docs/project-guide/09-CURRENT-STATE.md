@@ -13,12 +13,13 @@
 | 项 | 当前事实 | 证据 |
 |---|---|---|
 | 源码版本 | 1.18.37 | package、Tauri配置和Cargo清单 |
-| 审计起点 | `master`，`59de3f3c` | 2026-12-31的 `git log -1` |
+| 审计起点 | `master`，`59de3f3c` | v1.18.36 |
+| 发布提交 | `0ddd71d53b4404fa93fcf128a75591d891c48f38` | v1.18.37 已公开，发布时核实为 GitHub Latest |
 | 发布入口 | [Codem v1.18.37](https://github.com/sdcxb/codem/releases/tag/v1.18.37) | `gh release view v1.18.37 --json assets,isDraft,isPrerelease` |
 | 发布资产 | Windows x64 安装包及更新签名、更新清单、市场索引及签名、Android 1.1.0 build 11837 两个 ABI 的预览包 | `node tools/release/verify-update-manifest.mjs --remote` 校验 Windows 更新链路，其他资产逐项比较摘要 |
 | Node / npm / rustc | 24.19.0 / 11.17.0 / 1.97.1 | 本轮命令实测 |
 
-源码修复和安装版是否一致，需要构建身份和运行证据确认。当前发布历史与本轮测试分别记录。
+发布时已核对 9 项资产的大小和 SHA-256，Windows 更新清单远端检查 7 项通过。发布后的 `market-sign` 工作流成功，市场签名文件摘要随后发生变化；重新下载的线上签名已用仓库公钥对同一份索引验证通过。未做 Windows 整包隔离数据 GUI 回归或 Android arm64 真机验收。
 
 ## 2. 当前功能与架构
 
