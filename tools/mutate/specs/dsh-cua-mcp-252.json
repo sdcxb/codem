@@ -1,14 +1,14 @@
 {
-  "description": "把 DSH Computer Use（Next）原样接入 Codem：自动发现 DSH NEXT 安装、注册并连接内置 dsh-cua MCP（cua_get_api_reference / cua_run_code / cua_reset），同步为同名可调用工具并复用 computer-use 审批闸门；MCP stdio tools/call 支持 600s 超时。判据见 dsh-cua-integration.test.ts",
+  "description": "把 DSH Computer Use（Next）原样接入 Codem：复用随 Tauri resources 打包的 MIT DSH CUA 代码、Windows helper 与 Node runtime，由 dsh_cua_mcp_info 返回启动配置并连接内置 dsh-cua MCP（cua_get_api_reference / cua_run_code / cua_reset），同步为同名可调用工具并复用 computer-use 审批闸门；MCP stdio tools/call 支持 600s 超时。判据见 dsh-cua-integration.test.ts",
   "mutations": [
     {
       "id": "MUT-1 DSH CUA MCP 启动参数丢掉 --profile cua-mcp",
-      "why": "配置判据：必须用 DSH 自带 cua-mcp stdio profile；只启动 Electron Node 不带参数会变成别的模式",
+      "why": "配置判据：必须保留随包 dsh bin + --profile cua-mcp 的完整参数，不能只带 bin 启动",
       "patches": [
         {
           "file": "src/core/mcp/dsh-cua.ts",
-          "from": "    args: [bin, \"--profile\", \"cua-mcp\"],",
-          "to": "    args: [bin],"
+          "from": "    args: [...(launch.args ?? [])],",
+          "to": "    args: launch.args?.slice(0, 1) ?? [],"
         }
       ],
       "tests": ["src/test/dsh-cua-integration.test.ts"],
@@ -16,7 +16,7 @@
     },
     {
       "id": "MUT-2 探测到 DSH 后不注册 MCP 配置",
-      "why": "自动连接判据：找到安装后必须先 upsertServer dsh-cua，再 connect；不注册则用户侧永远没有工具",
+      "why": "自动连接判据：解析到随包启动描述后必须先 upsertServer dsh-cua，再 connect；不注册则用户侧永远没有工具",
       "patches": [
         {
           "file": "src/core/mcp/dsh-cua.ts",

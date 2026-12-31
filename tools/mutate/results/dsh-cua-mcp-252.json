@@ -1,8 +1,8 @@
 {
   "wave": "dsh-cua-mcp-252",
-  "description": "把 DSH Computer Use（Next）原样接入 Codem：自动发现 DSH NEXT 安装、注册并连接内置 dsh-cua MCP（cua_get_api_reference / cua_run_code / cua_reset），同步为同名可调用工具并复用 computer-use 审批闸门；MCP stdio tools/call 支持 600s 超时。判据见 dsh-cua-integration.test.ts",
-  "runAt": "2026-12-31T06:10:23.988Z",
-  "specFingerprint": "d5c0b4294e5aca121b1550c55e4ac1ade8d6122e",
+  "description": "把 DSH Computer Use（Next）原样接入 Codem：复用随 Tauri resources 打包的 MIT DSH CUA 代码、Windows helper 与 Node runtime，由 dsh_cua_mcp_info 返回启动配置并连接内置 dsh-cua MCP（cua_get_api_reference / cua_run_code / cua_reset），同步为同名可调用工具并复用 computer-use 审批闸门；MCP stdio tools/call 支持 600s 超时。判据见 dsh-cua-integration.test.ts",
+  "runAt": "2026-12-31T06:46:23.056Z",
+  "specFingerprint": "70f2ff229af5fb4b708efaa17d77342aab8fac28",
   "files": [
     "src/core/mcp/dsh-cua.ts",
     "src/core/llm/tools/dsh-cua-tool.ts",
@@ -15,12 +15,12 @@
   "results": [
     {
       "id": "MUT-1 DSH CUA MCP 启动参数丢掉 --profile cua-mcp",
-      "why": "配置判据：必须用 DSH 自带 cua-mcp stdio profile；只启动 Electron Node 不带参数会变成别的模式",
+      "why": "配置判据：必须保留随包 dsh bin + --profile cua-mcp 的完整参数，不能只带 bin 启动",
       "patches": [
         {
           "file": "src/core/mcp/dsh-cua.ts",
-          "from": "    args: [bin, \"--profile\", \"cua-mcp\"],",
-          "to": "    args: [bin],"
+          "from": "    args: [...(launch.args ?? [])],",
+          "to": "    args: launch.args?.slice(0, 1) ?? [],"
         }
       ],
       "tests": [
@@ -31,11 +31,11 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2497
+      "ms": 2563
     },
     {
       "id": "MUT-2 探测到 DSH 后不注册 MCP 配置",
-      "why": "自动连接判据：找到安装后必须先 upsertServer dsh-cua，再 connect；不注册则用户侧永远没有工具",
+      "why": "自动连接判据：解析到随包启动描述后必须先 upsertServer dsh-cua，再 connect；不注册则用户侧永远没有工具",
       "patches": [
         {
           "file": "src/core/mcp/dsh-cua.ts",
@@ -51,7 +51,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2439
+      "ms": 2551
     },
     {
       "id": "MUT-3 MCP 的 cua_* 工具从未注册为可调用 ToolDef",
@@ -71,7 +71,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2435
+      "ms": 2544
     },
     {
       "id": "MUT-4 MCP 断连/插件禁用后不清理 cua_* 工具",
@@ -91,7 +91,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2442
+      "ms": 2529
     },
     {
       "id": "MUT-5 cua_run_code 绕过 computer-use 审批闸门",
@@ -111,7 +111,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2478
+      "ms": 2496
     },
     {
       "id": "MUT-6 stdio tools/call 不再传 timeoutMs（回退 30s）",
@@ -131,7 +131,7 @@
       "observedRed": true,
       "ok": true,
       "exitCode": 1,
-      "ms": 2426
+      "ms": 2510
     }
   ]
 }

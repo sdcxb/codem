@@ -1,0 +1,218 @@
+import { randomUUID } from "node:crypto";
+import { Service } from "@deepseek-ai/cordis";
+import z from "@deepseek-ai/schemastery";
+import { z as z$1 } from "zod";
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { scopeTarget } from "@deepseek-ai/dsh-scope";
+import { brandString } from "@deepseek-ai/dsh-brand";
+//#region lib/types/types.js
+/**
+* Wire-safe approval identifiers and outcome vocabulary, free of
+* cordis/service imports so browser type chains can
+* consume them without loading this package's Context augmentation.
+* @module @deepseek-ai/dsh-user-approval/types
+*/
+/**
+* Brand a string as an {@link ApprovalRequestId}.
+* @param id - the raw id string to brand.
+* @returns the same string carrying the brand.
+*/
+function ApprovalRequestId(id) {
+	return id;
+}
+//#endregion
+//#region lib/types/index.js
+/**
+* Service Definition for the approval capability seam, covering requests, cancellation, audit, and per-session policy. Missing
+* answerers fail closed; grants apply only to the requested action.
+* @module @deepseek-ai/dsh-user-approval
+*/
+/** Every {@link ApprovalOutcome}, for runtime normalization of answerer returns. */
+const OUTCOMES = [
+	"allowed-once",
+	"rejected",
+	"cancelled",
+	"unavailable"
+];
+/** Every {@link ApprovalPolicy}, for option advertisement and runtime validation of untrusted policy strings. */
+const APPROVAL_POLICIES = ["ask", "never"];
+/** Model-facing statement for the deterministic `'never'` policy. */
+const NEVER_SENTENCE = "Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`).";
+/** Model-facing statement for an interactive policy that may still fail closed. */
+const ASK_SENTENCE = "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed.";
+/** Model-facing policy names in switch notices; a bare `never` reads as "approval is never granted". */
+const POLICY_NOTICE_NAMES = {
+	ask: "ask the user for approval",
+	never: "never ask the user for approval"
+};
+const approvalStateDefinition = {
+	key: "approvalState",
+	stateVersion: 1,
+	stateSchema: z$1.object({
+		policy: z$1.enum(["ask", "never"]).nullable(),
+		turnOpen: z$1.boolean()
+	}),
+	init: () => ({
+		policy: null,
+		turnOpen: false
+	}),
+	apply(state, event) {
+		switch (event.type) {
+			case "approval/policy": return state.policy === event.data.policy ? state : {
+				...state,
+				policy: event.data.policy
+			};
+			case "turn/start": return state.turnOpen ? state : {
+				...state,
+				turnOpen: true
+			};
+			case "turn/end": return state.turnOpen ? {
+				...state,
+				turnOpen: false
+			} : state;
+			default: return state;
+		}
+	}
+};
+/**
+* Append the sole durable representation of a session policy override. Invalid
+* values throw before the log changes; projected state follows the committed record.
+* @param session - the session the override belongs to.
+* @param policy - the policy in effect until the next switch.
+*/
+function setApprovalPolicy(session, policy) {
+	if (!APPROVAL_POLICIES.includes(policy)) throw new TypeError("approval policy must be one of \"ask\" or \"never\"");
+	session.append("approval/policy", { policy });
+}
+/**
+* Approval service that applies session policy before answerers and logs every
+* ask/outcome pair to the requesting session. It exposes deterministic policy
+* changes to the model through the runtime-context snapshot and switch notices.
+*/
+var ApprovalService = class extends Service {
+	config;
+	static inject = ["sessionProjections"];
+	static Config = z.object({ policy: z.union(["ask", "never"]).default("ask") });
+	approvalProjectionHandle;
+	constructor(ctx, config) {
+		super(ctx, "approval");
+		this.config = config;
+	}
+	async [Service.init]() {
+		this.approvalProjectionHandle = await this.ctx.sessionProjections.register(approvalStateDefinition);
+		if (this.ctx.fiber.uid === null) return;
+		const effective = (agent) => this.effectivePolicy(agent.session);
+		await this.ctx.inject(["systemPrompt"], (scope) => {
+			scope.systemPrompt.context({
+				name: "approval:policy",
+				order: scope.systemPrompt.getContextOrder("APPROVAL_POLICY"),
+				text: (context) => {
+					const agent = context.agent;
+					if (agent === void 0) return "";
+					return effective(agent) === "never" ? NEVER_SENTENCE : ASK_SENTENCE;
+				}
+			});
+		});
+	}
+	/**
+	* Switch one live agent's policy and queue the transition for its next model
+	* step. Session initialization uses {@link setApprovalPolicy} directly
+	* because there is no previously visible policy to change.
+	* @param agent - the live agent whose policy is changing.
+	* @param policy - the new effective policy.
+	*/
+	setPolicy(agent, policy) {
+		const previous = this.effectivePolicy(agent.session);
+		if (previous === policy) return;
+		setApprovalPolicy(agent.session, policy);
+		agent.inject(createUserMessage({
+			content: [{
+				type: "text",
+				text: `The user changed the approval policy from "${POLICY_NOTICE_NAMES[previous]}" to "${POLICY_NOTICE_NAMES[policy]}".`
+			}],
+			source: { kind: "user-approval" }
+		}));
+	}
+	/**
+	* Ask the composed answerers to decide one readonly same-process request.
+	* The service borrows the request, agent, session, and live signal directly.
+	* The request requires an open turn because the audit pair must be enclosed
+	* by the durable log's commit/replay boundary; an idle ask rejects before
+	* appending anything. The answerer phase always produces an outcome: an
+	* aborted signal yields `'cancelled'`, a missing or throwing answerer yields
+	* `'unavailable'` (fail closed), and a rogue non-vocabulary return value is
+	* normalized to `'unavailable'`. A failure that prevents either audit append
+	* from committing still rejects because returning an unlogged decision would
+	* violate the pair. Session contains post-commit observer failures, so an
+	* authoritative append cannot reject the request or suppress its matching
+	* audit event.
+	* @param req - the pending decision (agent, tool identity, reason, signal).
+	* @returns the closed outcome; `'allowed-once'` is the only grant.
+	* @throws when no turn is open or either audit event fails before the session
+	*   append commit point.
+	*/
+	async request(req) {
+		const session = req.agent.session;
+		if (!this.approvalStateOf(session).turnOpen) throw new Error("approval.request() outside an open turn: the approval/asked + approval/decided audit pair must be turn-enclosed (a bare event between turns is crash-tail garbage on reload). Ask from inside the turn that needs the decision.");
+		const id = brandString(randomUUID());
+		session.append("approval/asked", {
+			id,
+			toolName: req.toolName,
+			...req.callId !== void 0 ? { callId: req.callId } : {},
+			...req.reason !== void 0 ? { reason: req.reason } : {}
+		});
+		const outcome = await this.decide(req, session);
+		session.append("approval/decided", {
+			id,
+			outcome
+		});
+		return outcome;
+	}
+	/**
+	* The session's effective policy: its projected override, else the
+	* configured default (the schema already defaulted an omitted policy to
+	* `'ask'`; the `??` only narrows the optional-input TYPE).
+	* @param session - the exact accepted session whose policy applies.
+	* @returns the policy every ask for this session resolves under right now.
+	*/
+	effectivePolicy(session) {
+		return this.overrideOf(session) ?? this.config.policy ?? "ask";
+	}
+	/**
+	* Read the session override without applying the configured default.
+	* @param session - session whose log supplies the override.
+	* @returns the last logged policy, or `undefined` without one.
+	*/
+	overrideOf(session) {
+		return this.approvalStateOf(session).policy ?? void 0;
+	}
+	approvalStateOf(session) {
+		return this.approvalProjectionHandle.stateOf(session);
+	}
+	/**
+	* Dispatch the waterfall, contained and raced against the request signal.
+	* @param req - the borrowed public request.
+	* @param session - the request agent's session used for policy lookup.
+	* @returns the normalized closed outcome.
+	*/
+	async decide(req, session) {
+		const signal = req.signal;
+		if (signal?.aborted) return "cancelled";
+		if (this.effectivePolicy(session) === "never") return "rejected";
+		const answer = Promise.resolve().then(() => this.ctx.waterfall(scopeTarget(req.agent, req.agent), "approval/request", req, () => Promise.resolve("unavailable"))).then((outcome) => OUTCOMES.includes(outcome) ? outcome : "unavailable", () => "unavailable");
+		if (signal === void 0) return answer;
+		return await new Promise((resolve) => {
+			const onAbort = () => {
+				signal.removeEventListener("abort", onAbort);
+				resolve("cancelled");
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			answer.then((outcome) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(outcome);
+			});
+		});
+	}
+};
+//#endregion
+export { APPROVAL_POLICIES, ApprovalRequestId, ApprovalService, ApprovalService as default, setApprovalPolicy };

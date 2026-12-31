@@ -1,0 +1,64 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/sandbox/sandbox-local/README.md
+/:
+  en: f172767891b86bf4
+  zh: e66e1cc8c96cc259
+/deepseek-ai-dsh-sandbox-local:
+  en: 2331db3e4dfa8f89
+  zh: 0182771f7e1b1cd4
+/deepseek-ai-dsh-sandbox-local/summary:
+  en: e8341fe6e38c08f6
+  zh: e38d6ff18fd2b701
+/deepseek-ai-dsh-sandbox-local/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-sandbox-local/use-this-package:
+  en: 3759ad594d0a27fb
+  zh: 722010d952b9f87f
+/deepseek-ai-dsh-sandbox-local/use-this-package/when-to-choose-it:
+  en: 722ad601000b13c7
+  zh: d2723f3743fe160b
+/deepseek-ai-dsh-sandbox-local/use-this-package/minimal-configuration:
+  en: 5d5ac6aaea69b3db
+  zh: 8049d91463b6347d
+/deepseek-ai-dsh-sandbox-local/use-this-package/confined-execution-and-enforcement:
+  en: 01ce6bf628fb869f
+  zh: f5c014e68b41854f
+/deepseek-ai-dsh-sandbox-local/use-this-package/failures-and-recovery:
+  en: 3859a87c6122a1bf
+  zh: 55d7be15527f0347
+/deepseek-ai-dsh-sandbox-local/understand-the-implementation:
+  en: 15db6ec303151ccc
+  zh: 91f62c1f64192f92
+/deepseek-ai-dsh-sandbox-local/understand-the-implementation/runner-selection:
+  en: f0c44248c2ca6acc
+  zh: 554e9f706671d222
+/deepseek-ai-dsh-sandbox-local/understand-the-implementation/platform-profiles:
+  en: d1bd411cbdfad76f
+  zh: 7248f04671978d78
+/deepseek-ai-dsh-sandbox-local/understand-the-implementation/denial-and-runner-failure-dialects:
+  en: da452073b01260e5
+  zh: a0c9164ad3766aac
+/deepseek-ai-dsh-sandbox-local/understand-the-implementation/source-map:
+  en: bc9e899e5ff9f6e6
+  zh: ef7efedbec131cb9
+/deepseek-ai-dsh-sandbox-local/further-exploration:
+  en: 4edfcf3b49882ff3
+  zh: d4747f7012d93706
+/deepseek-ai-dsh-sandbox-local/model-experience:
+  en: 40d918676086c7fe
+  zh: d36023a60b28fd58
+/deepseek-ai-dsh-sandbox-local/model-experience/kv-cache-effect:
+  en: e290ccc9b3c92c08
+  zh: 469589ac12cdadab
+/deepseek-ai-dsh-sandbox-local/known-limitations-and-deferred-work:
+  en: c4fd6fc8acb85d78
+  zh: a0c552115e072418
+/deepseek-ai-dsh-sandbox-local/known-limitations-and-deferred-work/dev-note:
+  en: 620ffac670e74f75
+  zh: 34ec391f8636389f
+/deepseek-ai-dsh-sandbox-local/known-limitations-and-deferred-work/dev-note/future-environment-coherent-groups:
+  en: 30806aba33067e06
+  zh: 5c417e89d32a8eac

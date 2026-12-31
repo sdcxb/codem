@@ -1,0 +1,94 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/core/tools/README.md
+/:
+  en: 3b12a77945c0d1e9
+  zh: e9af32047e4f658b
+/deepseek-ai-dsh-tools:
+  en: bb2af1250bfefe4b
+  zh: 893e3ab2e563a8a5
+/deepseek-ai-dsh-tools/summary:
+  en: 2c4896f9323d5bbc
+  zh: 72f10818fbc52c6d
+/deepseek-ai-dsh-tools/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-tools/use-this-package:
+  en: 042e90cfd6014572
+  zh: 5f430cf031629b7e
+/deepseek-ai-dsh-tools/use-this-package/register-a-tool:
+  en: 8f6ea1224a56ab27
+  zh: 93de986dd392c2e9
+/deepseek-ai-dsh-tools/use-this-package/compose-registries:
+  en: cb0a2829938a5bb5
+  zh: 5f0906604525040f
+/deepseek-ai-dsh-tools/use-this-package/offer-tools-to-individual-agents:
+  en: 01c0298c034009a5
+  zh: 106c1d20d4312177
+/deepseek-ai-dsh-tools/use-this-package/restrict-tools-per-agent:
+  en: 90fbb9e40d131f3f
+  zh: ea492758b97874b5
+/deepseek-ai-dsh-tools/use-this-package/enforce-policy-on-calls:
+  en: cbfe8317565ac62d
+  zh: 1e71c66941e50881
+/deepseek-ai-dsh-tools/use-this-package/run-tools-on-execution-hosts:
+  en: 76dcad073d6ac455
+  zh: 74af2647f4794b98
+/deepseek-ai-dsh-tools/use-this-package/host-presentation-descriptors:
+  en: 07869d7d5c998b29
+  zh: 037e59193b2c63c9
+/deepseek-ai-dsh-tools/understand-the-implementation:
+  en: ce7e776e9d516bdb
+  zh: 59d2751743db7795
+/deepseek-ai-dsh-tools/understand-the-implementation/design-concept:
+  en: 0ded145ec0ea6ecd
+  zh: 5645a1a384d460ab
+/deepseek-ai-dsh-tools/understand-the-implementation/source-map:
+  en: c84248c82891c490
+  zh: c354880f522f9f3d
+/deepseek-ai-dsh-tools/understand-the-implementation/execution-and-cancellation:
+  en: 8933eb4cef11327c
+  zh: ce90fd731d32bbb6
+/deepseek-ai-dsh-tools/understand-the-implementation/ptc-mode:
+  en: 91db4ed08e6a08f9
+  zh: dc491eb5262a4fb8
+/deepseek-ai-dsh-tools/understand-the-implementation/extension-points:
+  en: 55b9c04939a49b6c
+  zh: 10541c35cd4d7e5d
+/deepseek-ai-dsh-tools/further-exploration:
+  en: a8d0c0a16112cbfe
+  zh: 2241f091661b48a9
+/deepseek-ai-dsh-tools/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-tools/model-experience/normal-tool-schemas:
+  en: 483b01d9bb2cb49a
+  zh: 1d95095e76fb0996
+/deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/what-the-model-sees:
+  en: 2a65cc383bc35c77
+  zh: 85c4ce749a010474
+/deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/token-effect:
+  en: d594b71ff5e4cc87
+  zh: dcec1ea0dd2a0fa6
+/deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/kv-cache-effect:
+  en: 7c5e75964e020b2c
+  zh: d50d0402d15232d9
+/deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results:
+  en: a8503137ad03720c
+  zh: 611a2dadf7c0c706
+/deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results/what-the-model-sees:
+  en: 7c568da5a45e99ab
+  zh: 7e78f04448fc5450
+/deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results/token-effect:
+  en: 8fe3f024f364ed9f
+  zh: 89c1d5d24c5f950b
+/deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results/kv-cache-effect:
+  en: 2fbf2175168e8244
+  zh: ad59a120b54a0996
+/deepseek-ai-dsh-tools/known-limitations-and-deferred-work:
+  en: 1b4f7507610e548a
+  zh: bc2589abc700fc01
+/deepseek-ai-dsh-tools/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

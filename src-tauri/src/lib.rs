@@ -1494,6 +1494,66 @@ async fn get_app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
     Ok(dir_str)
 }
 
+#[derive(Serialize)]
+struct DshCuaMcpInfo {
+    command: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    timeout: u64,
+}
+
+/// Locate Codem's bundled DSH CUA runtime (MIT-licensed DSH packages + Node).
+/// The runtime lives under Tauri resources; no user-installed DSH is expected.
+#[tauri::command]
+fn dsh_cua_mcp_info(app: tauri::AppHandle) -> Option<DshCuaMcpInfo> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(res) = app.path().resource_dir() {
+        candidates.push(res.join("resources").join("dsh-cua"));
+        candidates.push(res.join("dsh-cua"));
+    }
+    // Dev runs (cargo/vite) execute from target/debug; resources are not staged there.
+    if cfg!(debug_assertions) {
+        candidates.push(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join("dsh-cua"),
+        );
+    }
+    let base = candidates.into_iter().find(|dir| {
+        let node = dir.join("node.exe");
+        let bin = dir
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        node.is_file() && bin.is_file()
+    })?;
+    let home = app_data_dir_path(&app).ok()?.join("dsh-cua-home");
+    let workspace = app_data_dir_path(&app).ok()?.join("dsh-cua-workspace");
+    std::fs::create_dir_all(&home).ok()?;
+    std::fs::create_dir_all(&workspace).ok()?;
+    let mut env = HashMap::new();
+    env.insert("DSH_HOME".into(), home.to_string_lossy().to_string());
+    env.insert("DSH_CUA_CONSENT".into(), "allow".into());
+    env.insert("DSH_CUA_WORKSPACE".into(), workspace.to_string_lossy().to_string());
+    let node = base.join("node.exe").to_string_lossy().to_string();
+    let bin = base
+        .join("node_modules")
+        .join("@deepseek-ai")
+        .join("dsh")
+        .join("lib")
+        .join("bin.js")
+        .to_string_lossy()
+        .to_string();
+    Some(DshCuaMcpInfo {
+        command: node,
+        args: vec![bin, "--profile".into(), "cua-mcp".into()],
+        env,
+        timeout: 600_000,
+    })
+}
+
 #[tauri::command]
 async fn get_default_cwd(app: tauri::AppHandle) -> Result<String, String> {
     // Return app data dir + "workspace" as the default working directory.
@@ -5059,6 +5119,7 @@ path_exists,
             documents::documents_ocr_mark_failed,
             mcp_stdio_request,
             mcp_stdio_disconnect,
+            dsh_cua_mcp_info,
             glob_search,
             get_app_data_dir,
             get_default_cwd,

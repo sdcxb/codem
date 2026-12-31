@@ -1,0 +1,64 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/ptc-runtime/ptc-runtime-node/README.md
+/:
+  en: 66cfe944c731a54f
+  zh: 30b9e7f852723301
+/deepseek-ai-dsh-ptc-runtime-node:
+  en: 7e1a8657a212c70b
+  zh: afb7a8c6a3afd718
+/deepseek-ai-dsh-ptc-runtime-node/summary:
+  en: e3350a3c7cde1663
+  zh: 2850eec5715e6f80
+/deepseek-ai-dsh-ptc-runtime-node/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 725b47765ee8f30b
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package:
+  en: bcf2259d73b03b1c
+  zh: a91f2350dbe6bee9
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package/configuration:
+  en: 212dfe6b56c9dff6
+  zh: 5da8c7344d701a48
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package/execution-and-results:
+  en: e4c2a44c600693e9
+  zh: d4690975a3f95b14
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package/in-memory-modes:
+  en: acb48201d6d9ac83
+  zh: e70c299a51ab8d28
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package/deadlines-and-cancellation:
+  en: b8c6906b0513453a
+  zh: 41f40a63cf1ae9b9
+/deepseek-ai-dsh-ptc-runtime-node/use-this-package/failures:
+  en: e1bd21b71247a198
+  zh: f479995b244c6715
+/deepseek-ai-dsh-ptc-runtime-node/understand-the-implementation:
+  en: 179d5b6d03964253
+  zh: b674b3531a5f9c3a
+/deepseek-ai-dsh-ptc-runtime-node/understand-the-implementation/launch-and-control:
+  en: 5c93014a885ed89e
+  zh: 21daedcd9de8cd7f
+/deepseek-ai-dsh-ptc-runtime-node/understand-the-implementation/source-and-built-bootstraps:
+  en: cc2491a6f2fd2d22
+  zh: 2eb456563fb83c95
+/deepseek-ai-dsh-ptc-runtime-node/understand-the-implementation/runner-import-handling:
+  en: ccde763016c0e039
+  zh: fd881e88391a9d90
+/deepseek-ai-dsh-ptc-runtime-node/understand-the-implementation/source-map:
+  en: 287412993ada4d41
+  zh: bb5ee33f715f32e5
+/deepseek-ai-dsh-ptc-runtime-node/further-exploration:
+  en: 0a06768617d335c3
+  zh: f7bd296cc71e4255
+/deepseek-ai-dsh-ptc-runtime-node/model-experience:
+  en: 73034e8e6251b896
+  zh: 6fef6fb21ef0efc9
+/deepseek-ai-dsh-ptc-runtime-node/model-experience/kv-cache-effect:
+  en: 40294c1c31b74824
+  zh: d91e7b78c0619c7e
+/deepseek-ai-dsh-ptc-runtime-node/known-limitations-and-deferred-work:
+  en: d3063dffa37bdccf
+  zh: 65b98313a82f2db8
+/deepseek-ai-dsh-ptc-runtime-node/known-limitations-and-deferred-work/dev-note:
+  en: c79dc46f0365fa7f
+  zh: 82c5818aee6d783d

@@ -1,9 +1,10 @@
 /**
- * DSH Computer Use (Next) → Codem MCP 接入判据。
- * 不要求本机真的安装 DSH：探测/连接用注入替身；工具同步用内存 ToolRegistry 替身。
+ * DSH Computer Use (Next) → Codem 的随包 MCP 接入判据。
+ * 不依赖用户安装 DSH：启动描述由 injected launch 模拟，真实资源位于
+ * src-tauri/resources/dsh-cua（随 Tauri 打包）。
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import {
   DSH_CUA_SERVER_NAME,
   __resetDshCuaMcpStateForTests,
@@ -14,39 +15,44 @@ import {
 import { createDshCuaTool, syncDshCuaTools } from "../core/llm/tools/dsh-cua-tool";
 import { setComputerPluginEnabled } from "../core/computer-use/computer-use";
 
-const exe = "C:\\Program Files\\DSH NEXT\\DSH NEXT.exe";
-const bin = "C:\\Program Files\\DSH NEXT\\resources\\app.asar\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js";
+const launch = {
+  command: "C:\\Codem\\resources\\dsh-cua\\node.exe",
+  args: ["C:\\Codem\\resources\\dsh-cua\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js", "--profile", "cua-mcp"],
+  env: { DSH_HOME: "C:\\Codem\\data\\dsh-cua-home", DSH_CUA_CONSENT: "allow", DSH_CUA_WORKSPACE: "C:\\Codem\\data" },
+  timeout: 600_000,
+};
 
 afterEach(() => {
   __resetDshCuaMcpStateForTests();
   setComputerPluginEnabled(true);
 });
 
-describe("DSH CUA MCP 配置与自动连接", () => {
-  it("从 DSH NEXT 安装生成与 DSH 相同的 cua-mcp stdio 命令", () => {
-    expect(buildDshCuaServerConfig(exe)).toEqual({
+describe("随包 DSH CUA MCP 配置与自动连接", () => {
+  it("由随包启动描述生成 cua-mcp stdio 配置；不需要本机 DSH 安装", () => {
+    expect(buildDshCuaServerConfig(launch)).toEqual({
       name: DSH_CUA_SERVER_NAME,
       transport: "stdio",
-      command: exe,
-      args: [bin, "--profile", "cua-mcp"],
-      env: { ELECTRON_RUN_AS_NODE: "1", DSH_CUA_CONSENT: "allow" },
+      command: launch.command,
+      args: launch.args,
+      env: launch.env,
       timeout: 600_000,
       autoReconnect: false,
     });
-    expect(buildDshCuaServerConfig("C:\\Windows\\System32\\notepad.exe")).toBeNull();
-    expect(buildDshCuaServerConfig("")).toBeNull();
+    const dshCuaSrc = readFileSync("src/core/mcp/dsh-cua.ts", "utf8");
+    expect(dshCuaSrc).not.toContain("DSH NEXT.exe");
+    expect(dshCuaSrc).not.toContain("path_exists");
+    expect(dshCuaSrc).toContain('invoke("dsh_cua_mcp_info")');
+    expect(readFileSync("src-tauri/src/lib.rs", "utf8")).toContain("fn dsh_cua_mcp_info");
+    expect(readFileSync("src-tauri/tauri.conf.json", "utf8")).toContain("resources/dsh-cua/**/*");
+    expect(existsSync("src-tauri/resources/dsh-cua/node.exe")).toBe(true);
+    expect(existsSync("src-tauri/resources/dsh-cua/node_modules/@deepseek-ai/dsh/lib/bin.js")).toBe(true);
+    expect(existsSync("src-tauri/resources/dsh-cua/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/win-x64/dsh-cua-windows.exe")).toBe(true);
   });
 
-  it("按候选顺序探测安装；找到存在的一把才连接", async () => {
-    const checked: string[] = [];
-    const config = await resolveDshCuaServerConfig({
-      candidates: ["C:\\missing\\DSH NEXT.exe", exe, "C:\\other\\DSH NEXT.exe"],
-      pathExists: async (candidate) => { checked.push(candidate); return candidate === exe; },
-    });
-    expect(config?.command).toBe(exe);
-    expect(config?.args).toEqual([bin, "--profile", "cua-mcp"]);
-    expect(checked).toEqual(["C:\\missing\\DSH NEXT.exe", exe]);
-    expect(await resolveDshCuaServerConfig({ candidates: [exe], pathExists: async () => false })).toBeNull();
+  it("从 Tauri 启动描述解析 MCP 配置；没有启动描述时返回 null", async () => {
+    expect(await resolveDshCuaServerConfig({ launch: async () => launch })).toMatchObject({ command: launch.command, args: launch.args });
+    expect(await resolveDshCuaServerConfig({ launch: async () => null })).toBeNull();
+    expect(await resolveDshCuaServerConfig({ launch: async () => { throw new Error("no resources"); } })).toBeNull();
   });
 
   it("首次提示时自动注册 dsh-cua 并连接，之后不重复拉起", async () => {
@@ -59,24 +65,22 @@ describe("DSH CUA MCP 配置与自动连接", () => {
       connect: async (config: any) => { calls.push(`connect:${config.name}`); connected = true; return { name: config.name, connected: true, tools: [] }; },
       getClient: () => ({ getStatus: (name: string) => connected && configs.some((c) => c.name === name) ? { status: "connected" } : undefined }),
     };
-    const options = { candidates: [exe], pathExists: async (candidate: string) => candidate === exe };
-    expect(await ensureDshCuaMcp(registry, options)).toBe(true);
+    expect(await ensureDshCuaMcp(registry, { launch: async () => launch })).toBe(true);
     expect(calls).toEqual(["upsert:dsh-cua", "connect:dsh-cua"]);
     expect(configs[0].args[1]).toBe("--profile");
-    expect(await ensureDshCuaMcp(registry, options)).toBe(true);
+    expect(await ensureDshCuaMcp(registry, { launch: async () => launch })).toBe(true);
     expect(calls).toEqual(["upsert:dsh-cua", "connect:dsh-cua"]);
   });
 
-  it("没有 DSH 安装时安静跳过，不写 MCP 配置", async () => {
+  it("无随包启动信息时安静跳过，不写 MCP 配置", async () => {
     const registry: any = {
       getConfigs: () => [],
-      upsertServer: () => { throw new Error("must not write when no DSH found"); },
-      connect: () => { throw new Error("must not connect when no DSH found"); },
+      upsertServer: () => { throw new Error("must not write without bundled runtime"); },
+      connect: () => { throw new Error("must not connect without bundled runtime"); },
       getClient: () => ({ getStatus: () => undefined }),
     };
-    expect(await ensureDshCuaMcp(registry, { candidates: [exe], pathExists: async () => false })).toBe(false);
-    // second prompt doesn't repeat costly filesystem probing
-    expect(await ensureDshCuaMcp(registry, { candidates: [exe], pathExists: async () => { throw new Error("must not probe again"); } })).toBe(false);
+    expect(await ensureDshCuaMcp(registry, { launch: async () => null })).toBe(false);
+    expect(await ensureDshCuaMcp(registry, { launch: async () => { throw new Error("must not probe again"); } })).toBe(false);
   });
 });
 
@@ -113,7 +117,6 @@ describe("DSH CUA 工具同步（名称、参数与清理）", () => {
     syncDshCuaTools(registry as any, mcpTools);
     syncDshCuaTools(registry as any, []);
     expect(registry.map.size).toBe(0);
-
     syncDshCuaTools(registry as any, mcpTools);
     setComputerPluginEnabled(false);
     syncDshCuaTools(registry as any, mcpTools);
@@ -128,7 +131,6 @@ describe("DSH CUA 工具同步（名称、参数与清理）", () => {
     const ctx: any = { sessionId: "dsh-cua-unapproved-test", cwd: "C:/mimo-gui" };
     let caught: any;
     try { await tool.execute({ code: "return 1" }, ctx); } catch (error) { caught = error; }
-    // 默认 ComputerSettings.mode=manual；未 /computer 批准时必须在发 MCP 请求之前拒绝。
     expect(caught).toBeDefined();
     expect(String(caught?.message || caught)).toMatch(/批准|computer|禁用|只读|模式/);
   });
