@@ -8,6 +8,7 @@ import { ProviderRegistry, createDefaultProviders, OpenAICompatibleProvider, inf
 import { ToolRegistry, createDefaultToolRegistry } from "./tools";
 import { syncCodeGraphTools } from "./tools/codegraph-tool";
 import { syncZvecTools } from "./tools/zvec-tool";
+import { syncDshCuaTools } from "./tools/dsh-cua-tool";
 import { syncMcpResourceTools } from "./tools/mcp-resources-sync";
 import type { Context } from "../cordis/src/index.ts";
 import { AgentRegistry, getAgentRegistry, type AgentDefinition } from "../agent/agent";
@@ -45,6 +46,7 @@ import { buildSystemPrompt, minutePrecisionDate, type SystemPromptConfig } from 
 import { buildCoordinatorContext } from "../project/coordinator/context";
 import { buildPersonaPromptSection } from "../persona/persona";
 import { MCPRegistry, getMCPRegistry, type MCPServerConfig, type MCPTool, autoDetectCodeGraph, isCodeGraphEnabled } from "../mcp/mcp";
+import { ensureDshCuaMcp } from "../mcp/dsh-cua";
 import { SkillRegistry, getSkillRegistry, type SkillDefinition } from "../skill/skill";
 import { SnapshotService, getSnapshotService, type Snapshot, type FileChange } from "../snapshot/snapshot";
 import type { SubagentTask, SubagentResult } from "../subagent/subagent";
@@ -1103,6 +1105,8 @@ function readContextCompactionThreshold(): number {
     const preloadedSkillPrompt = this.skills.buildPreloadedSkillPrompt();
     const fullSkillPrompt = skillPrompt + preloadedSkillPrompt;
 
+    // 同步已连接的 DSH Computer Use MCP 工具（纯同步；自动连接在 async 版本里完成）。
+    try { this.syncDshCuaTools(); } catch (e) { console.log("[dsh-cua] sync tools skipped:", e); }
     const mcpTools = this.mcp.getAllTools();
     const mcpPrompt = mcpTools.length > 0
       ? mcpTools.map((t) => `- **${t.server}/${t.name}**: ${t.description}`).join("\n")
@@ -1314,6 +1318,14 @@ function readContextCompactionThreshold(): number {
           this.syncZvecTools();
         } catch (e) {
           console.log("[zvec-grep] sync tools skipped:", e);
+        }
+        // DSH Computer Use（Next）：自动拉起并连接 DSH 自带 cua-mcp profile，
+        // 然后原样注册 cua_get_api_reference / cua_run_code / cua_reset。
+        try {
+          await ensureDshCuaMcp(this.mcp);
+          this.syncDshCuaTools();
+        } catch (e) {
+          console.log("[dsh-cua] auto-connect/sync skipped:", e);
         }
         /**
          * 第 183 波：MCP resources 三件套（对标 Pi）—— **只在有服务器声明能力时注册**。
@@ -4109,6 +4121,12 @@ scope 只有两个取值，按这条事实**跨不跨对话**来判：
   syncZvecTools(): void {
     const mcpTools = (this.mcp as any)?.getAllTools ? (this.mcp as any).getAllTools() : [];
     syncZvecTools(this.tools, mcpTools);
+  }
+
+  /** 同步 DSH Computer Use MCP 工具（连接则注册，断连/插件禁用则清理）。 */
+  syncDshCuaTools(): void {
+    const mcpTools = (this.mcp as any)?.getAllTools ? (this.mcp as any).getAllTools() : [];
+    syncDshCuaTools(this.tools, mcpTools);
   }
 
   /**

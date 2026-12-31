@@ -3729,6 +3729,7 @@ async fn mcp_stdio_request(
     state: State<'_, AppState>,
     name: String,
     message: String,
+    timeout_ms: Option<u64>,
 ) -> Result<String, String> {
     // Parse the message to extract the request id
     let parsed: serde_json::Value =
@@ -3779,8 +3780,11 @@ async fn mcp_stdio_request(
         return Err(e);
     }
 
-    // Wait for response with timeout (30 seconds) —— **不持任何锁**
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
+    // Wait for response with timeout —— **不持任何锁**。
+    // 默认 30s；tools/call 可通过 timeoutMs 延长（DSH cua_run_code 默认上限 600s）。
+    // 上限 600s，避免调用方传任意巨大值造成永久挂起；下限 1s 防止误传 0 立刻失败。
+    let timeout_ms = timeout_ms.unwrap_or(30_000).clamp(1_000, 600_000);
+    let result = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await;
 
     match result {
         Ok(Ok(json)) => Ok(serde_json::to_string(&json).unwrap_or_default()),
@@ -3791,7 +3795,7 @@ async fn mcp_stdio_request(
         Err(_) => {
             // Timeout — clean up pending request
             pending.lock().await.remove(&id);
-            Err("MCP request timeout (30s)".to_string())
+            Err(format!("MCP request timeout ({}ms)", timeout_ms))
         }
     }
 }

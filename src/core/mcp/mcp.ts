@@ -457,6 +457,9 @@ export class MCPClient {
     // For stdio, use Tauri command to send request and receive response
     try {
       const { invoke } = (window as any).__TAURI__.core;
+      // tools/call 可能运行 DSH cua_run_code（默认上限 600s）；握手/列表等元数据请求
+      // 仍用 30s，避免坏服务器把启动拖到十分钟。Rust 侧按 timeoutMs 覆盖原 30s 超时。
+      const stdioTimeoutMs = method === "tools/call" ? (config.timeout ?? 30_000) : 30_000;
       const responseStr = await invoke("mcp_stdio_request", {
         name: serverName,
         message: JSON.stringify({
@@ -465,6 +468,7 @@ export class MCPClient {
           method,
           params,
         }),
+        timeoutMs: stdioTimeoutMs,
       });
       const data = JSON.parse(responseStr);
       if (data.error) {

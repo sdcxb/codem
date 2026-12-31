@@ -1,0 +1,83 @@
+{
+  "description": "把 DSH Computer Use（Next）原样接入 Codem：自动发现 DSH NEXT 安装、注册并连接内置 dsh-cua MCP（cua_get_api_reference / cua_run_code / cua_reset），同步为同名可调用工具并复用 computer-use 审批闸门；MCP stdio tools/call 支持 600s 超时。判据见 dsh-cua-integration.test.ts",
+  "mutations": [
+    {
+      "id": "MUT-1 DSH CUA MCP 启动参数丢掉 --profile cua-mcp",
+      "why": "配置判据：必须用 DSH 自带 cua-mcp stdio profile；只启动 Electron Node 不带参数会变成别的模式",
+      "patches": [
+        {
+          "file": "src/core/mcp/dsh-cua.ts",
+          "from": "    args: [bin, \"--profile\", \"cua-mcp\"],",
+          "to": "    args: [bin],"
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-2 探测到 DSH 后不注册 MCP 配置",
+      "why": "自动连接判据：找到安装后必须先 upsertServer dsh-cua，再 connect；不注册则用户侧永远没有工具",
+      "patches": [
+        {
+          "file": "src/core/mcp/dsh-cua.ts",
+          "from": "      registry.upsertServer(config);\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-3 MCP 的 cua_* 工具从未注册为可调用 ToolDef",
+      "why": "工具同步判据：连接后必须注册 cua_get_api_reference / cua_run_code / cua_reset（原名）",
+      "patches": [
+        {
+          "file": "src/core/llm/tools/dsh-cua-tool.ts",
+          "from": "      if (!registry.get(tool.name)) registry.register(createDshCuaTool(tool));",
+          "to": "      if (false) registry.register(createDshCuaTool(tool));"
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-4 MCP 断连/插件禁用后不清理 cua_* 工具",
+      "why": "状态同步判据：断连或 computer-use 禁用必须移除残留工具，提示与可调用集合一致",
+      "patches": [
+        {
+          "file": "src/core/llm/tools/dsh-cua-tool.ts",
+          "from": "    if (def.id.startsWith(\"cua_\") && !active.has(def.id)) registry.remove(def.id);",
+          "to": "    if (false) registry.remove(def.id);"
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-5 cua_run_code 绕过 computer-use 审批闸门",
+      "why": "安全判据：cua_run_code 必须走 Codem computer-use 的 manual/readonly/disabled 门禁；未批准前不得调用 MCP",
+      "patches": [
+        {
+          "file": "src/core/llm/tools/dsh-cua-tool.ts",
+          "from": "      if (name === \"cua_run_code\") modeGate(name, ctx);",
+          "to": "      if (false) modeGate(name, ctx);"
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    },
+    {
+      "id": "MUT-6 stdio tools/call 不再传 timeoutMs（回退 30s）",
+      "why": "超时判据：DSH cua_run_code 默认上限 600s；Codem 的 MCP stdio 默认 30s 会把正常长操作杀掉",
+      "patches": [
+        {
+          "file": "src/core/mcp/mcp.ts",
+          "from": "        timeoutMs: stdioTimeoutMs,\n",
+          "to": ""
+        }
+      ],
+      "tests": ["src/test/dsh-cua-integration.test.ts"],
+      "expectRed": true
+    }
+  ]
+}
